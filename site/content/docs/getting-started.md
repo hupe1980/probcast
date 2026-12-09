@@ -1,0 +1,140 @@
++++
+title = "Getting started"
+description = "Install probcast, score a quantile forecast, forecast a baseline without look-ahead and rank models, in Rust."
+weight = 10
++++
+
+## Install
+
+```bash
+cargo add probcast          # Rust 1.85 or newer
+pip install probcast        # Python 3.11 or newer: see the Python guide
+```
+
+The only dependency is [jiff](https://docs.rs/jiff), re-exported as `probcast::jiff`, for
+dates, time zones and instants; the time-zone database is bundled.
+
+## Score a forecast
+
+A forecast is a [`Quantiles`](https://docs.rs/probcast/latest/probcast/struct.Quantiles.html):
+one row per interval, one value per level. It is checked when built (finite, not decreasing
+with the level), so no score is ever computed from a broken forecast.
+
+{% <rust> %}
+```rust
+use probcast::{Levels, Quantiles};
+
+let forecast = Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?, [[38.0, 42.0, 47.0], [40.0, 45.0, 52.0]])?;
+let scores = forecast.score(&[43.5, 53.0])?;
+println!("{scores}");
+assert_eq!(scores.median.unwrap().mae, 4.75);
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+```text
+2 cases · levels 0.1, 0.5, 0.9
+  mean pinball         1.3083
+  WIS                  2.6167   = dispersion 0.7000 + overprediction 0.0000 + underprediction 1.9167
+  median           MAE 4.7500 · RMSE 5.7554 · bias -4.7500
+  interval   coverage      width    Winkler
+    80.0 %      0.500    10.5000    15.5000
+  level      pinball   coverage   (95 % band)
+     0.1      0.9250      0.000   (0.000–0.658)
+     0.5      2.3750      0.000   (0.000–0.658)
+     0.9      0.6250      0.500   (0.095–0.905)
+```
+
+Every number is also a field (`scores.wis`, `scores.median`, `scores.pinball`); the
+[scores guide](@/docs/scores.md) defines each.
+
+## Forecast a baseline
+
+A [`Day`](https://docs.rs/probcast/latest/probcast/struct.Day.html) is a delivery day on a grid
+in a time zone: `Day::berlin(date)` is the German market's quarter-hour day, with 92, 96 or 100
+intervals. A [`Series`](https://docs.rs/probcast/latest/probcast/struct.Series.html) borrows
+history: a start, a step and the values, NaN where nothing was observed.
+
+{% <rust> %}
+```rust
+use probcast::jiff::{SignedDuration, civil::date};
+use probcast::{Baseline, Day, Forecaster, Levels, Series};
+
+let day = Day::berlin(date(2026, 3, 29))?; // the clock springs forward: 92 quarter-hours
+let start = day.start() - SignedDuration::from_hours(24 * 35);
+# let prices: Vec<f64> = (0..96 * 35).map(|i| 80.0 + f64::from(i % 96) + 5.0 * (f64::from(i) * 0.37).sin()).collect();
+let history = Series::new(start, 15, &prices)?;
+let q = Baseline::NaiveWeek.forecast_as_of(history, &day, &Levels::deciles(), day.start())?;
+assert_eq!(q.len(), 92);
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+`forecast_as_of` cuts the history at the issue time, so no model sees what was not yet known.
+The [baselines guide](@/docs/baselines.md) says which issue time fits which target.
+
+## Rank models
+
+A [`Board`](https://docs.rs/probcast/latest/probcast/struct.Board.html) runs models over many
+days, or takes scores computed elsewhere, and ranks them against naive-week:
+
+{% <rust> %}
+```rust
+use probcast::jiff::{SignedDuration, civil::date, tz::TimeZone};
+use probcast::{Baseline, Board, Cutoff, Day, Ensemble, Forecaster, Levels, Metric, Series};
+
+let days = Day::range(date(2026, 9, 1), date(2026, 10, 30), &TimeZone::get("Europe/Berlin")?, 15)?;
+# let start = days[0].start() - SignedDuration::from_hours(24 * 30);
+# let prices: Vec<f64> = (0..96 * 90).map(|i| 80.0 + f64::from(i % 96) * 0.4 + 9.0 * (f64::from(i) * 0.37).sin()).collect();
+# let history = Series::new(start, 15, &prices)?;
+let ensemble = Ensemble::new(vec![&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Climatology]);
+let models: [&dyn Forecaster; 5] =
+    [&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Blend, &Baseline::Climatology, &ensemble];
+let mut board = Board::new();
+board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::DayStart)?;
+println!("{}", board.rank(Metric::Wis));
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+On the synthetic prices of
+[`examples/backtest.rs`](https://github.com/hupe1980/probcast/blob/main/examples/backtest.rs):
+
+```text
+Ranking by WIS against naive-week · 1 series · 60 days · 200 day resamples
+  model        days failed        mean  relative (95 %)      skill   rating (95 %)       calib.       p
+  naive-week     60      0      6.6349  1.000 (1.000–1.000)   1.000  956 (890–1018)        0.007       —
+  blend          60      0      6.9632  1.049 (0.979–1.123)   1.049  1261 (1193–1345)      0.008   0.236
+  ensemble       60      0      7.2359  1.091 (1.001–1.202)   1.091  1114 (1085–1146)      0.019   0.096
+  climatology    60      0      8.5304  1.286 (1.141–1.436)   1.286  962 (890–1022)        0.014   0.000
+  naive-day      60      0     10.3093  1.554 (1.350–1.788)   1.554  707 (645–753)         0.007   0.000
+```
+
+A model beats the reference when its relative score and the whole interval are below 1. Here
+none does: blend wins the most days (highest rating) but loses more on its bad ones. The
+[comparison guide](@/docs/comparison.md) explains every column.
+
+## Your own model
+
+Implement [`Forecaster`](https://docs.rs/probcast/latest/probcast/trait.Forecaster.html): a
+name and one `forecast` method. Baselines, ensembles and boards then work with it.
+
+{% <rust> %}
+```rust
+use probcast::{Day, Forecaster, Levels, Quantiles, Result, Series};
+
+struct Persistence;
+
+impl Forecaster for Persistence {
+    fn name(&self) -> &str {
+        "persistence"
+    }
+
+    fn forecast(&self, history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
+        let last = history.values().iter().rev().find(|v| !v.is_nan()).copied().unwrap_or(0.0);
+        let row: Vec<f64> = levels.iter().map(|l| last + 25.0 * (l - 0.5)).collect();
+        Quantiles::from_rows(levels.clone(), vec![row; day.len()])
+    }
+}
+```
+{% </rust> %}

@@ -1,0 +1,374 @@
+//! Why a forecast scores as it does: the CORP reliability diagram and score decomposition, and
+//! Murphy diagrams.
+
+use core::cmp::{Ordering, Reverse};
+use core::fmt;
+use std::collections::BinaryHeap;
+
+use crate::{Error, Quantiles, Result};
+
+/// The CORP decomposition of one level's mean pinball loss, and its reliability diagram.
+///
+/// `score = miscalibration − discrimination + uncertainty` (Gneiting et al. 2023, Annu. Rev.
+/// Stat. Appl. 10, §3.3; Dimitriadis, Gneiting & Jordan 2021, PNAS 118(8)), from three mean
+/// scores: of the forecast, of its isotonic recalibration (the outcomes' quantile regressed on
+/// the forecast, nondecreasing) and of the climatology (the outcomes' unconditional quantile).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct LevelReliability {
+    /// The quantile level.
+    pub level: f64,
+    /// Mean pinball loss of the forecast.
+    pub score: f64,
+    /// MCB: what recalibration would save; 0 when calibrated.
+    pub miscalibration: f64,
+    /// DSC: what the recalibrated forecast gains over the climatology; 0 without information.
+    pub discrimination: f64,
+    /// UNC: the climatology's mean pinball loss.
+    pub uncertainty: f64,
+    /// The reliability diagram: each distinct forecast value and its recalibrated value,
+    /// ascending. Calibrated where the two agree.
+    pub diagram: Vec<(f64, f64)>,
+}
+
+/// The CORP decomposition of every level, and its mean over the levels (which decomposes
+/// [`crate::Scores::mean_pinball`] the same way). Print it for the table.
+///
+/// ```
+/// use probcast::{Levels, Quantiles};
+///
+/// let q = Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?, [[0.0, 1.0, 2.0], [1.0, 2.0, 3.0], [2.0, 3.0, 4.0]])?;
+/// let r = q.reliability(&[1.5, 1.0, 3.5])?;
+/// let s = q.score(&[1.5, 1.0, 3.5])?.mean_pinball();
+/// assert!((r.score - s).abs() < 1e-12);
+/// assert!((r.score - (r.miscalibration - r.discrimination + r.uncertainty)).abs() < 1e-12);
+/// # Ok::<(), probcast::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Reliability {
+    /// Mean pinball loss over levels and cases.
+    pub score: f64,
+    /// Mean MCB over the levels.
+    pub miscalibration: f64,
+    /// Mean DSC over the levels.
+    pub discrimination: f64,
+    /// Mean UNC over the levels.
+    pub uncertainty: f64,
+    /// One entry per level.
+    pub levels: Vec<LevelReliability>,
+}
+
+/// The Murphy diagram of one level: the mean elementary quantile score at every threshold θ,
+/// a step function.
+///
+/// The elementary score `S_θ(x, y) = (1{y < x} − α)(1{θ < x} − 1{θ < y})` (Ehm, Gneiting,
+/// Jordan & Krüger 2016, JRSSB 78(3), §3.1) is consistent for the α-quantile, and every
+/// consistent scoring function is a mixture of them; its integral over θ is the pinball loss.
+/// A forecast whose curve lies nowhere above another's is better under every consistent
+/// scoring function ([`Murphy::dominates`]).
+///
+/// ```
+/// use probcast::{Levels, Quantiles};
+///
+/// let q = Quantiles::from_rows(Levels::new(&[0.5])?, [[1.0], [4.0]])?;
+/// let m = q.murphy(&[2.0, 3.0], 0.5)?;
+/// assert!((m.area() - q.score(&[2.0, 3.0])?.mean_pinball()).abs() < 1e-12);
+/// assert_eq!(m.at(1.5), 0.25); // the first case adds α = 0.5 on [1, 2), averaged over two
+/// # Ok::<(), probcast::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Murphy {
+    level: f64,
+    /// `(θ, value)`: the value from θ up to the next θ; 0 before the first and after the last.
+    steps: Vec<(f64, f64)>,
+}
+
+impl Murphy {
+    /// The quantile level.
+    #[must_use]
+    pub fn level(&self) -> f64 {
+        self.level
+    }
+
+    /// The breakpoints `(θ, value)`: the mean elementary score is `value` on `[θ, next θ)`.
+    #[must_use]
+    pub fn steps(&self) -> &[(f64, f64)] {
+        &self.steps
+    }
+
+    /// The mean elementary score at the threshold `theta`.
+    #[must_use]
+    pub fn at(&self, theta: f64) -> f64 {
+        match self.steps.partition_point(|&(t, _)| t <= theta) {
+            0 => 0.0,
+            i => self.steps[i - 1].1,
+        }
+    }
+
+    /// The area under the curve: the mean pinball loss.
+    #[must_use]
+    pub fn area(&self) -> f64 {
+        self.steps.windows(2).map(|w| w[0].1 * (w[1].0 - w[0].0)).sum()
+    }
+
+    /// Whether this curve lies nowhere above `other` (up to 1e-12): the forecast is at least as
+    /// good under every consistent scoring function for the level. Compare curves of the same
+    /// level on the same outcomes.
+    #[must_use]
+    pub fn dominates(&self, other: &Self) -> bool {
+        self.steps.iter().chain(&other.steps).all(|&(t, _)| self.at(t) <= other.at(t) + 1e-12)
+    }
+}
+
+impl Quantiles {
+    /// The CORP decomposition and reliability diagram of every level against `observed`.
+    ///
+    /// The recalibration is the isotonic regression of the outcomes on the forecast under the
+    /// pinball loss, by pool-adjacent-violators with equal forecasts pooled first (Jordan,
+    /// Mühlemann & Ziegel 2022, Ann. Inst. Stat. Math. 74(3)); each pool takes the lower
+    /// empirical quantile of its outcomes. O(n log² n) per level.
+    ///
+    /// # Errors
+    /// As [`Quantiles::score`]: a length mismatch or a non-finite outcome.
+    pub fn reliability(&self, observed: &[f64]) -> Result<Reliability> {
+        self.check_strict(observed)?;
+        let bp = self.levels().basis_points();
+        let levels: Vec<LevelReliability> = self
+            .levels()
+            .iter()
+            .enumerate()
+            .map(|(j, level)| decompose(&self.forecasts(j), observed, level, bp[j]))
+            .collect();
+        #[expect(clippy::cast_precision_loss, reason = "at most 9999 levels")]
+        let k = levels.len() as f64;
+        let mean = |f: fn(&LevelReliability) -> f64| levels.iter().map(f).sum::<f64>() / k;
+        Ok(Reliability {
+            score: mean(|l| l.score),
+            miscalibration: mean(|l| l.miscalibration),
+            discrimination: mean(|l| l.discrimination),
+            uncertainty: mean(|l| l.uncertainty),
+            levels,
+        })
+    }
+
+    /// The Murphy diagram of `level` against `observed`.
+    ///
+    /// # Errors
+    /// As [`Quantiles::score`]; [`Error::Argument`] when `level` is not one of the forecast's.
+    pub fn murphy(&self, observed: &[f64], level: f64) -> Result<Murphy> {
+        self.check_strict(observed)?;
+        let j = self.levels().position(level).ok_or(Error::Argument {
+            what: "the level",
+            expected: "one of the forecast's levels",
+            value: level,
+        })?;
+        let alpha = self.levels().iter().nth(j).unwrap_or(level);
+        Ok(murphy(&self.forecasts(j), observed, alpha))
+    }
+}
+
+impl Quantiles {
+    /// The `j`-th level's forecasts with −0 as 0, so equal forecasts tie.
+    fn forecasts(&self, j: usize) -> Vec<f64> {
+        self.column_at(j).into_iter().map(|v| v + 0.0).collect()
+    }
+}
+
+/// The decomposition of one level; `x` forecasts, `y` outcomes, both finite and non-empty.
+fn decompose(x: &[f64], y: &[f64], level: f64, bp: u16) -> LevelReliability {
+    let mut order: Vec<usize> = (0..x.len()).collect();
+    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    let (diagram, fitted) = isotonic(&order, x, y, bp);
+    let mut all: Vec<f64> = y.to_vec();
+    all.sort_by(f64::total_cmp);
+    let climatology = all[rank(bp, all.len()) - 1];
+    #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+    let n = x.len() as f64;
+    let mean = |f: &dyn Fn(usize) -> f64| (0..x.len()).map(f).sum::<f64>() / n;
+    let score = mean(&|i| loss(y[i], x[i], level));
+    let recalibrated = mean(&|i| loss(y[i], fitted[i], level));
+    let uncertainty = mean(&|i| loss(y[i], climatology, level));
+    LevelReliability {
+        level,
+        score,
+        miscalibration: score - recalibrated,
+        discrimination: uncertainty - recalibrated,
+        uncertainty,
+        diagram,
+    }
+}
+
+fn loss(y: f64, q: f64, level: f64) -> f64 {
+    let d = y - q;
+    if d >= 0.0 { level * d } else { (level - 1.0) * d }
+}
+
+/// The 1-based rank of the lower empirical `bp / 10 000` quantile of `n` values: ⌈α n⌉, ≥ 1.
+fn rank(bp: u16, n: usize) -> usize {
+    (usize::from(bp) * n).div_ceil(10_000).max(1)
+}
+
+/// A finite f64 ordered totally, for the heaps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Key(f64);
+
+impl Eq for Key {}
+
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// A pool of outcomes keeping its lower α-quantile at hand: the `k` smallest in a max-heap.
+struct Pool {
+    low: BinaryHeap<Key>,
+    high: BinaryHeap<Reverse<Key>>,
+    /// Forecast tie groups in the pool.
+    groups: usize,
+}
+
+impl Pool {
+    fn len(&self) -> usize {
+        self.low.len() + self.high.len()
+    }
+
+    fn value(&self) -> f64 {
+        self.low.peek().map_or(f64::NAN, |k| k.0)
+    }
+
+    fn insert(&mut self, y: f64) {
+        if self.low.peek().is_some_and(|k| y <= k.0) {
+            self.low.push(Key(y));
+        } else {
+            self.high.push(Reverse(Key(y)));
+        }
+    }
+
+    fn balance(&mut self, bp: u16) {
+        let k = rank(bp, self.len());
+        while self.low.len() > k {
+            if let Some(v) = self.low.pop() {
+                self.high.push(Reverse(v));
+            }
+        }
+        while self.low.len() < k {
+            match self.high.pop() {
+                Some(Reverse(v)) => self.low.push(v),
+                None => break,
+            }
+        }
+    }
+
+    /// Merges the smaller pool into the larger.
+    fn merge(mut self, mut other: Self, bp: u16) -> Self {
+        if self.len() < other.len() {
+            core::mem::swap(&mut self, &mut other);
+        }
+        for v in other.low.into_iter().chain(other.high.into_iter().map(|Reverse(v)| v)) {
+            self.insert(v.0);
+        }
+        self.groups += other.groups;
+        self.balance(bp);
+        self
+    }
+}
+
+/// Pool-adjacent-violators under the pinball loss over the cases in `order` (ascending
+/// forecast): the diagram per forecast tie group and the recalibrated value per case.
+fn isotonic(order: &[usize], x: &[f64], y: &[f64], bp: u16) -> (Vec<(f64, f64)>, Vec<f64>) {
+    let mut groups: Vec<(f64, usize)> = Vec::new(); // (forecast, cases)
+    let mut pools: Vec<Pool> = Vec::new();
+    for chunk in order.chunk_by(|&a, &b| x[a].total_cmp(&x[b]).is_eq()) {
+        groups.push((x[chunk[0]], chunk.len()));
+        let mut pool = Pool { low: BinaryHeap::new(), high: BinaryHeap::new(), groups: 1 };
+        for &i in chunk {
+            pool.insert(y[i]);
+        }
+        pool.balance(bp);
+        while pools.last().is_some_and(|p| p.value() > pool.value()) {
+            if let Some(previous) = pools.pop() {
+                pool = previous.merge(pool, bp);
+            }
+        }
+        pools.push(pool);
+    }
+    let mut diagram = Vec::with_capacity(groups.len());
+    let mut fitted = vec![0.0; x.len()];
+    let (mut g, mut case) = (0, 0);
+    for pool in &pools {
+        let value = pool.value();
+        for &(forecast, cases) in &groups[g..g + pool.groups] {
+            diagram.push((forecast, value));
+            for &i in &order[case..case + cases] {
+                fitted[i] = value;
+            }
+            case += cases;
+        }
+        g += pool.groups;
+    }
+    (diagram, fitted)
+}
+
+/// The exact Murphy curve: each case adds `1 − α` on `[y, x)` when `y < x`, `α` on `[x, y)`
+/// otherwise; a sweep keeps integer counts of both kinds.
+fn murphy(x: &[f64], y: &[f64], alpha: f64) -> Murphy {
+    let mut events: Vec<(f64, i8, bool)> = Vec::with_capacity(2 * x.len()); // (θ, ±1, over)
+    for (&xi, &yi) in x.iter().zip(y) {
+        if yi < xi {
+            events.extend([(yi, 1, true), (xi, -1, true)]);
+        } else if xi < yi {
+            events.extend([(xi, 1, false), (yi, -1, false)]);
+        }
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+    let n = x.len() as f64;
+    let (mut over, mut under) = (0_i64, 0_i64);
+    let mut steps: Vec<(f64, f64)> = Vec::new();
+    for chunk in events.chunk_by(|a, b| a.0.total_cmp(&b.0).is_eq()) {
+        for &(_, d, is_over) in chunk {
+            if is_over {
+                over += i64::from(d);
+            } else {
+                under += i64::from(d);
+            }
+        }
+        #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+        let value = ((1.0 - alpha) * over as f64 + alpha * under as f64) / n;
+        steps.push((chunk[0].0, value));
+    }
+    Murphy { level: alpha, steps }
+}
+
+impl fmt::Display for Reliability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "CORP decomposition of the pinball loss: score = MCB − DSC + UNC")?;
+        writeln!(f, "  level        score          MCB          DSC          UNC")?;
+        for l in &self.levels {
+            writeln!(
+                f,
+                "  {:<5} {:>12.4} {:>12.4} {:>12.4} {:>12.4}",
+                l.level, l.score, l.miscalibration, l.discrimination, l.uncertainty
+            )?;
+        }
+        write!(
+            f,
+            "  mean  {:>12.4} {:>12.4} {:>12.4} {:>12.4}",
+            self.score, self.miscalibration, self.discrimination, self.uncertainty
+        )
+    }
+}
+
+impl fmt::Display for Murphy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Murphy diagram, level {}: {} steps, area {:.4}", self.level, self.steps.len(), self.area())
+    }
+}

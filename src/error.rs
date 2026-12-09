@@ -1,0 +1,219 @@
+//! The one error type: every refusal says what is wrong, where, and with which value.
+
+use core::fmt;
+
+/// A `Result` whose error is [`Error`].
+pub type Result<T, E = Error> = core::result::Result<T, E>;
+
+/// Why probcast refused an input.
+///
+/// Each variant names the problem, where it is (row, level, day) and the offending value, so the
+/// message alone is enough to find it in the caller's data.
+///
+/// ```
+/// use probcast::{Error, Levels, Quantiles};
+///
+/// let e = Quantiles::from_rows(Levels::new(&[0.5, 0.9])?, [[1.0, 2.0], [3.0, 2.5]]).unwrap_err();
+/// assert!(matches!(e, Error::Crossing { row: 1, .. }));
+/// assert!(e.to_string().starts_with("row 1: the quantile at level 0.9 (2.5) is below the one at level 0.5 (3)"));
+/// # Ok::<(), probcast::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Error {
+    /// No quantile levels were given.
+    NoLevels,
+    /// A level outside the open interval (0, 1).
+    LevelOutOfRange {
+        /// The level given.
+        level: f64,
+    },
+    /// A level that is not a multiple of 0.0001.
+    LevelTooFine {
+        /// The level given.
+        level: f64,
+    },
+    /// Levels that are not strictly increasing.
+    LevelsNotIncreasing {
+        /// The earlier level.
+        previous: f64,
+        /// The level that does not exceed it.
+        level: f64,
+    },
+    /// Two forecasts (or a forecast and a comparison) with different level sets.
+    LevelsDiffer {
+        /// The levels expected, as text.
+        expected: String,
+        /// The levels found, as text.
+        found: String,
+    },
+    /// An input of the wrong length.
+    Length {
+        /// What was measured.
+        what: &'static str,
+        /// The length required.
+        expected: usize,
+        /// The length given.
+        found: usize,
+    },
+    /// An input that must not be empty was.
+    Empty {
+        /// What was empty.
+        what: &'static str,
+    },
+    /// An input larger than probcast accepts.
+    TooLarge {
+        /// What was too large.
+        what: &'static str,
+        /// The largest accepted.
+        limit: usize,
+    },
+    /// A NaN or an infinity where a finite number is required.
+    NotFinite {
+        /// What the value is.
+        what: &'static str,
+        /// Its row (interval index).
+        row: usize,
+        /// Its quantile level, if it is a quantile.
+        level: Option<f64>,
+        /// The value.
+        value: f64,
+    },
+    /// Quantiles that decrease with the level.
+    Crossing {
+        /// The row (interval index).
+        row: usize,
+        /// The lower level.
+        lower_level: f64,
+        /// Its quantile.
+        lower: f64,
+        /// The higher level.
+        upper_level: f64,
+        /// Its quantile, below `lower`.
+        upper: f64,
+    },
+    /// A grid step that does not divide an hour.
+    Step {
+        /// The step given, in minutes.
+        minutes: u16,
+    },
+    /// A date or time zone that cannot form a day.
+    Time {
+        /// What jiff reported.
+        reason: String,
+    },
+    /// A day whose length is not a whole number of steps.
+    DayNotOnGrid {
+        /// The day.
+        day: String,
+        /// The step, in minutes.
+        minutes: u16,
+    },
+    /// A model cannot forecast the day from the history known at the issue time.
+    NoHistory {
+        /// The model.
+        model: String,
+        /// The day.
+        day: String,
+        /// What it lacked.
+        needed: &'static str,
+    },
+    /// The same (series, model, day) scored twice.
+    Duplicate {
+        /// The series.
+        series: String,
+        /// The model.
+        model: String,
+        /// The day.
+        day: String,
+    },
+    /// A name that is not one of the known ones (a baseline, a metric).
+    UnknownName {
+        /// What was named.
+        what: &'static str,
+        /// The name given.
+        name: String,
+        /// The known names.
+        known: &'static str,
+    },
+    /// An argument outside its domain (a level, a seed count, a horizon).
+    Argument {
+        /// The argument.
+        what: &'static str,
+        /// What it must be.
+        expected: &'static str,
+        /// The value given.
+        value: f64,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoLevels => f.write_str("no quantile levels given: pass at least one level in (0, 1)"),
+            Self::LevelOutOfRange { level } => {
+                write!(
+                    f,
+                    "level {level} is outside (0, 1): a quantile level must be strictly between 0 and 1"
+                )
+            }
+            Self::LevelTooFine { level } => {
+                write!(
+                    f,
+                    "level {level} is not a multiple of 0.0001: levels are kept exactly, in basis points"
+                )
+            }
+            Self::LevelsNotIncreasing { previous, level } => {
+                write!(f, "level {level} follows {previous}: levels must be strictly increasing")
+            }
+            Self::LevelsDiffer { expected, found } => {
+                write!(f, "levels differ: expected [{expected}], found [{found}]")
+            }
+            Self::Length { what, expected, found } => {
+                write!(f, "{what}: expected length {expected}, found {found}")
+            }
+            Self::Empty { what } => write!(f, "{what} is empty"),
+            Self::TooLarge { what, limit } => write!(f, "{what} exceeds the limit of {limit}"),
+            Self::NotFinite { what, row, level: Some(level), value } => {
+                write!(f, "row {row}, level {level}: {what} is {value}, not a finite number")
+            }
+            Self::NotFinite { what, row, level: None, value } => {
+                write!(f, "row {row}: {what} is {value}, not a finite number")
+            }
+            Self::Crossing { row, lower_level, lower, upper_level, upper } => write!(
+                f,
+                "row {row}: the quantile at level {upper_level} ({upper}) is below the one at level \
+                 {lower_level} ({lower}); quantiles must not decrease with the level \
+                 (Quantiles::rearranged sorts them, if that is what you want)"
+            ),
+            Self::Step { minutes } => write!(
+                f,
+                "a step of {minutes} min does not divide an hour: use 1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30 or 60"
+            ),
+            Self::Time { reason } => write!(f, "time: {reason}"),
+            Self::DayNotOnGrid { day, minutes } => {
+                write!(f, "{day} is not a whole number of {minutes}-minute steps")
+            }
+            Self::NoHistory { model, day, needed } => {
+                write!(f, "{model} cannot forecast {day}: {needed}")
+            }
+            Self::Duplicate { series, model, day } => {
+                write!(f, "{model} on {day} in series {series:?} is already scored")
+            }
+            Self::UnknownName { what, name, known } => {
+                write!(f, "unknown {what} {name:?}: expected one of {known}")
+            }
+            Self::Argument { what, expected, value } => {
+                write!(f, "{what} is {value}: it must be {expected}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+impl From<jiff::Error> for Error {
+    fn from(e: jiff::Error) -> Self {
+        Self::Time { reason: e.to_string() }
+    }
+}

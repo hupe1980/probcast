@@ -1,0 +1,25 @@
+[package]
+name = "probcast-py"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Python bindings for probcast"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/hupe1980/probcast"
+publish = false
+
+[lib]
+name = "_probcast"
+crate-type = ["cdylib"]
+
+[dependencies]
+probcast = { path = ".." }
+pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# PyO3 hands arguments by value; signatures follow it.
+needless_pass_by_value = "allow"

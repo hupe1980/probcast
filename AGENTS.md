@@ -20,6 +20,7 @@ holds the standing rules for an agent.
 ## Build and test
 
 ```bash
-just ci     # test, lint, deny: the gate
+just ci     # test, lint, deny: the gate (crate and Python extension)
+just py     # the Python package: build into python/.venv, pytest
 just site   # the documentation site
 ```

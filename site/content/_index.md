@@ -1,16 +1,29 @@
 +++
 title = "probcast"
+description = "Probabilistic energy forecasting in Rust and Python: quantile forecasts for load, PV, wind and prices, proper scores, baselines without look-ahead, calibration diagnostics and model rankings with intervals."
 template = "index.html"
 
 [[extra.faq]]
 q = "What is probcast?"
-a = "A Rust library that defines one interface for probabilistic energy forecasts (load, PV, wind, prices) as quantiles, with baselines, a median ensemble and proper scoring rules, so different models can be compared on the same terms."
+a = "A Rust library with Python bindings for probabilistic energy forecasts. It defines a forecast as quantiles per interval of a delivery day, scores it with proper scoring rules, and compares models against naive baselines without look-ahead."
 
 [[extra.faq]]
-q = "Can I use probcast today?"
-a = "Not yet. Version 0.0.1 reserves the name on crates.io and PyPI; the first release brings the interface, the baselines and the scores. The status page says what exists."
+q = "How do I evaluate a probabilistic energy forecast?"
+a = "Score its quantiles with the pinball loss and the weighted interval score, check calibration with quantile coverage and a reliability diagram, and compare it against naive-week over many days with relative scores and bootstrap intervals. probcast does all of it in one call each."
+
+[[extra.faq]]
+q = "What is the weighted interval score?"
+a = "A proper score for quantile forecasts (Bracher et al. 2021): a weighted sum of the median's absolute error and the interval scores of the central intervals. It equals twice the mean pinball loss and splits into dispersion, overprediction and underprediction."
+
+[[extra.faq]]
+q = "Is my model better than the baseline?"
+a = "If its relative score against naive-week and the whole 95 % interval are below 1 on the same days. probcast reports that ratio with paired day-bootstrap intervals, pairwise relative skill, a Bradley–Terry rating and a Diebold–Mariano p-value."
 
 [[extra.faq]]
 q = "Does probcast train models?"
-a = "No. It defines how a forecast looks and how it is scored. Models come from any library; probcast compares them against a baseline and each other."
+a = "No. Models come from any library; probcast defines the forecast, scores it and compares models. It does no I/O."
+
+[[extra.faq]]
+q = "Can I use it from Python?"
+a = "Yes: pip install probcast gives the same scores, baselines, diagnostics and board, numpy in and out, computed by the Rust crate."
 +++

@@ -1,6 +1,6 @@
 [package]
 name = "probcast"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Probabilistic energy forecasting in Rust: one interface for load, PV, wind and price forecasts as quantiles, baselines, ensembles and proper scoring"
@@ -14,6 +14,7 @@ categories = ["science", "mathematics", "algorithms"]
 include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [dependencies]
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 [package.metadata.docs.rs]
 all-features = true
@@ -28,3 +29,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
 pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+# Scores, tests and estimators follow their papers' notation (y, q, τ, d, k, θ).
+many_single_char_names = "allow"

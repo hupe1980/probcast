@@ -1,0 +1,32 @@
+# cargo-deny for the Python extension: the crate's rules (../deny.toml) plus two build-time
+# exceptions. Nothing below is linked into a wheel.
+
+[graph]
+all-features = true
+exclude-dev = true
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = ["MIT", "Apache-2.0"]
+confidence-threshold = 0.93
+exceptions = [
+    # PyO3's build script (pyo3-build-config) reads the target triple with it.
+    { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
+    # proc-macro2 inside PyO3's macros; its identifier tables are Unicode data.
+    { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The path dependency on the crate itself; the extension is never published to crates.io.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

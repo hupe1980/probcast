@@ -22,14 +22,34 @@
 {% block content %}
 <div class="wrap">
   <section class="hero">
-    <p class="eyebrow">Rust library · MIT or Apache-2.0</p>
-    <h1>Probabilistic energy forecasting</h1>
-    <p class="lede">One interface for load, PV, wind and price forecasts as quantiles, with baselines, ensembles and proper scoring, in Rust. Reserved: version 0.0.1 has no API yet.</p>
-    <p class="install"><code>cargo add probcast</code></p>
+    <p class="eyebrow">Rust library · Python package · MIT or Apache-2.0</p>
+    <h1>Probabilistic energy forecasting, scored honestly</h1>
+    <p class="lede">Quantile forecasts for load, PV, wind and prices: proper scores, baselines without look-ahead, and model rankings with an interval on every ratio.</p>
+    <p class="install"><code>cargo add probcast</code> · <code>pip install probcast</code></p>
     <div class="cta">
-      <a class="btn btn-primary" href="{{ get_url(path='@/docs/status.md') }}">Status</a>
-      <a class="btn" href="{{ config.extra.repository }}">Source</a>
+      <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
+      <a class="btn" href="{{ get_url(path='@/docs/python.md') }}">Python</a>
+      <a class="btn" href="{{ config.extra.docs_rs }}">API reference</a>
     </div>
+  </section>
+
+  <section aria-labelledby="what">
+    <h2 id="what">What it does</h2>
+    <div class="grid">
+      <a class="card card-link" href="{{ get_url(path='@/docs/scores.md') }}"><h3>Proper scores</h3><p>Pinball loss, weighted interval score with its components, interval scores, coverage with Wilson bands, MAE/RMSE/bias. A year of quarter-hours in under a millisecond.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/diagnostics.md') }}"><h3>Diagnostics</h3><p>CORP reliability diagrams, the split of the score into miscalibration, discrimination and uncertainty, and Murphy diagrams.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/baselines.md') }}"><h3>Baselines</h3><p>Naive-day, naive-week, blend and climatology with conformal quantiles; a median ensemble; forecasts cut at the issue time.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/comparison.md') }}"><h3>Comparison</h3><p>Relative scores on shared days with day-bootstrap intervals, pairwise skill, Bradley–Terry ratings and Diebold–Mariano tests.</p></a>
+    </div>
+  </section>
+
+  <section aria-labelledby="example">
+    <h2 id="example">Score a forecast</h2>
+<pre><code class="language-rust">let forecast = Quantiles::from_rows(Levels::new(&amp;[0.1, 0.5, 0.9])?, [[38.0, 42.0, 47.0], [40.0, 45.0, 52.0]])?;
+let scores = forecast.score(&amp;[43.5, 53.0])?;
+println!("{scores}"); // pinball, WIS = dispersion + over- + underprediction, intervals, MAE</code></pre>
+<pre><code class="language-python">scores = probcast.score(forecast, observed, levels=[0.1, 0.5, 0.9])
+scores.wis, scores.mae</code></pre>
   </section>
 
   <section aria-labelledby="faq">

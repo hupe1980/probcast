@@ -1,0 +1,82 @@
++++
+title = "Diagnostics"
+description = "Why a forecast scores as it does: CORP reliability diagrams, the decomposition of the pinball loss into miscalibration, discrimination and uncertainty, and Murphy diagrams."
+weight = 25
++++
+
+A score says how good a forecast is, not why. Two diagnostics answer that.
+
+## Reliability and the score decomposition
+
+`quantiles.reliability(&observed)` recalibrates each level: the isotonic regression of the
+outcomes' quantile on the forecast, the best nondecreasing map from forecast to outcome under
+the pinball loss (pool-adjacent-violators, equal forecasts pooled; Jordan, Mühlemann & Ziegel
+2022). Three mean scores follow, for the forecast, its recalibration and the climatology (the
+outcomes' overall quantile), and with them the CORP decomposition (Gneiting et al. 2023, *Annu.
+Rev. Stat. Appl.* 10; Dimitriadis, Gneiting & Jordan 2021, *PNAS* 118(8)):
+
+```text
+score = MCB − DSC + UNC
+```
+
+| Part | Meaning | Act on it |
+|---|---|---|
+| **MCB**, miscalibration | what recalibration would save; 0 when calibrated | recalibrate the model |
+| **DSC**, discrimination | what the recalibrated forecast gains over the climatology | add information (features, data) |
+| **UNC**, uncertainty | the climatology's score: how hard the target is | nothing: it is the data |
+
+MCB and DSC are never negative. Two models on the same outcomes share UNC, so a better score
+comes from less MCB or more DSC.
+
+{% <rust> %}
+```rust
+use probcast::{Levels, Quantiles};
+
+# let rows: Vec<[f64; 3]> = (0..200).map(|i| { let m = f64::from(i % 17); [m - 3.0, m, m + 3.0] }).collect();
+# let observed: Vec<f64> = (0..200).map(|i| f64::from(i % 17) + 4.0 * (f64::from(i) * 1.3).sin()).collect();
+let forecast = Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?, rows)?;
+let r = forecast.reliability(&observed)?;
+println!("{r}");
+for level in &r.levels {
+    // level.diagram: (forecast, recalibrated) pairs for the reliability diagram.
+    assert!(level.miscalibration >= 0.0 && level.discrimination >= 0.0);
+}
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+```text
+CORP decomposition of the pinball loss: score = MCB − DSC + UNC
+  level        score          MCB          DSC          UNC
+  0.1         0.4514       0.0896       0.5868       0.9486
+  0.5         1.2696       0.0072       1.0809       2.3433
+  0.9         0.4527       0.0940       0.6097       0.9684
+  mean        0.7246       0.0636       0.7591       1.4201
+```
+
+The **reliability diagram** plots `diagram`: the forecast on the x-axis, its recalibrated value
+on the y-axis. On the diagonal the level is calibrated; below it the forecast is too high.
+
+## Murphy diagrams
+
+Every consistent scoring function for a quantile is a mixture of elementary scores, one per
+threshold θ (Ehm, Gneiting, Jordan & Krüger 2016, *JRSSB* 78(3)). `quantiles.murphy(&observed,
+level)` returns their mean as an exact step function over θ; its area is the level's mean
+pinball loss.
+
+{% <rust> %}
+```rust
+use probcast::{Levels, Quantiles};
+
+let levels = Levels::new(&[0.9])?;
+let observed = [3.0, 7.0, 5.0, 9.0];
+let sharp = Quantiles::from_rows(levels.clone(), [[3.5], [7.5], [5.5], [9.5]])?.murphy(&observed, 0.9)?;
+let flat = Quantiles::from_rows(levels, [[10.0]; 4])?.murphy(&observed, 0.9)?;
+assert!(sharp.dominates(&flat) && !flat.dominates(&sharp)); // better under every consistent score
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+If one model's curve lies nowhere above the other's, it **dominates**: every user, whatever
+their costs, prefers it. Curves that cross mean the ranking depends on the scoring function, and
+the plot shows for which thresholds each model is better.

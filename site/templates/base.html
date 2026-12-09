@@ -47,12 +47,12 @@
   "name": {{ config.extra.crate_name | json_encode | safe }},
   "description": {{ config.description | json_encode | safe }},
   "codeRepository": {{ config.extra.repository | json_encode | safe }},
-  "programmingLanguage": "Rust",
-  "runtimePlatform": "Rust",
+  "programmingLanguage": ["Rust", "Python"],
+  "author": {"@type": "Person", "name": {{ config.author | json_encode | safe }}},
   "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
   "url": {{ (config.base_url ~ "/") | json_encode | safe }},
   "version": {{ config.extra.version | json_encode | safe }},
-  "keywords": "energy forecasting, probabilistic forecast, quantile forecast, load forecast, PV forecast, wind forecast, price forecast, pinball loss, weighted interval score, Rust"
+  "keywords": "energy forecasting, probabilistic forecast, quantile forecast, load forecast, PV forecast, wind forecast, electricity price forecast, pinball loss, weighted interval score, reliability diagram, CORP, Murphy diagram, forecast evaluation, Rust, Python"
 }
 </script>
 {% endblock %}
@@ -69,6 +69,7 @@
     <a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a>
     <a href="{{ config.extra.docs_rs }}">API</a>
     <a href="{{ config.extra.crates_io }}">crates.io</a>
+    <a href="https://pypi.org/project/probcast/">PyPI</a>
     <a href="{{ config.extra.repository }}">GitHub</a>
   </nav>
 </header>

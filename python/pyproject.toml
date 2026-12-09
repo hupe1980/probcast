@@ -1,26 +1,35 @@
 [build-system]
-requires = ["hatchling>=1.27"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
 
-# A placeholder that reserves the name; the first release replaces it with a maturin build
-# of the Rust crate.
 [project]
 name = "probcast"
-version = "0.0.1"
-description = "Probabilistic energy forecasting in Rust: one interface for load, PV, wind and price forecasts as quantiles, baselines, ensembles and proper scoring"
+dynamic = ["version"]
+description = "Probabilistic energy forecasting: quantile forecasts, baselines, proper scores and honest model comparison, in Rust"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
-license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 authors = [{ name = "hupe1980" }]
-keywords = ["forecasting", "energy", "probabilistic", "quantile", "time-series"]
+keywords = ["forecasting", "energy", "probabilistic", "quantile", "time-series", "scoring"]
+dependencies = ["numpy>=1.26"]
 classifiers = [
-    "Development Status :: 1 - Planning",
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering",
+    "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://hupe1980.github.io/probcast/"
+Documentation = "https://hupe1980.github.io/probcast/docs/python/"
 Source = "https://github.com/hupe1980/probcast"
+Changelog = "https://github.com/hupe1980/probcast/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+python-source = "src"
+module-name = "probcast._probcast"
+locked = true
+# Local build output and bytecode never go into a distribution.
+exclude = [{ path = "dist/**", format = "sdist" }, "**/__pycache__/**", "**/*.so", "**/*.pyd"]

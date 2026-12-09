@@ -1,5 +1,37 @@
-//! Probabilistic energy forecasting in Rust: one interface for load, PV, wind and price forecasts as quantiles, baselines, ensembles and proper scoring.
-//!
-//! Version 0.0.1 reserves the name and holds the project setup; it has no API yet.
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+
+mod board;
+mod diagnostics;
+mod dm;
+mod error;
+mod forecaster;
+mod levels;
+mod quantiles;
+mod score;
+mod stats;
+mod time;
+
+pub use board::{Board, Cutoff, Estimate, Failure, MAX_MODELS, Metric, RESAMPLES, Ranking, Rating, Row};
+pub use diagnostics::{LevelReliability, Murphy, Reliability};
+pub use dm::{DieboldMariano, diebold_mariano};
+pub use error::{Error, Result};
+pub use forecaster::{Baseline, Ensemble, Forecaster, WINDOW_DAYS, median_ensemble};
+pub use levels::{CentralInterval, Levels};
+pub use quantiles::Quantiles;
+pub use score::{IntervalScores, PointErrors, Scores, Wis, interval_score, pinball};
+pub use time::{Day, Series};
+
+/// The guides' Rust examples, compiled and run as doctests so they cannot drift.
+#[cfg(doctest)]
+mod guides {
+    #[doc = include_str!("../site/content/docs/getting-started.md")]
+    struct GettingStarted;
+    #[doc = include_str!("../site/content/docs/diagnostics.md")]
+    struct Diagnostics;
+}
+
+/// The date-time library probcast's days and series are built on, re-exported so callers use
+/// the same version.
+pub use jiff;

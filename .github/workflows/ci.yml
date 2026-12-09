@@ -58,6 +58,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo package --locked
+      # The Python extension (python/): its own manifest and lockfile.
+      - run: cargo fmt --manifest-path python/Cargo.toml --check
+      - run: cargo clippy --manifest-path python/Cargo.toml --locked --all-targets -- -D warnings
+      # A tag can be moved to other code; a commit cannot.
+      - name: Every action pinned by commit
+        run: |
+          if grep -hE '^\s*-?\s*uses:' .github/workflows/*.yml | grep -vE 'uses: (\./|[^@ ]+@[0-9a-f]{40}( |$))'; then
+            echo "::error::Pin each action above by its full commit SHA"
+            exit 1
+          fi
 
   docs:
     runs-on: ubuntu-latest
@@ -72,7 +82,37 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings --cfg docsrs
 
-  # Licences, advisories, sources (deny.toml).
+  # The Python package, built from the lockfile, on the oldest and newest CPython it supports.
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.14']
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: python
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+      - name: Build and test (just py)
+        working-directory: python
+        env:
+          PY: ${{ matrix.python }}
+        run: |
+          uv venv --python "$PY" .venv
+          VIRTUAL_ENV=.venv uv pip install "maturin>=1.12,<2" "numpy>=1.26" pytest
+          VIRTUAL_ENV=.venv .venv/bin/maturin develop --locked --release
+          .venv/bin/pytest -q tests
+          .venv/bin/python -m doctest src/probcast/__init__.py
+
+  # Licences, advisories, sources (deny.toml; python/deny.toml for the extension).
   deny:
     runs-on: ubuntu-latest
     steps:
@@ -81,4 +121,8 @@ jobs:
           persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
+          arguments: --all-features
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: python/Cargo.toml
           arguments: --all-features

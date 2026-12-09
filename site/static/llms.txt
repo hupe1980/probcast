@@ -1,9 +1,19 @@
 # probcast
 
-> Probabilistic energy forecasting in Rust: one interface for load, PV, wind and price forecasts as quantiles, baselines, ensembles and proper scoring. MIT OR Apache-2.0. Version 0.0.1 reserves the name; it has no API yet.
+> Probabilistic energy forecasting in Rust and Python (MIT OR Apache-2.0). Quantile forecasts for load, PV, wind and prices on a delivery day's grid in any time zone; proper scores (pinball loss, weighted interval score with dispersion/overprediction/underprediction, interval scores, coverage with Wilson bands, MAE/RMSE/bias); baselines (naive-day, naive-week, blend, climatology) without look-ahead; median ensemble; CORP reliability diagrams and the MCB/DSC/UNC decomposition; Murphy diagrams; model comparison (relative scores on shared days with day-bootstrap intervals, pairwise relative skill, Bradley–Terry ratings, Diebold–Mariano with HLN). Install: `cargo add probcast`, `pip install probcast`.
 
-- Crate: https://crates.io/crates/probcast
-- Python: https://pypi.org/project/probcast/
-- API reference: https://docs.rs/probcast
-- Source: https://github.com/hupe1980/probcast
-- Status: https://hupe1980.github.io/probcast/docs/status/
+## Docs
+
+- [Getting started](https://hupe1980.github.io/probcast/docs/getting-started/): install, score, baseline, rank, your own model
+- [Scores](https://hupe1980.github.io/probcast/docs/scores/): definitions and sources
+- [Diagnostics](https://hupe1980.github.io/probcast/docs/diagnostics/): reliability, decomposition, Murphy diagrams
+- [Baselines](https://hupe1980.github.io/probcast/docs/baselines/): baselines, issue times, ensembles
+- [Comparison](https://hupe1980.github.io/probcast/docs/comparison/): boards and every ranking column
+- [Python](https://hupe1980.github.io/probcast/docs/python/): the Python API
+
+## Links
+
+- [API reference](https://docs.rs/probcast)
+- [crates.io](https://crates.io/crates/probcast)
+- [PyPI](https://pypi.org/project/probcast/)
+- [Source](https://github.com/hupe1980/probcast)

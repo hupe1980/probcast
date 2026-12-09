@@ -1,10 +1,18 @@
 target/
 
-# Internal design notes and feature specifications: local only, like every sibling.
+# Internal design notes: local only, like every sibling.
 /concepts/
+
+# Feature specifications and the GitHub Spec Kit machinery that produces them: one
+# `specs/NNN-slug/` per change (spec, plan, tasks, the threatspec threat-model.yaml),
+# `.specify/` (constitution, templates, scripts, the threatspec extension) and the
+# `/speckit-*` skills for each agent. Same rule as `concepts/`: internal, and nothing
+# published points into them.
 /specs/
 /.specify/
 /.claude/
+/.agents/
+/.github/skills/speckit-*/
 
 .DS_Store
 
@@ -14,5 +22,10 @@ target/
 # The built documentation site
 /site/public/
 
-# Python placeholder builds
+# Python: builds, the local environment and the extension maturin develop places in the package
 /python/dist/
+/python/.venv/
+/python/src/probcast/*.so
+/python/src/probcast/*.pyd
+__pycache__/
+.pytest_cache/
