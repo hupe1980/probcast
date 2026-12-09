@@ -1,0 +1,30 @@
+[package]
+name = "wattcast"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+description = "Probabilistic energy forecasting in Rust: one interface for load, PV, wind and price forecasts as quantiles, baselines, ensembles and proper scoring"
+documentation = "https://docs.rs/wattcast"
+homepage = "https://hupe1980.github.io/wattcast/"
+repository = "https://github.com/hupe1980/wattcast"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+keywords = ["forecasting", "energy", "probabilistic", "quantile", "time-series"]
+categories = ["science", "mathematics", "algorithms"]
+include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[dependencies]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
