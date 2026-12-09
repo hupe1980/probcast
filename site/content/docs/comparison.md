@@ -1,6 +1,6 @@
 +++
 title = "Comparison"
-description = "Boards, relative scores on shared days, bootstrap intervals, relative skill, Bradley–Terry ratings, calibration error and the Diebold–Mariano test."
+description = "Rank forecasting models: relative scores with bootstrap intervals, Bradley–Terry ratings, the model confidence set, Diebold–Mariano and Giacomini–White tests."
 weight = 40
 +++
 
@@ -33,6 +33,7 @@ the table, best first.
 | `rating (95 %)` | Bradley–Terry strength on the Elo scale (1000 = average): every (series, day) is a race won by the lower daily metric, fitted by Hunter's MM algorithm (2004, *Ann. Stat.* 32(1)) with one virtual draw so strengths stay finite. `?` marks a rating from fewer than min(12, a fifth of the most) races |
 | `calib.` | mean absolute gap between quantile coverage and level over the model's cases: 0 is calibrated |
 | `p` | Diebold–Mariano p-value against the reference on daily losses (one series only) |
+| `MCS` | model confidence set p-value (Hansen, Lunde & Nason 2011, *Econometrica* 79(2)): the model belongs to the set of best models at confidence 1 − α when it is at least α. One series only, among the models scored on every day. The line under the table names the 90 % set |
 
 The intervals come from 200 resamples of calendar days, paired across models and series
 (EnergyBench §3.7: models raced on the same day share its weather), with a fixed seed, so the
@@ -42,6 +43,17 @@ same board always prints the same numbers.
 weighs how much a model loses; the rating counts how often it wins. A model that wins most days
 narrowly but loses badly on a few has a high rating and a relative score above 1.
 
+## Which models are the best?
+
+A ranking always has a first row, even when the data cannot separate the top models. The
+**model confidence set** is the set of models that could be the best: starting from all of
+them, it tests whether they perform equally and, while the test rejects, drops the model that
+is worst against another. probcast uses the range statistic over pairwise t-statistics of mean
+daily losses, which the authors' 2014 corrigendum recommends, on the board's day resamples. A
+model's MCS p-value is the largest test p-value up to its elimination; the last survivor's is 1.
+
+Models with a failed or missing day are left out: the set needs losses on the same days.
+
 ## Testing a difference
 
 `diebold_mariano(&differences, horizon)` tests whether two models' losses differ, on the
@@ -49,6 +61,13 @@ series of loss differences (A − B): the Diebold–Mariano (1995) statistic wit
 Harvey–Leybourne–Newbold (1997) small-sample correction and a Student-t tail with n − 1 degrees
 of freedom. A negative statistic favours A. It refuses fewer than three differences and a
 series without variance.
+
+`giacomini_white(&differences)` tests *conditional* predictive ability (Giacomini & White
+2006, *Econometrica* 74(6), Theorem 1): whether yesterday's difference predicts today's, with
+the test function `(1, d_t)`. Its statistic is χ² with 2 degrees of freedom, so the p-value is
+exact in closed form. It also rejects when the mean difference is zero but one model is
+predictably better on some days, which Diebold–Mariano cannot see; Lago et al. (2021) recommend
+it for day-ahead price forecasts.
 
 ## EnergyBench offline
 

@@ -1,6 +1,6 @@
 +++
 title = "probcast"
-description = "Probabilistic energy forecasting in Rust and Python: quantile forecasts for load, PV, wind and prices, proper scores, baselines without look-ahead, calibration diagnostics and model rankings with intervals."
+description = "Probabilistic energy forecasting in Rust and Python: quantile forecasts for load, PV, wind and prices, proper scores, conformal calibration, model rankings."
 template = "index.html"
 
 [[extra.faq]]
@@ -17,7 +17,15 @@ a = "A proper score for quantile forecasts (Bracher et al. 2021): a weighted sum
 
 [[extra.faq]]
 q = "Is my model better than the baseline?"
-a = "If its relative score against naive-week and the whole 95 % interval are below 1 on the same days. probcast reports that ratio with paired day-bootstrap intervals, pairwise relative skill, a Bradley–Terry rating and a Diebold–Mariano p-value."
+a = "If its relative score against naive-week and the whole 95 % interval are below 1 on the same days. probcast reports that ratio with paired day-bootstrap intervals, pairwise relative skill, a Bradley–Terry rating, a Diebold–Mariano p-value, and whether it belongs to the model confidence set of the best models (Hansen, Lunde & Nason 2011)."
+
+[[extra.faq]]
+q = "How do I turn a point forecast into a probabilistic one?"
+a = "Add the empirical quantiles of its own past errors, per hour of day: split-conformal prediction (Lei et al. 2018). probcast's conformal does that in one call, using only errors known before the delivery day."
+
+[[extra.faq]]
+q = "How do I fix a miscalibrated quantile forecast?"
+a = "Shift each level by a quantile of the model's past residuals: conformalized quantile regression (Romano, Patterson & Candès 2019). probcast's recalibrated uses the exact order statistic, so each level is covered at least as often as it says when past and new cases are exchangeable."
 
 [[extra.faq]]
 q = "Does probcast train models?"

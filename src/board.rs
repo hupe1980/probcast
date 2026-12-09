@@ -59,6 +59,51 @@ impl Cutoff {
     }
 }
 
+/// `day-start`, or `HH:MM` for that local time the day before (two digits each).
+///
+/// ```
+/// use probcast::Cutoff;
+///
+/// assert_eq!("11:30".parse::<Cutoff>()?, Cutoff::DayBefore { hour: 11, minute: 30 });
+/// assert_eq!(Cutoff::DayStart.to_string(), "day-start");
+/// assert!("1130".parse::<Cutoff>().is_err());
+/// # Ok::<(), probcast::Error>(())
+/// ```
+impl FromStr for Cutoff {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let two = |d: &[u8]| -> Option<i8> {
+            match d {
+                [a @ b'0'..=b'9', b @ b'0'..=b'9'] => i8::try_from((a - b'0') * 10 + (b - b'0')).ok(),
+                _ => None,
+            }
+        };
+        let parsed = match s.as_bytes() {
+            b"day-start" => Some(Self::DayStart),
+            [h0, h1, b':', m0, m1] => match (two(&[*h0, *h1]), two(&[*m0, *m1])) {
+                (Some(hour @ 0..=23), Some(minute @ 0..=59)) => Some(Self::DayBefore { hour, minute }),
+                _ => None,
+            },
+            _ => None,
+        };
+        parsed.ok_or_else(|| Error::UnknownName {
+            what: "cut-off",
+            name: s.to_owned(),
+            known: "day-start, or HH:MM for that local time the day before",
+        })
+    }
+}
+
+impl fmt::Display for Cutoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DayStart => f.write_str("day-start"),
+            Self::DayBefore { hour, minute } => write!(f, "{hour:02}:{minute:02}"),
+        }
+    }
+}
+
 /// What a ranking compares.
 ///
 /// ```
@@ -349,6 +394,10 @@ pub struct Row {
     pub calibration: Option<f64>,
     /// Diebold–Mariano (HLN) p-value against the reference on daily losses; one series only.
     pub p_value: Option<f64>,
+    /// Model confidence set p-value (Hansen, Lunde & Nason 2011): the model is in the
+    /// (1 − α) set of best models when it is at least α. One series only, among the models
+    /// scored on every day of the board.
+    pub mcs: Option<f64>,
 }
 
 /// The comparison of every model on a board, best first. Print it for the table.
@@ -454,39 +503,74 @@ impl Table {
         (k > 0).then(|| (log_sum / f64::from(k)).exp())
     }
 
-    /// Bradley–Terry strengths from the races on the weighted days.
-    fn ratings(&self, w: &[u32]) -> Vec<f64> {
-        let k = self.models.len();
+    /// The races, once: per (series, day) the wins of each model present (ties half), and which
+    /// models raced, as an index into the distinct line-ups.
+    fn races(&self) -> Races {
         let d = self.dates.len();
-        let mut wins = vec![vec![0.0; k]; k];
-        let mut daily = vec![None; k];
+        let mut lineups: Vec<Vec<usize>> = Vec::new();
+        let mut cells = Vec::new();
         for s in 0..self.series {
-            for (di, &weight) in w.iter().enumerate() {
-                if weight == 0 {
+            for di in 0..d {
+                #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+                let mut present: Vec<(usize, f64)> = (0..self.models.len())
+                    .filter_map(|i| self.totals[i][s * d + di].map(|(t, n)| (i, t / n as f64)))
+                    .collect();
+                if present.len() < 2 {
                     continue;
                 }
-                for (i, slot) in daily.iter_mut().enumerate() {
-                    #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
-                    let mean = self.totals[i][s * d + di].map(|(t, n)| t / n as f64);
-                    *slot = mean;
+                present.sort_by(|a, b| a.1.total_cmp(&b.1));
+                // Wins of each: the models after it, half the ties.
+                let mut wins = Vec::with_capacity(present.len());
+                let mut g = 0;
+                while g < present.len() {
+                    let end =
+                        g + present[g..].iter().take_while(|x| x.1.total_cmp(&present[g].1).is_eq()).count();
+                    #[expect(clippy::cast_precision_loss, reason = "at most 100 models")]
+                    let won = (present.len() - end) as f64 + 0.5 * (end - g - 1) as f64;
+                    wins.extend(present[g..end].iter().map(|&(i, _)| (i, won)));
+                    g = end;
                 }
-                let weight = f64::from(weight);
-                for i in 0..k {
-                    let Some(a) = daily[i] else { continue };
-                    for j in (i + 1)..k {
-                        let Some(b) = daily[j] else { continue };
-                        let (wi, wj) = match a.total_cmp(&b) {
-                            core::cmp::Ordering::Less => (1.0, 0.0),
-                            core::cmp::Ordering::Greater => (0.0, 1.0),
-                            core::cmp::Ordering::Equal => (0.5, 0.5),
-                        };
-                        wins[i][j] += weight * wi;
-                        wins[j][i] += weight * wj;
+                let mut lineup: Vec<usize> = present.iter().map(|x| x.0).collect();
+                lineup.sort_unstable();
+                let id = lineups.iter().position(|l| *l == lineup).unwrap_or_else(|| {
+                    lineups.push(lineup);
+                    lineups.len() - 1
+                });
+                cells.push(Race { date: di, wins, lineup: id });
+            }
+        }
+        Races { cells, lineups }
+    }
+
+    /// Bradley–Terry strengths from the races on the weighted days, starting from `start`.
+    fn ratings(&self, races: &Races, w: &[u32], start: Option<&[f64]>) -> Vec<f64> {
+        let k = self.models.len();
+        let mut won = vec![0.0; k];
+        let mut weight = vec![0.0; races.lineups.len()];
+        for race in &races.cells {
+            let x = f64::from(w[race.date]);
+            if x == 0.0 {
+                continue;
+            }
+            for &(i, v) in &race.wins {
+                won[i] += x * v;
+            }
+            weight[race.lineup] += x;
+        }
+        let mut games = vec![vec![0.0; k]; k];
+        for (lineup, &x) in races.lineups.iter().zip(&weight) {
+            if x == 0.0 {
+                continue;
+            }
+            for &i in lineup {
+                for &j in lineup {
+                    if i != j {
+                        games[i][j] += x;
                     }
                 }
             }
         }
-        bradley_terry(&wins)
+        bradley_terry(&won, &games, start)
     }
 
     fn ranking(&self, board: &Board) -> Ranking {
@@ -527,10 +611,11 @@ impl Table {
             })
             .collect();
         let ratings = if k >= 2 && races.iter().any(|&r| r > 0) {
-            let point = self.ratings(&ones);
+            let cells = self.races();
+            let point = self.ratings(&cells, &ones, None);
             let mut refits: Vec<Vec<f64>> = vec![Vec::with_capacity(RESAMPLES); k];
             for w in &draws {
-                for (i, p) in self.ratings(w).into_iter().enumerate() {
+                for (i, p) in self.ratings(&cells, w, Some(&point)).into_iter().enumerate() {
                     refits[i].push(elo(p));
                 }
             }
@@ -553,6 +638,7 @@ impl Table {
             vec![None; k]
         };
 
+        let mcs = self.mcs(&draws);
         let mut rows: Vec<Row> = (0..k)
             .map(|i| {
                 let model = &self.models[i];
@@ -568,6 +654,7 @@ impl Table {
                     rating: ratings[i],
                     calibration: calibration(&entries),
                     p_value: self.p_value(i),
+                    mcs: mcs[i],
                 }
             })
             .collect();
@@ -612,6 +699,101 @@ impl Table {
         #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
         let m = t / n as f64;
         (n > 0).then(|| if self.metric == Metric::Rmse { m.sqrt() } else { m })
+    }
+
+    /// MCS p-values (Hansen, Lunde & Nason 2011, Econometrica 79(2), Definition 4) by the
+    /// range statistic `T_R = max |t_ij|` and its elimination rule `e_R = argmax_i max_j t_ij`
+    /// (§3.1.2), which the authors' 2014 corrigendum recommends over `T_max`. `d̄_ij` is the
+    /// difference of mean daily losses, `var(d̄_ij)` its variance over the board's paired day
+    /// resamples (iid days, as for Diebold–Mariano on daily losses), and a step's p-value the share
+    /// of resamples whose centred `T*_R` reaches `T_R`. A model's MCS p-value is the largest step
+    /// p-value up to its elimination; the last model's is 1.
+    fn mcs(&self, draws: &[Vec<u32>]) -> Vec<Option<f64>> {
+        let k = self.models.len();
+        let mut out = vec![None; k];
+        if self.series != 1 || self.dates.len() < 2 {
+            return out;
+        }
+        // Candidates: the models scored on every day, with their daily mean losses.
+        #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+        let candidates: Vec<(usize, Vec<f64>)> = (0..k)
+            .filter_map(|i| {
+                Some((
+                    i,
+                    self.totals[i]
+                        .iter()
+                        .map(|c| c.map(|(t, n)| t / n as f64))
+                        .collect::<Option<Vec<f64>>>()?,
+                ))
+            })
+            .collect();
+        let m = candidates.len();
+        if m < 2 {
+            return out;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+        let n = self.dates.len() as f64;
+        let point: Vec<f64> = candidates.iter().map(|(_, l)| l.iter().sum::<f64>() / n).collect();
+        // boot[b][c]: candidate c's mean loss on resample b, minus its sample mean (centred).
+        let boot: Vec<Vec<f64>> = draws
+            .iter()
+            .map(|w| {
+                candidates
+                    .iter()
+                    .zip(&point)
+                    .map(|((_, l), p)| l.iter().zip(w).map(|(x, &c)| x * f64::from(c)).sum::<f64>() / n - p)
+                    .collect()
+            })
+            .collect();
+        #[expect(clippy::cast_precision_loss, reason = "at most 200 resamples")]
+        let b = boot.len() as f64;
+        // t[i][j] and the resampled |t*_ij| need sd_ij, which does not depend on the set.
+        let mut sd = vec![vec![0.0; m]; m];
+        for i in 0..m {
+            for j in (i + 1)..m {
+                let v = boot.iter().map(|r| (r[i] - r[j]).powi(2)).sum::<f64>() / b;
+                sd[i][j] = v.sqrt();
+                sd[j][i] = sd[i][j];
+            }
+        }
+        let t = |i: usize, j: usize| if sd[i][j] > 0.0 { (point[i] - point[j]) / sd[i][j] } else { 0.0 };
+        let mut alive: Vec<usize> = (0..m).collect();
+        let mut running = 0.0_f64;
+        while alive.len() > 1 {
+            let mut t_range = 0.0_f64;
+            let (mut worst, mut worst_t) = (alive[0], f64::NEG_INFINITY);
+            for &i in &alive {
+                let row =
+                    alive.iter().filter(|&&j| j != i).map(|&j| t(i, j)).fold(f64::NEG_INFINITY, f64::max);
+                t_range = t_range.max(row.abs());
+                if row > worst_t {
+                    (worst, worst_t) = (i, row);
+                }
+            }
+            let exceed = boot
+                .iter()
+                .filter(|r| {
+                    let mut most = 0.0_f64;
+                    for (a, &i) in alive.iter().enumerate() {
+                        for &j in &alive[a + 1..] {
+                            if sd[i][j] > 0.0 {
+                                most = most.max((r[i] - r[j]).abs() / sd[i][j]);
+                            }
+                        }
+                    }
+                    most >= t_range
+                })
+                .count();
+            #[expect(clippy::cast_precision_loss, reason = "at most 200 resamples")]
+            let p = exceed as f64 / b;
+            running = running.max(p);
+            out[candidates[worst].0] = Some(running);
+            alive.retain(|&c| c != worst);
+        }
+        if let Some(&last) = alive.first() {
+            out[candidates[last].0] = Some(1.0);
+        }
+        out
     }
 
     fn p_value(&self, i: usize) -> Option<f64> {
@@ -671,25 +853,24 @@ fn percentiles(mut xs: Vec<f64>) -> (f64, f64) {
     (at(0.025), at(0.975))
 }
 
-/// Bradley–Terry strengths from `wins[i][j]` (games i won against j, ties counted half) by
-/// Hunter's MM algorithm (Hunter 2004, Ann. Stat. 32(1), eq. 3), with one virtual draw per model
-/// against an opponent of strength 1 so every strength stays finite (as EnergyBench §3.7).
-/// Normalised to a geometric mean of 1.
-fn bradley_terry(wins: &[Vec<f64>]) -> Vec<f64> {
-    let k = wins.len();
-    let mut p = vec![1.0; k];
+/// Bradley–Terry strengths from each model's wins `won[i]` (ties counted half) and the games
+/// `games[i][j]` between each pair, by Hunter's MM algorithm (Hunter 2004, Ann. Stat. 32(1),
+/// eq. 3), with one virtual draw per model against an opponent of strength 1 so every strength
+/// stays finite (as EnergyBench §3.7). Iterates from `start` (a nearby fit converges in a few
+/// steps) or from 1; normalised to a geometric mean of 1.
+fn bradley_terry(won: &[f64], games: &[Vec<f64>], start: Option<&[f64]>) -> Vec<f64> {
+    let k = won.len();
+    let mut p = start.map_or_else(|| vec![1.0; k], <[f64]>::to_vec);
     for _ in 0..500 {
         let mut next = p.clone();
         for i in 0..k {
-            let w = 0.5 + wins[i].iter().sum::<f64>();
             let mut denominator = 1.0 / (p[i] + 1.0);
             for j in 0..k {
-                let games = wins[i][j] + wins[j][i];
-                if i != j && games > 0.0 {
-                    denominator += games / (p[i] + p[j]);
+                if games[i][j] > 0.0 {
+                    denominator += games[i][j] / (p[i] + p[j]);
                 }
             }
-            next[i] = w / denominator;
+            next[i] = (0.5 + won[i]) / denominator;
         }
         #[expect(clippy::cast_precision_loss, reason = "at most 100 models")]
         let mean_log = next.iter().map(|x| x.ln()).sum::<f64>() / k.max(1) as f64;
@@ -704,6 +885,19 @@ fn bradley_terry(wins: &[Vec<f64>]) -> Vec<f64> {
         }
     }
     p
+}
+
+/// One (series, day): each present model's wins, and its line-up.
+struct Race {
+    date: usize,
+    wins: Vec<(usize, f64)>,
+    lineup: usize,
+}
+
+/// Every race, and the distinct line-ups (sorted model indices) they ran with.
+struct Races {
+    cells: Vec<Race>,
+    lineups: Vec<Vec<usize>>,
 }
 
 fn elo(p: f64) -> f64 {
@@ -735,7 +929,7 @@ impl fmt::Display for Ranking {
         let width = self.rows.iter().map(|r| clean(&r.model).chars().count()).max().unwrap_or(5).max(5);
         writeln!(
             f,
-            "  {:<width$}  days failed  {:>10}  relative (95 %)      skill   rating (95 %)       calib.       p",
+            "  {:<width$}  days failed  {:>10}  relative (95 %)      skill   rating (95 %)       calib.       p     MCS",
             "model", "mean"
         )?;
         for r in &self.rows {
@@ -752,7 +946,7 @@ impl fmt::Display for Ranking {
             );
             writeln!(
                 f,
-                "  {:<width$}  {:>4} {:>6}  {}  {}  {}  {}  {}  {}",
+                "  {:<width$}  {:>4} {:>6}  {}  {}  {}  {}  {}  {}  {}",
                 clean(&r.model),
                 r.days,
                 r.failed,
@@ -762,7 +956,13 @@ impl fmt::Display for Ranking {
                 rating,
                 opt(r.calibration, 6, 3),
                 opt(r.p_value, 6, 3),
+                opt(r.mcs, 6, 3),
             )?;
+        }
+        let set: Vec<String> =
+            self.rows.iter().filter(|r| r.mcs.is_some_and(|p| p >= 0.1)).map(|r| clean(&r.model)).collect();
+        if !set.is_empty() {
+            writeln!(f, "  90 % model confidence set (MCS p ≥ 0.10): {}", set.join(", "))?;
         }
         if self.rows.iter().any(|r| r.days > 0 && r.relative.is_none()) {
             let why = match self.metric {
@@ -799,13 +999,62 @@ mod tests {
 
     #[test]
     fn the_stronger_model_rates_higher_and_ratings_stay_finite() {
-        let wins = vec![vec![0.0, 10.0, 10.0], vec![0.0, 0.0, 10.0], vec![0.0, 0.0, 0.0]];
-        let p = bradley_terry(&wins);
+        let games = vec![vec![0.0, 10.0, 10.0], vec![10.0, 0.0, 10.0], vec![10.0, 10.0, 0.0]];
+        let p = bradley_terry(&[20.0, 10.0, 0.0], &games, None);
         assert!(p[0] > p[1] && p[1] > p[2]);
         assert!(p.iter().all(|x| x.is_finite() && *x > 0.0));
-        let ties = vec![vec![0.0, 5.0], vec![5.0, 0.0]];
-        for x in bradley_terry(&ties) {
+        let ties = vec![vec![0.0, 10.0], vec![10.0, 0.0]];
+        for x in bradley_terry(&[5.0, 5.0], &ties, None) {
             assert!((elo(x) - 1000.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn grouped_races_count_the_same_wins_and_games_as_every_pair() {
+        use crate::{Levels, Quantiles};
+        let l = Levels::new(&[0.5]).unwrap();
+        let mut board = Board::new();
+        let mut d = Date::constant(2026, 1, 1);
+        for day in 0..30_u8 {
+            for m in 0..6_u8 {
+                if (day + m) % 4 == 0 {
+                    continue; // missing: line-ups differ
+                }
+                let error = f64::from((day * 7 + m * 3) % 5); // many ties
+                let scores = Quantiles::from_rows(l.clone(), [[error]]).unwrap().score(&[0.0]).unwrap();
+                board.add("s", &format!("m{m}"), d, scores).unwrap();
+            }
+            d = d.tomorrow().unwrap();
+        }
+        let table = Table::new(&board, Metric::Mae);
+        let k = table.models.len();
+        let w: Vec<u32> = (0..table.dates.len()).map(|i| u32::try_from(i % 3).unwrap()).collect();
+        // Brute force over every pair on every day.
+        let (mut won, mut games) = (vec![0.0; k], vec![vec![0.0; k]; k]);
+        for (di, &x) in w.iter().enumerate() {
+            for i in 0..k {
+                for j in 0..k {
+                    if let (Some(a), Some(b), true) = (table.totals[i][di], table.totals[j][di], i != j) {
+                        games[i][j] += f64::from(x);
+                        won[i] += f64::from(x)
+                            * match a.0.total_cmp(&b.0) {
+                                core::cmp::Ordering::Less => 1.0,
+                                core::cmp::Ordering::Equal => 0.5,
+                                core::cmp::Ordering::Greater => 0.0,
+                            };
+                    }
+                }
+            }
+        }
+        let expected = bradley_terry(&won, &games, None);
+        let got = table.ratings(&table.races(), &w, None);
+        for (a, b) in expected.iter().zip(&got) {
+            assert!((a - b).abs() < 1e-12, "{expected:?} {got:?}");
+        }
+        // A warm start reaches the same fit.
+        let warm = table.ratings(&table.races(), &w, Some(&vec![2.0; k]));
+        for (a, b) in expected.iter().zip(&warm) {
+            assert!((a - b).abs() < 1e-8, "{expected:?} {warm:?}");
         }
     }
 

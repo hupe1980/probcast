@@ -48,11 +48,11 @@ fn main() -> Result<(), probcast::Error> {
 |---|---|
 | Forecasts | `Quantiles`: rows × levels, checked (finite, non-crossing) or refused naming row, level and value; `Day` and `Series` on any grid in any time zone, clock changes included (92/96/100 quarter-hours) |
 | Models | the `Forecaster` trait; `forecast_as_of` cuts history at the issue time, so nothing looks ahead |
-| Baselines | naive-day, naive-week, their blend (with conformal quantiles from their own errors) and climatology |
+| Baselines | naive-day, naive-week, their blend and climatology; `conformal` turns any point forecast into quantiles from its past errors |
 | Ensembles | the median per level of any models |
 | Scores | pinball loss, quantile coverage with Wilson bands, MAE/RMSE/bias of the median, weighted interval score with its three components, interval (Winkler) scores and coverage; one pass, a year of quarter-hours in under a millisecond |
-| Diagnostics | CORP reliability diagrams and the split of the pinball loss into miscalibration, discrimination and uncertainty; Murphy diagrams with dominance |
-| Comparison | relative scores as ratios of sums on shared days (geometric mean across series), paired day-bootstrap intervals, pairwise relative skill, Bradley–Terry ratings on the Elo scale, calibration error, Diebold–Mariano with the Harvey–Leybourne–Newbold correction |
+| Diagnostics | CORP reliability diagrams and the split of the pinball loss into miscalibration, discrimination and uncertainty; Murphy diagrams with dominance; conformal recalibration with a finite-sample coverage guarantee |
+| Comparison | relative scores as ratios of sums on shared days (geometric mean across series), paired day-bootstrap intervals, pairwise relative skill, Bradley–Terry ratings on the Elo scale, calibration error, the model confidence set, Diebold–Mariano with the Harvey–Leybourne–Newbold correction and the Giacomini–White conditional test |
 | Python | `pip install probcast`: the same scores, baselines, diagnostics and board, numpy in and out |
 
 Every score is computed exactly as its paper defines it, or the input is refused with the

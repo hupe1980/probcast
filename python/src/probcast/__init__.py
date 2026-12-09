@@ -20,19 +20,25 @@ from numpy.typing import ArrayLike
 
 from probcast import _probcast
 from probcast._probcast import Board as _Board
-from probcast._probcast import DieboldMariano, Murphy, Ranking, Reliability, Scores
+from probcast._probcast import DieboldMariano, GiacominiWhite, Murphy, Ranking, Reliability, Scores
 
 __all__ = [
     "BASELINES",
     "DECILES",
     "Board",
     "DieboldMariano",
+    "GiacominiWhite",
     "Murphy",
     "Ranking",
     "Reliability",
     "Scores",
+    "conformal",
     "diebold_mariano",
     "forecast",
+    "giacomini_white",
+    "lag1",
+    "point",
+    "recalibrate",
     "murphy",
     "reliability",
     "score",
@@ -113,6 +119,19 @@ def murphy(forecast: ArrayLike, observed: ArrayLike, level: float, levels: Seque
     return _probcast.murphy(_forecast2d(forecast), _array(observed, "observed", 1), level, list(levels))
 
 
+def recalibrate(
+    forecast: ArrayLike, past: ArrayLike, observed: ArrayLike, levels: Sequence[float] = DECILES
+) -> np.ndarray:
+    """``forecast`` with each level shifted so it is covered as often as it says on the
+    ``past`` forecasts and their ``observed`` outcomes (conformalized quantile regression;
+    Romano et al. 2019). NaN outcomes are skipped; level τ needs at least τ/(1−τ) of them.
+    Crossed rows are sorted."""
+    values, rows = _probcast.recalibrate(
+        _forecast2d(forecast), _forecast2d(past), _array(observed, "observed", 1), list(levels)
+    )
+    return np.asarray(values, dtype=np.float64).reshape(rows, -1)
+
+
 def forecast(
     baseline: str,
     history: ArrayLike,
@@ -146,17 +165,90 @@ def forecast(
     return np.asarray(values, dtype=np.float64).reshape(rows, -1)
 
 
+def conformal(
+    centre: ArrayLike,
+    errors: ArrayLike,
+    *,
+    start: _dt.datetime,
+    step_minutes: int,
+    day: _dt.date,
+    tz: str = "Europe/Berlin",
+    day_step_minutes: int | None = None,
+    levels: Sequence[float] = DECILES,
+) -> np.ndarray:
+    """Quantiles around any point forecast: ``centre`` (one value per interval of ``day``) plus
+    the empirical quantiles of the past ``errors`` (observed − forecast, one every
+    ``step_minutes`` from ``start``, NaN where none) in the 28 days before the day, per local
+    hour. Returns one row per interval and one column per level, like ``forecast``.
+    """
+    values, rows = _probcast.conformal(
+        _array(centre, "centre", 1),
+        _array(errors, "errors", 1),
+        _seconds(start, "start"),
+        step_minutes,
+        _day(day),
+        tz,
+        step_minutes if day_step_minutes is None else day_step_minutes,
+        list(levels),
+    )
+    return np.asarray(values, dtype=np.float64).reshape(rows, -1)
+
+
+def point(
+    baseline: str,
+    history: ArrayLike,
+    *,
+    start: _dt.datetime,
+    step_minutes: int,
+    day: _dt.date,
+    tz: str = "Europe/Berlin",
+    day_step_minutes: int | None = None,
+    known_until: _dt.datetime | None = None,
+) -> np.ndarray:
+    """A baseline's point forecast for ``day``, one value per interval, NaN where the history
+    lacks it; arguments as in ``forecast``. With past observations it gives the baseline's
+    errors, for ``conformal`` or ``lag1``."""
+    return np.asarray(
+        _probcast.point(
+            baseline,
+            _array(history, "history", 1),
+            _seconds(start, "start"),
+            step_minutes,
+            _day(day),
+            tz,
+            step_minutes if day_step_minutes is None else day_step_minutes,
+            None if known_until is None else _seconds(known_until, "known_until"),
+        ),
+        dtype=np.float64,
+    )
+
+
+def lag1(values: ArrayLike) -> float | None:
+    """The lag-1 autocorrelation over adjacent observed pairs (NaN: a gap); ``None`` with
+    fewer than 24 pairs or a constant series. For an AR(1) process, ρ per hour is ρ**0.25 per
+    quarter-hour."""
+    return _probcast.lag1(_array(values, "values", 1))
+
+
 def diebold_mariano(differences: ArrayLike, horizon: int = 1) -> DieboldMariano:
     """The Diebold–Mariano test with the Harvey–Leybourne–Newbold correction on loss
     differences (model A − model B); a negative statistic favours A."""
     return _probcast.diebold_mariano(_array(differences, "differences", 1), horizon)
 
 
+def giacomini_white(differences: ArrayLike) -> GiacominiWhite:
+    """The Giacomini–White test of equal conditional predictive ability on daily loss
+    differences (model A − model B): does yesterday's difference predict today's? χ² with 2
+    degrees of freedom; rejects even when the mean difference is zero."""
+    return _probcast.giacomini_white(_array(differences, "differences", 1))
+
+
 class Board:
     """Daily scores of models on series, compared against a reference (naive-week).
 
     >>> board = Board()
-    >>> board.add("DE-LU price", "mine", date(2026, 6, 1), scores)    # doctest: +SKIP
+    >>> board.run_baselines("price", prices, start=t0, step_minutes=15, first=d1, last=d2)  # doctest: +SKIP
+    >>> board.add("price", "mine", date(2026, 6, 1), scores)          # doctest: +SKIP
     >>> print(board.rank("wis"))                                       # doctest: +SKIP
     """
 
@@ -168,6 +260,42 @@ class Board:
     def add(self, series: str, model: str, day: _dt.date, scores: Scores) -> None:
         """Adds one day's scores; a second set for the same (series, model, day) is refused."""
         self._board.add(series, model, _day(day), scores)
+
+    def run_baselines(
+        self,
+        series: str,
+        history: ArrayLike,
+        *,
+        start: _dt.datetime,
+        step_minutes: int,
+        first: _dt.date,
+        last: _dt.date,
+        tz: str = "Europe/Berlin",
+        day_step_minutes: int | None = None,
+        levels: Sequence[float] = DECILES,
+        cutoff: str = "day-start",
+    ) -> None:
+        """Forecasts every day from ``first`` to ``last`` with each baseline (``BASELINES``),
+        scores it against ``history`` and adds it. ``cutoff``: ``"day-start"`` (day-ahead
+        prices) or ``"HH:MM"`` local the day before (``"11:30"`` for metered targets); a
+        baseline that cannot forecast a day is listed in ``failures``."""
+        self._board.run_baselines(
+            series,
+            _array(history, "history", 1),
+            _seconds(start, "start"),
+            step_minutes,
+            _day(first),
+            _day(last),
+            tz,
+            step_minutes if day_step_minutes is None else day_step_minutes,
+            list(levels),
+            cutoff,
+        )
+
+    @property
+    def failures(self) -> list[dict]:
+        """Each (series, model, day) a model could not forecast, with the reason."""
+        return self._board.failures
 
     def rank(self, metric: str = "wis") -> Ranking:
         """Ranks the models by ``"mae"``, ``"rmse"``, ``"wis"`` or ``"pinball"``."""

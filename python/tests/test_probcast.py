@@ -237,3 +237,102 @@ def test_reliability_and_murphy():
     assert len(good.theta) == len(good.value) and good.at(-1e9) == 0.0
     with pytest.raises(ValueError, match="one of the forecast's levels"):
         pc.murphy(forecast, y, 0.3, [0.1, 0.5, 0.9])
+
+
+def test_run_baselines_matches_a_hand_loop_and_lists_failures():
+    start = datetime(2026, 2, 1, tzinfo=UTC)
+    history = weekly(70)
+    first, last = date(2026, 3, 9), date(2026, 3, 20)
+    board = pc.Board()
+    board.run_baselines("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC")
+    by_hand = pc.Board()
+    day = first
+    while day <= last:
+        observed = history[int((datetime(day.year, day.month, day.day, tzinfo=UTC) - start) / timedelta(minutes=15)):][:96]
+        for name in pc.BASELINES:
+            q = pc.forecast(name, history, start=start, step_minutes=15, day=day, tz="UTC",
+                            known_until=datetime(day.year, day.month, day.day, tzinfo=UTC))
+            by_hand.add("load", name, day, pc.score(q, observed))
+        day += timedelta(days=1)
+    assert str(board.rank("wis")) == str(by_hand.rank("wis"))
+    assert board.failures == []
+
+    late = pc.Board()
+    late.run_baselines("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC", cutoff="11:30")
+    failed = {(f["model"], f["day"]) for f in late.failures}
+    assert ("naive-day", first) in failed and ("blend", last) in failed
+    assert all(f["model"] in ("naive-day", "blend") and "cannot forecast" in f["reason"] for f in late.failures)
+    ranking = late.rank("wis")
+    assert ranking.failures == late.failures
+    assert {r["model"] for r in ranking.rows if r["days"] > 0} == {"naive-week", "climatology"}
+
+
+@pytest.mark.parametrize("cutoff", ["1130", "25:00", "11:60", "11.30", ""])
+def test_bad_cutoffs_are_refused(cutoff):
+    with pytest.raises(ValueError, match="day-start, or HH:MM"):
+        pc.Board().run_baselines("s", weekly(40), start=datetime(2026, 2, 1, tzinfo=UTC), step_minutes=15,
+                                 first=date(2026, 3, 9), last=date(2026, 3, 9), tz="UTC", cutoff=cutoff)
+
+
+def test_a_python_backtest_is_fast():
+    import time
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    board = pc.Board()
+    t = time.perf_counter()
+    board.run_baselines("load", weekly(95), start=start, step_minutes=15,
+                        first=date(2026, 2, 5), last=date(2026, 4, 5), tz="Europe/Berlin")
+    assert time.perf_counter() - t < 1.0
+    assert board.rank("wis").days == 60
+
+
+def test_conformal_spreads_past_errors_around_the_centre():
+    day = date(2025, 10, 2)
+    start = datetime(2025, 9, 10, tzinfo=timezone.utc)  # 22 days before
+    errors = np.repeat(np.arange(22) % 11 - 5.0, 24)
+    q = pc.conformal(np.full(24, 100.0), errors, start=start, step_minutes=60, day=day, tz="UTC")
+    assert q.shape == (24, 9)
+    assert (q[:, 0] == 96.0).all() and (q[:, 4] == 100.0).all() and (q[:, 8] == 104.0).all()
+    with pytest.raises(ValueError, match="centre"):
+        pc.conformal(np.full(23, 100.0), errors, start=start, step_minutes=60, day=day, tz="UTC")
+
+
+def test_lag1():
+    assert pc.lag1(np.tile([1.0, -1.0], 30)) == pytest.approx(-1.0)
+    assert pc.lag1(np.ones(50)) is None
+
+
+def test_point_is_the_forecast_median_for_naive_week():
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    history = np.sin(np.arange(96 * 40) * 0.37) * 10 + np.tile(np.arange(96.0), 40)
+    kw = dict(start=start, step_minutes=15, day=date(2026, 2, 5), tz="UTC")
+    p = pc.point("naive-week", history, **kw)
+    assert p.shape == (96,)
+    assert np.array_equal(p, history[96 * 28 : 96 * 29])  # one week before 2026-02-05
+    assert np.isnan(pc.point("naive-week", history[: 96 * 28], **kw)).all()
+
+
+def test_recalibrate_centres_a_biased_forecast():
+    levels = [0.1, 0.5, 0.9]
+    i = np.arange(99.0)
+    observed = i + i % 11 - 5
+    past = np.stack([i - 11, i - 10, i - 9], axis=1)
+    out = pc.recalibrate([[39.0, 40.0, 41.0]], past, observed, levels)
+    assert out.tolist() == [[46.0, 50.0, 54.0]]
+    with pytest.raises(ValueError, match="needs at least 9, found 8"):
+        pc.recalibrate([[39.0, 40.0, 41.0]], past[:8], observed[:8], levels)
+
+
+def test_giacomini_white_and_mcs():
+    d = np.tile([-1.0, 1.0], 100)
+    gw = pc.giacomini_white(d)
+    assert gw.p_value < 0.001 and abs(gw.mean) < 1e-12 and gw.n == 200
+    with pytest.raises(ValueError, match="non-singular"):
+        pc.giacomini_white(np.zeros(10))
+    board = pc.Board()
+    for i in range(40):
+        day = date(2026, 1, 1) + timedelta(days=i)
+        hard = math.sin(i) * 0.5
+        board.add("s", "naive-week", day, pc.score([[3.0 + hard]], [0.0], levels=[0.5]))
+        board.add("s", "mine", day, pc.score([[1.0 + hard + 0.1 * math.cos(i * 7)]], [0.0], levels=[0.5]))
+    rows = {r["model"]: r for r in board.rank("mae").rows}
+    assert rows["mine"]["mcs"] == 1.0 and rows["naive-week"]["mcs"] < 0.05

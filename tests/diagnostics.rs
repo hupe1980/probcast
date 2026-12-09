@@ -1,4 +1,5 @@
-//! CORP decomposition and Murphy diagrams: identities, optimality, refusals, speed.
+//! CORP decomposition, Murphy diagrams and conformal recalibration: identities, optimality,
+//! coverage, refusals, speed.
 
 use std::time::Instant;
 
@@ -180,4 +181,77 @@ fn a_year_of_quarter_hours_decomposes_fast_even_without_discrimination() {
     assert!(r.discrimination.abs() < 1e-6);
     let budget = if cfg!(debug_assertions) { 5.0 } else { 0.1 };
     assert!(took.as_secs_f64() < budget, "{took:?}");
+}
+
+/// A biased, too narrow model of y = x + 3·noise: median x − 2, deciles ± 1.28 around it.
+fn biased(levels: &Levels, xs: &[f64]) -> Quantiles {
+    let z = [-1.2816, -0.8416, -0.5244, -0.2533, 0.0, 0.2533, 0.5244, 0.8416, 1.2816];
+    Quantiles::from_rows(levels.clone(), xs.iter().map(|x| z.map(|z| x - 2.0 + z))).unwrap()
+}
+
+#[test]
+fn recalibration_restores_coverage_out_of_sample() {
+    let l = Levels::deciles();
+    let mut rng = Rng(42);
+    let mut draw = |n: usize| -> (Vec<f64>, Vec<f64>) {
+        let xs: Vec<f64> = (0..n).map(|_| rng.next() * 100.0).collect();
+        let ys = xs.iter().map(|x| x + 3.0 * rng.normal()).collect();
+        (xs, ys)
+    };
+    let (past_x, past_y) = draw(500);
+    let (new_x, new_y) = draw(20_000);
+    let before = biased(&l, &new_x);
+    let after = before.recalibrated(&biased(&l, &past_x), &past_y).unwrap();
+    let coverage = |q: &Quantiles, j: usize| {
+        let hit = q.rows().zip(&new_y).filter(|(r, y)| **y <= r[j]).count();
+        #[expect(clippy::cast_precision_loss, reason = "test counts")]
+        let c = hit as f64 / new_y.len() as f64;
+        c
+    };
+    for (j, level) in l.iter().enumerate() {
+        let (b, a) = (coverage(&before, j), coverage(&after, j));
+        assert!((a - level).abs() < 0.03, "level {level}: {b:.3} before, {a:.3} after");
+        assert!((b - level).abs() > (a - level).abs(), "level {level}: {b:.3} before, {a:.3} after");
+    }
+    // The pinball loss falls too.
+    assert!(after.score(&new_y).unwrap().mean_pinball() < before.score(&new_y).unwrap().mean_pinball());
+}
+
+#[test]
+fn recalibration_refuses_what_it_cannot_do_exactly() {
+    let l = Levels::new(&[0.5, 0.9]).unwrap();
+    let past = Quantiles::from_rows(l.clone(), (0..8).map(|i| [f64::from(i), f64::from(i) + 1.0])).unwrap();
+    let ys: Vec<f64> = (0..8).map(f64::from).collect();
+    let today = Quantiles::from_rows(l.clone(), [[1.0, 2.0]]).unwrap();
+    let e = today.recalibrated(&past, &ys).unwrap_err();
+    assert!(matches!(e, Error::TooFew { needed: 9, found: 8, .. }), "{e}");
+    assert_eq!(e.to_string(), "observed past cases for level 0.9: needs at least 9, found 8");
+    assert!(matches!(today.recalibrated(&past, &ys[..7]), Err(Error::Length { .. })));
+    let mut inf = ys.clone();
+    inf[3] = f64::INFINITY;
+    assert!(matches!(today.recalibrated(&past, &inf), Err(Error::NotFinite { row: 3, .. })));
+    let other = Quantiles::from_rows(Levels::new(&[0.5]).unwrap(), [[1.0]]).unwrap();
+    assert!(matches!(other.recalibrated(&past, &ys), Err(Error::LevelsDiffer { .. })));
+}
+
+#[test]
+fn recalibration_skips_missing_outcomes_and_sorts_crossed_rows() {
+    let l = Levels::new(&[0.1, 0.9]).unwrap();
+    // The 0.1 forecast is always 5 above the outcome, the 0.9 forecast always 5 below.
+    let past =
+        Quantiles::from_rows(l.clone(), (0..20).map(|i| [f64::from(i) + 5.0, f64::from(i) + 5.0])).unwrap();
+    let mut ys: Vec<f64> = (0..20).map(|i| f64::from(i) + if i % 2 == 0 { 0.0 } else { 10.0 }).collect();
+    ys[0] = f64::NAN;
+    let today = Quantiles::from_rows(l, [[0.0, 0.0]]).unwrap();
+    let r = today.recalibrated(&past, &ys).unwrap();
+    // Shifts −5 and +5: no crossing, and the NaN case is ignored rather than poisoning a shift.
+    assert_eq!(r.row(0).unwrap(), &[-5.0, 5.0]);
+    let crossed = Quantiles::from_rows(
+        Levels::new(&[0.1, 0.9]).unwrap(),
+        (0..20).map(|i| [f64::from(i), f64::from(i) + 30.0]),
+    )
+    .unwrap();
+    let ys: Vec<f64> = (0..20).map(f64::from).collect();
+    let r = today.recalibrated(&crossed, &ys).unwrap(); // shifts 0 and −30
+    assert_eq!(r.row(0).unwrap(), &[-30.0, 0.0]);
 }

@@ -124,7 +124,47 @@ impl Baseline {
         }
     }
 
-    fn point(self, history: &Series<'_>, t: Timestamp, tz: &TimeZone) -> Option<f64> {
+    /// The point forecast of each interval of `day` from `history`, NaN where the history lacks
+    /// the value it needs: the value one day or one week earlier at the same local time, their
+    /// mean, or for climatology the median of the previous 28 days at that time (at least 7).
+    ///
+    /// With [`conformal`] this is how the naive baselines are built; on its own it gives the
+    /// errors a scenario model needs (see [`Series::lag1`]).
+    ///
+    /// ```
+    /// use probcast::{Baseline, Day, Series, jiff::civil::date};
+    ///
+    /// let day = Day::new(date(2026, 6, 2), probcast::jiff::tz::TimeZone::UTC, 60)?;
+    /// let yesterday: Vec<f64> = (0..24).map(f64::from).collect();
+    /// let history = Series::new(day.previous()?.start(), 60, &yesterday)?;
+    /// assert_eq!(Baseline::NaiveDay.point(history, &day)[5], 5.0);
+    /// assert!(Baseline::NaiveWeek.point(history, &day)[5].is_nan());
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    #[must_use]
+    pub fn point(self, history: Series<'_>, day: &Day) -> Vec<f64> {
+        let tz = day.tz();
+        let mut seen = Vec::with_capacity(WINDOW_DAYS as usize);
+        day.starts()
+            .map(|t| match self {
+                Self::Climatology => {
+                    seen.clear();
+                    seen.extend(
+                        (1..=WINDOW_DAYS)
+                            .filter_map(|d| same_local_time(t, d, tz).and_then(|s| history.at(s))),
+                    );
+                    if seen.len() < MIN_DAYS {
+                        return f64::NAN;
+                    }
+                    seen.sort_by(f64::total_cmp);
+                    quantile_sorted(&seen, 0.5)
+                }
+                _ => self.point_at(&history, t, tz).unwrap_or(f64::NAN),
+            })
+            .collect()
+    }
+
+    fn point_at(self, history: &Series<'_>, t: Timestamp, tz: &TimeZone) -> Option<f64> {
         let back = |days: i32| same_local_time(t, days, tz).and_then(|s| history.at(s));
         match self {
             Self::NaiveDay => back(1),
@@ -135,37 +175,31 @@ impl Baseline {
     }
 
     fn conformal(self, history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
-        let tz = day.tz();
-        let mut by_hour: BTreeMap<i8, Vec<f64>> = BTreeMap::new();
+        // Its own errors over the window, one past day after the other: a contiguous series, on
+        // the history's own grid where it is coarser than the day's, so an hourly error counts
+        // once on a quarter-hourly day, not four times. If a past day does not fit that grid (a
+        // 30-minute clock change), the whole window stays on the day's grid.
+        let mut days = Vec::with_capacity(WINDOW_DAYS as usize);
         let mut past = day.clone();
         for _ in 0..WINDOW_DAYS {
             past = past.previous()?;
-            for s in past.starts() {
-                if let (Some(y), Some(p)) = (history.at(s), self.point(&history, s, tz)) {
-                    by_hour.entry(local_hour(s, tz)).or_default().push(y - p);
-                }
-            }
+            days.push(past.clone());
         }
-        let mut pooled: Vec<f64> = by_hour.values().flatten().copied().collect();
-        if pooled.len() < MIN_ERRORS {
-            return Err(self.no_history(day, "fewer than 24 of its own errors in the previous 28 days"));
+        let coarse = day.step_minutes().max(history.step_minutes());
+        let regrid: Option<Vec<Day>> =
+            days.iter().map(|d| Day::new(d.date(), d.tz().clone(), coarse).ok()).collect();
+        let (days, step) = regrid.map_or((days, day.step_minutes()), |d| (d, coarse));
+        let mut errors = Vec::with_capacity(days.iter().map(Day::len).sum());
+        for past in days.iter().rev() {
+            let observed = history.on(past);
+            errors.extend(observed.iter().zip(self.point(history, past)).map(|(y, p)| y - p));
         }
-        pooled.sort_by(f64::total_cmp);
-        for errors in by_hour.values_mut() {
-            errors.sort_by(f64::total_cmp);
-        }
-        let mut values = Vec::with_capacity(day.len() * levels.len());
-        for t in day.starts() {
-            let point = self
-                .point(&history, t, tz)
-                .ok_or_else(|| self.no_history(day, "the value it repeats is not in the history"))?;
-            let errors = by_hour
-                .get(&local_hour(t, tz))
-                .filter(|e| e.len() >= MIN_PER_HOUR)
-                .map_or(pooled.as_slice(), Vec::as_slice);
-            values.extend(levels.iter().map(|l| point + quantile_sorted(errors, l)));
-        }
-        Quantiles::new(levels.clone(), values)
+        let start = days.last().map_or(day.start(), Day::start);
+        let errors = Series::new(start, step, &errors)?;
+        let centre = self.point(history, day);
+        around(self.name(), &centre, day, errors, levels, |_, _| {
+            self.no_history(day, "the value it repeats is not in the history")
+        })
     }
 
     fn climatology(history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
@@ -221,6 +255,98 @@ impl FromStr for Baseline {
             known: "naive-day, naive-week, blend, climatology",
         })
     }
+}
+
+/// Quantiles around a point forecast: `centre` (one value per interval of `day`) plus the
+/// empirical quantiles (type 7, Hyndman & Fan 1996) of the past `errors` (observed − forecast,
+/// NaN where none) in the [`WINDOW_DAYS`] days before `day`, per local hour, all hours pooled
+/// where an hour has fewer than five. This is split-conformal prediction (Lei, G'Sell, Rinaldo,
+/// Tibshirani & Wasserman 2018, JASA 113(523), §2.2) without its finite-sample correction, made
+/// local by the hour of day; the naive baselines are built this way.
+///
+/// It turns any point forecast into a probabilistic one: a gradient-boosting model, a vendor's
+/// point forecast, or a later auction's price around the day-ahead price it trades against.
+///
+/// ```
+/// use probcast::{Day, Levels, Series, conformal, jiff::civil::date, jiff::tz::TimeZone};
+///
+/// let day = Day::new(date(2026, 6, 29), TimeZone::UTC, 60)?;
+/// // Four weeks of past errors at every hour: -2, -1, 0, 1, 2 over and over.
+/// let past: Vec<f64> = (0..28 * 24).map(|i| f64::from(i % 5) - 2.0).collect();
+/// let start = day.start() - probcast::jiff::SignedDuration::from_hours(28 * 24);
+/// let errors = Series::new(start, 60, &past)?;
+/// let q = conformal(&vec![100.0; 24], &day, errors, &Levels::new(&[0.1, 0.5, 0.9])?)?;
+/// assert_eq!(q.row(0).unwrap(), &[98.0, 100.0, 102.0]);
+/// # Ok::<(), probcast::Error>(())
+/// ```
+///
+/// # Errors
+/// [`Error::Length`] unless `centre` has one value per interval; [`Error::NotFinite`] for a
+/// centre that is not finite; [`Error::NoHistory`] with fewer than 24 errors in the window.
+pub fn conformal(centre: &[f64], day: &Day, errors: Series<'_>, levels: &Levels) -> Result<Quantiles> {
+    if centre.len() != day.len() {
+        return Err(Error::Length { what: "the centre", expected: day.len(), found: centre.len() });
+    }
+    around("conformal", centre, day, errors, levels, |row, value| Error::NotFinite {
+        what: "a centre value",
+        row,
+        level: None,
+        value,
+    })
+}
+
+/// The shared body of [`conformal`] and the naive baselines; `missing` names a centre that is not
+/// finite, by row and value.
+fn around(
+    model: &str,
+    centre: &[f64],
+    day: &Day,
+    errors: Series<'_>,
+    levels: &Levels,
+    missing: impl Fn(usize, f64) -> Error,
+) -> Result<Quantiles> {
+    let tz = day.tz();
+    let mut first = day.clone();
+    for _ in 0..WINDOW_DAYS {
+        first = first.previous()?;
+    }
+    // Only the window [first day's start, the day's start): nothing after is known yet.
+    let window = errors.before(day.start());
+    let step = i64::from(errors.step_minutes()) * 60;
+    let ahead = first.start().duration_since(errors.start()).as_secs();
+    let skip = usize::try_from((ahead.max(0) + step - 1) / step).unwrap_or(usize::MAX).min(window.len());
+    let mut by_hour: BTreeMap<i8, Vec<f64>> = BTreeMap::new();
+    let mut t = errors.start() + jiff::SignedDuration::from_secs(step * i64::try_from(skip).unwrap_or(0));
+    for &e in &window.values()[skip..] {
+        if !e.is_nan() {
+            by_hour.entry(local_hour(t, tz)).or_default().push(e);
+        }
+        t += jiff::SignedDuration::from_secs(step);
+    }
+    let mut pooled: Vec<f64> = by_hour.values().flatten().copied().collect();
+    if pooled.len() < MIN_ERRORS {
+        return Err(Error::NoHistory {
+            model: model.to_owned(),
+            day: day.date().to_string(),
+            needed: "fewer than 24 of its own errors in the previous 28 days",
+        });
+    }
+    pooled.sort_by(f64::total_cmp);
+    for errors in by_hour.values_mut() {
+        errors.sort_by(f64::total_cmp);
+    }
+    let mut values = Vec::with_capacity(day.len() * levels.len());
+    for (row, (t, &point)) in day.starts().zip(centre).enumerate() {
+        if !point.is_finite() {
+            return Err(missing(row, point));
+        }
+        let errors = by_hour
+            .get(&local_hour(t, tz))
+            .filter(|e| e.len() >= MIN_PER_HOUR)
+            .map_or(pooled.as_slice(), Vec::as_slice);
+        values.extend(levels.iter().map(|l| point + quantile_sorted(errors, l)));
+    }
+    Quantiles::new(levels.clone(), values)
 }
 
 /// The instant `days` days before `t` at the same local wall-clock time in `tz`. In a clock

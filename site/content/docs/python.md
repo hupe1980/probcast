@@ -1,6 +1,6 @@
 +++
 title = "Python"
-description = "The same scores, baselines and board from Python, numpy in and out."
+description = "probcast in Python: scores, baselines, conformal quantiles, diagnostics and model rankings on numpy arrays, computed in Rust."
 weight = 50
 +++
 
@@ -43,23 +43,41 @@ q.shape                                          # (92, 9)
 ```
 
 Datetimes must be timezone-aware; `day` is a civil date in the IANA zone `tz`. `pc.BASELINES`
-lists the names. See [baselines](@/docs/baselines.md) for what each does and which issue time
+lists the names.
+
+Your own point forecast gets quantiles from its past errors the same way:
+
+```python
+q = pc.conformal(my_point, past_errors,          # one value per interval; observed − forecast
+                 start=errors_start, step_minutes=60, day=date(2026, 6, 29))
+pc.point("naive-week", history, start=t0, step_minutes=15, day=d)   # a baseline's point forecast
+pc.lag1(past_errors)                             # lag-1 autocorrelation, for scenarios
+```
+ See [baselines](@/docs/baselines.md) for what each does and which issue time
 fits which target.
 
 ## Compare
 
 ```python
 board = pc.Board()                               # reference: naive-week
-for day, observed in days_and_observations:
-    board.add("load", "naive-week", day, pc.score(naive_week_forecast(day), observed))
+board.run_baselines(                             # every baseline, every day, no look-ahead
+    "load", history, start=start, step_minutes=15,
+    first=date(2026, 9, 1), last=date(2026, 10, 30), cutoff="11:30",
+)
+for day, observed in my_days:                    # your model's forecasts, scored per day
     board.add("load", "my-model", day, pc.score(my_forecast(day), observed))
 ranking = board.rank("wis")                      # "mae", "rmse", "wis", "pinball"
 print(ranking)
 import pandas as pd
 pd.DataFrame(ranking.rows)                       # model, days, relative, relative_low, …
+board.failures                                   # [{"series", "model", "day", "reason"}, …]
 ```
 
-`pc.diebold_mariano(differences, horizon=1)` returns the statistic and p-value. See
+`cutoff` is `"day-start"` (day-ahead prices, the default) or `"HH:MM"` local the day before
+(`"11:30"` for metered load, wind and solar); see [baselines](@/docs/baselines.md#issue-times-no-look-ahead).
+Each row's `mcs` is its model confidence set p-value: the 90 % set of best models is the rows
+with `mcs >= 0.1`. `pc.diebold_mariano(differences, horizon=1)` and
+`pc.giacomini_white(differences)` test two models' daily loss differences. See
 [comparison](@/docs/comparison.md) for what every column means.
 
 ## Diagnostics
@@ -71,6 +89,7 @@ r.levels[0]["forecast"], r.levels[0]["recalibrated"]   # the reliability diagram
 a, b = pc.murphy(f_a, observed, 0.9), pc.murphy(f_b, observed, 0.9)
 a.dominates(b)                                   # better under every consistent score
 a.theta, a.value                                 # the Murphy curve, for plotting
+fixed = pc.recalibrate(forecast, past_forecasts, past_observed, levels)   # conformal repair
 ```
 
 See [diagnostics](@/docs/diagnostics.md).

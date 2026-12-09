@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "probcast"
 dynamic = ["version"]
-description = "Probabilistic energy forecasting: quantile forecasts, baselines, proper scores and honest model comparison, in Rust"
+description = "Probabilistic energy forecasting: quantile forecasts, proper scores, conformal calibration and model comparison with confidence sets, computed in Rust"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"

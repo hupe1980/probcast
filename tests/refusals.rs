@@ -142,3 +142,15 @@ fn unknown_baseline_name() {
     assert!(matches!(e, Error::UnknownName { what: "metric", .. }), "{e}");
     assert_eq!("WIS".parse::<probcast::Metric>().unwrap(), probcast::Metric::Wis);
 }
+
+#[test]
+fn cutoffs_parse_strictly() {
+    use probcast::Cutoff;
+    for bad in ["1130", "25:00", "11:60", "11.30", " 11:30", "", "1:30", "Day-Start", "+1:30"] {
+        let e = bad.parse::<Cutoff>().unwrap_err();
+        assert!(msg(&e).contains("day-start, or HH:MM"), "{bad}: {e}");
+    }
+    for good in ["day-start", "00:00", "11:30", "23:59"] {
+        assert_eq!(good.parse::<Cutoff>().unwrap().to_string(), good);
+    }
+}

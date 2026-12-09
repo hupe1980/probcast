@@ -4,8 +4,8 @@ use probcast::jiff::Timestamp;
 use probcast::jiff::civil::date;
 use probcast::jiff::tz::TimeZone;
 use probcast::{
-    Baseline, Board, Day, Ensemble, Forecaster, Levels, Metric, Quantiles, Series, diebold_mariano,
-    interval_score, median_ensemble, pinball,
+    Baseline, Board, Day, Ensemble, Forecaster, Levels, Metric, Quantiles, Series, conformal,
+    diebold_mariano, interval_score, median_ensemble, pinball,
 };
 
 /// SplitMix64 for reproducible draws without a dependency.
@@ -126,5 +126,10 @@ fn baselines_on_hostile_history_never_panic() {
             }
         }
         let _ = ensemble.forecast(history, &day, &Levels::new(&[0.5]).unwrap());
+        assert!(history.lag1().is_none_or(|r| (-1.0..=1.0).contains(&r)), "round {round}");
+        let centre: Vec<f64> = (0..92 + rng.below(3) - 1).map(|_| rng.value()).collect();
+        if let Ok(q) = conformal(&centre, &day, history, &Levels::deciles()) {
+            assert!(q.values().iter().all(|v| v.is_finite()));
+        }
     }
 }

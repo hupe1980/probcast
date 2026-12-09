@@ -102,16 +102,18 @@ On the synthetic prices of
 
 ```text
 Ranking by WIS against naive-week · 1 series · 60 days · 200 day resamples
-  model        days failed        mean  relative (95 %)      skill   rating (95 %)       calib.       p
-  naive-week     60      0      6.6349  1.000 (1.000–1.000)   1.000  956 (890–1018)        0.007       —
-  blend          60      0      6.9632  1.049 (0.979–1.123)   1.049  1261 (1193–1345)      0.008   0.236
-  ensemble       60      0      7.2359  1.091 (1.001–1.202)   1.091  1114 (1085–1146)      0.019   0.096
-  climatology    60      0      8.5304  1.286 (1.141–1.436)   1.286  962 (890–1022)        0.014   0.000
-  naive-day      60      0     10.3093  1.554 (1.350–1.788)   1.554  707 (645–753)         0.007   0.000
+  model        days failed        mean  relative (95 %)      skill   rating (95 %)       calib.       p     MCS
+  naive-week     60      0      6.6349  1.000 (1.000–1.000)   1.000  956 (890–1018)        0.007       —   1.000
+  blend          60      0      6.9632  1.049 (0.979–1.123)   1.049  1261 (1193–1345)      0.008   0.236   0.220
+  ensemble       60      0      7.2359  1.091 (1.001–1.202)   1.091  1114 (1085–1146)      0.019   0.096   0.165
+  climatology    60      0      8.5304  1.286 (1.141–1.436)   1.286  962 (890–1022)        0.014   0.000   0.000
+  naive-day      60      0     10.3093  1.554 (1.350–1.788)   1.554  707 (645–753)         0.007   0.000   0.000
+  90 % model confidence set (MCS p ≥ 0.10): naive-week, blend, ensemble
 ```
 
 A model beats the reference when its relative score and the whole interval are below 1. Here
-none does: blend wins the most days (highest rating) but loses more on its bad ones. The
+none does: blend wins the most days (highest rating) but loses more on its bad ones, and the
+model confidence set keeps naive-week, blend and the ensemble: 60 days cannot tell them apart. The
 [comparison guide](@/docs/comparison.md) explains every column.
 
 ## Your own model

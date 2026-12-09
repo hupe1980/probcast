@@ -25,8 +25,9 @@ Rank your models against the naive-week reference over many days:
 from datetime import date
 
 board = pc.Board()                                   # reference: naive-week
-board.add("DE-LU price", "mine", date(2026, 6, 1), scores)
-# … one add per series, model and day, including "naive-week" (pc.forecast makes it)
+board.run_baselines("DE-LU price", prices, start=start, step_minutes=15,
+                    first=date(2026, 5, 1), last=date(2026, 6, 30))   # no look-ahead
+board.add("DE-LU price", "mine", date(2026, 6, 1), scores)          # one per model and day
 ranking = board.rank("wis")
 print(ranking)                                       # relative WIS with 95 % intervals, skill, Elo
 rows = ranking.rows                                  # list of dicts: pandas.DataFrame(rows)
@@ -35,8 +36,12 @@ rows = ranking.rows                                  # list of dicts: pandas.Dat
 - `score(forecast, observed, levels=DECILES, *, skip_missing=False)`: every score.
 - `forecast(baseline, history, *, start, step_minutes, day, tz="Europe/Berlin", known_until=None)`:
   naive-day, naive-week, blend or climatology for a delivery day, with no look-ahead.
-- `reliability`, `murphy`: why a forecast scores as it does.
-- `Board`, `diebold_mariano`: the comparison.
+- `conformal(centre, errors, *, start, step_minutes, day)`: quantiles for your own point
+  forecast from its past errors; `point`, `lag1` for a baseline's point forecast and error
+  persistence.
+- `reliability`, `murphy`: why a forecast scores as it does; `recalibrate` repairs it.
+- `Board`, `diebold_mariano`, `giacomini_white`: the comparison; ranking rows carry the
+  model confidence set p-value (`mcs`).
 
 Every refusal is a `ValueError` saying what, where and which value. Wheels: CPython ≥ 3.11 on
 Linux, macOS and Windows.

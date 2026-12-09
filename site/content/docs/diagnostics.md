@@ -1,6 +1,6 @@
 +++
 title = "Diagnostics"
-description = "Why a forecast scores as it does: CORP reliability diagrams, the decomposition of the pinball loss into miscalibration, discrimination and uncertainty, and Murphy diagrams."
+description = "Why a forecast scores as it does: CORP reliability diagrams, the MCB/DSC/UNC split of the pinball loss, Murphy diagrams, and conformal recalibration."
 weight = 25
 +++
 
@@ -80,3 +80,35 @@ assert!(sharp.dominates(&flat) && !flat.dominates(&sharp)); // better under ever
 If one model's curve lies nowhere above the other's, it **dominates**: every user, whatever
 their costs, prefers it. Curves that cross mean the ranking depends on the scoring function, and
 the plot shows for which thresholds each model is better.
+
+## Repairing miscalibration
+
+When the reliability diagram shows a level off, `forecast.recalibrated(&past, &observed)` shifts
+each level by a quantile of the model's past residuals `y − q`: conformalized quantile
+regression (Romano, Patterson & Candès 2019, *NeurIPS* 32, §4), level by level. For level τ the
+shift is the ⌈τ(n+1)⌉-th smallest of the n past residuals, so a new outcome falls at or below the
+shifted quantile with probability at least τ, provided past and new cases are exchangeable.
+That exact order statistic needs n ≥ τ/(1−τ) observed cases (9 for 0.9, 99 for 0.99); with fewer,
+it refuses rather than guess.
+
+{% <rust> %}
+```rust
+use probcast::{Levels, Quantiles};
+
+let l = Levels::new(&[0.1, 0.5, 0.9])?;
+// Outcomes i + e with e cycling −5 … 5; the model is 10 too low and far too narrow.
+let observed: Vec<f64> = (0..99).map(|i| f64::from(i) + f64::from(i % 11) - 5.0).collect();
+let past = Quantiles::from_rows(l.clone(), (0..99).map(|i| {
+    let c = f64::from(i) - 10.0;
+    [c - 1.0, c, c + 1.0]
+}))?;
+let today = Quantiles::from_rows(l, [[39.0, 40.0, 41.0]])?;
+assert_eq!(today.recalibrated(&past, &observed)?.row(0).unwrap(), &[46.0, 50.0, 54.0]);
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+Pass only the cases that resemble the ones to repair (the same hour, the same season) to make
+it local. Shifting levels separately can cross a row; crossed rows are sorted, which never
+raises the pinball loss (Chernozhukov, Fernández-Val & Galichon 2010). Score the result on
+cases the recalibration has not seen: in-sample it looks better than it is.

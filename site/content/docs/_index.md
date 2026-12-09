@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "Guides for probcast: quantile forecasts, baselines, proper scores and honest model comparison."
+description = "Guides for probcast: quantile forecasts, baselines, proper scores, calibration diagnostics and model comparison in Rust and Python."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"

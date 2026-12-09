@@ -1,4 +1,5 @@
-//! The Diebold–Mariano test with the Harvey–Leybourne–Newbold correction.
+//! Tests of equal predictive ability: Diebold–Mariano with the Harvey–Leybourne–Newbold
+//! correction, and the Giacomini–White conditional test.
 
 use crate::{Error, Result};
 
@@ -71,6 +72,81 @@ pub fn diebold_mariano(differences: &[f64], horizon: usize) -> Result<DieboldMar
     let nu = nf - 1.0;
     let p_value = beta_regularized(nu / (nu + statistic * statistic), nu / 2.0, 0.5);
     Ok(DieboldMariano { statistic, p_value, n, horizon })
+}
+
+/// The result of [`giacomini_white`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct GiacominiWhite {
+    /// The Wald statistic, χ² with 2 degrees of freedom under the null.
+    pub statistic: f64,
+    /// Its p-value, `exp(−statistic / 2)`.
+    pub p_value: f64,
+    /// The number of loss differences.
+    pub n: usize,
+    /// The mean loss difference; negative when the first forecast's losses are lower.
+    pub mean: f64,
+}
+
+/// Tests whether two forecasts have equal *conditional* predictive ability: whether yesterday's
+/// relative performance predicts today's. From the loss differences `d_t = L(first)_t −
+/// L(second)_t` of one-step forecasts (one per delivery day, scored daily).
+///
+/// Giacomini & White (2006), Econometrica 74(6), Theorem 1 (the working paper's §3.2, eq. 4):
+/// `T = n Z̄′ Ω̂⁻¹ Z̄` with `Z_{t+1} = h_t d_{t+1}`, `Ω̂ = n⁻¹ Σ Z Z′`, and the test function
+/// `h_t = (1, d_t)′`, so `T` is χ² with 2 degrees of freedom and the p-value is `exp(−T/2)`
+/// exactly. Unlike Diebold–Mariano it also rejects when the mean difference is zero but one
+/// model is predictably better on some days; Lago, Marcjasz, De Schutter & Weron (2021, Applied
+/// Energy 293) recommend it for day-ahead price forecasts.
+///
+/// ```
+/// // A model better on alternate days: equal on average, but predictably so.
+/// let d: Vec<f64> = (0..200).map(|i| if i % 2 == 0 { -1.0 } else { 1.0 }).collect();
+/// let gw = probcast::giacomini_white(&d)?;
+/// assert!(gw.mean.abs() < 1e-12 && gw.p_value < 0.001);
+/// assert!(probcast::diebold_mariano(&d, 1)?.p_value > 0.5); // DM sees nothing
+/// # Ok::<(), probcast::Error>(())
+/// ```
+///
+/// # Errors
+/// [`Error::Length`] with fewer than three differences; [`Error::NotFinite`] for a NaN or
+/// infinity; [`Error::Argument`] when `Ω̂` is singular (for instance, all differences zero).
+pub fn giacomini_white(differences: &[f64]) -> Result<GiacominiWhite> {
+    let len = differences.len();
+    if len < 3 {
+        return Err(Error::Length { what: "loss differences (at least 3)", expected: 3, found: len });
+    }
+    if let Some((row, &value)) = differences.iter().enumerate().find(|(_, d)| !d.is_finite()) {
+        return Err(Error::NotFinite { what: "a loss difference", row, level: None, value });
+    }
+    let n = len - 1;
+    #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+    let nf = n as f64;
+    let (mut z0, mut z1, mut a, mut b, mut c) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for w in differences.windows(2) {
+        let (h, d) = (w[0], w[1]);
+        let (x, y) = (d, h * d); // Z = (1, d_t)′ d_{t+1}
+        z0 += x;
+        z1 += y;
+        a += x * x;
+        b += x * y;
+        c += y * y;
+    }
+    let (z0, z1, a, b, c) = (z0 / nf, z1 / nf, a / nf, b / nf, c / nf);
+    let det = a * c - b * b;
+    // NaN or not clearly positive: singular.
+    if det.is_nan() || det <= f64::EPSILON * a * c {
+        return Err(Error::Argument {
+            what: "the variance of the Giacomini–White moments (Ω̂)",
+            expected: "non-singular",
+            value: det,
+        });
+    }
+    // Z̄′ Ω̂⁻¹ Z̄ for the 2 × 2 case.
+    let statistic = nf * (c * z0 * z0 - 2.0 * b * z0 * z1 + a * z1 * z1) / det;
+    #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+    let mean = differences.iter().sum::<f64>() / len as f64;
+    Ok(GiacominiWhite { statistic, p_value: (-statistic / 2.0).exp(), n: len, mean })
 }
 
 /// ln Γ(x) for x > 0 by the Lanczos approximation, g = 7, nine coefficients (Press, Teukolsky,

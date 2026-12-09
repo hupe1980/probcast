@@ -16,6 +16,26 @@ fn refused(e: probcast::Error) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
+fn zone(tz: &str) -> PyResult<TimeZone> {
+    TimeZone::get(tz).map_err(|e| PyValueError::new_err(format!("time zone {tz:?}: {e}")))
+}
+
+/// Failures as dicts: series, model, day (ISO date), reason.
+fn failures<'py>(py: Python<'py>, failures: &[probcast::Failure]) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let from_iso = py.import("datetime")?.getattr("date")?.getattr("fromisoformat")?;
+    failures
+        .iter()
+        .map(|f| {
+            let d = PyDict::new(py);
+            d.set_item("series", &f.series)?;
+            d.set_item("model", &f.model)?;
+            d.set_item("day", from_iso.call1((f.day.to_string(),))?)?;
+            d.set_item("reason", f.error.to_string())?;
+            Ok(d)
+        })
+        .collect()
+}
+
 /// A float64 buffer of `dims` dimensions, copied out in C order, with its shape.
 fn array(obj: &Bound<'_, PyAny>, what: &str, dims: usize) -> PyResult<(Vec<f64>, Vec<usize>)> {
     let buffer = PyBuffer::<f64>::get(obj)
@@ -194,7 +214,7 @@ fn forecast(
     let (values, _) = array(history, "history", 1)?;
     let history =
         probcast::Series::new(timestamp(start, "start")?, step_minutes, &values).map_err(refused)?;
-    let tz = TimeZone::get(tz).map_err(|e| PyValueError::new_err(format!("time zone {tz:?}: {e}")))?;
+    let tz = zone(tz)?;
     let day = probcast::Day::new(date(day)?, tz, day_step_minutes).map_err(refused)?;
     let levels = self::levels(&levels)?;
     let q = match known_until {
@@ -203,6 +223,64 @@ fn forecast(
     }
     .map_err(refused)?;
     Ok((q.values().to_vec(), q.len()))
+}
+
+/// A baseline's point forecast for one day, NaN where the history lacks it.
+#[pyfunction]
+#[expect(clippy::too_many_arguments, reason = "mirrors the keyword arguments of probcast.point")]
+fn point(
+    baseline: &str,
+    history: &Bound<'_, PyAny>,
+    start: i64,
+    step_minutes: i64,
+    day: &str,
+    tz: &str,
+    day_step_minutes: i64,
+    known_until: Option<i64>,
+) -> PyResult<Vec<f64>> {
+    let baseline: Baseline = baseline.parse().map_err(refused)?;
+    let step_minutes = integer(step_minutes, "step_minutes", "a divisor of 60")?;
+    let day_step_minutes = integer(day_step_minutes, "day_step_minutes", "a divisor of 60")?;
+    let (values, _) = array(history, "history", 1)?;
+    let mut history =
+        probcast::Series::new(timestamp(start, "start")?, step_minutes, &values).map_err(refused)?;
+    if let Some(t) = known_until {
+        history = history.before(timestamp(t, "known_until")?);
+    }
+    let day = probcast::Day::new(date(day)?, zone(tz)?, day_step_minutes).map_err(refused)?;
+    Ok(baseline.point(history, &day))
+}
+
+/// Conformal quantiles around a point forecast, as a flat row-major list and its row count.
+#[pyfunction]
+#[expect(clippy::too_many_arguments, reason = "mirrors the keyword arguments of probcast.conformal")]
+fn conformal(
+    centre: &Bound<'_, PyAny>,
+    errors: &Bound<'_, PyAny>,
+    start: i64,
+    step_minutes: i64,
+    day: &str,
+    tz: &str,
+    day_step_minutes: i64,
+    levels: Vec<f64>,
+) -> PyResult<(Vec<f64>, usize)> {
+    let step_minutes = integer(step_minutes, "step_minutes", "a divisor of 60")?;
+    let day_step_minutes = integer(day_step_minutes, "day_step_minutes", "a divisor of 60")?;
+    let (centre, _) = array(centre, "centre", 1)?;
+    let (values, _) = array(errors, "errors", 1)?;
+    let errors = probcast::Series::new(timestamp(start, "start")?, step_minutes, &values).map_err(refused)?;
+    let day = probcast::Day::new(date(day)?, zone(tz)?, day_step_minutes).map_err(refused)?;
+    let q = probcast::conformal(&centre, &day, errors, &self::levels(&levels)?).map_err(refused)?;
+    Ok((q.values().to_vec(), q.len()))
+}
+
+/// The lag-1 autocorrelation of a series with gaps (NaN), or None.
+#[pyfunction]
+fn lag1(values: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    let (values, _) = array(values, "values", 1)?;
+    let series =
+        probcast::Series::new(probcast::jiff::Timestamp::UNIX_EPOCH, 60, &values).map_err(refused)?;
+    Ok(series.lag1())
 }
 
 /// The CORP decomposition of the pinball loss, per level and on average.
@@ -280,6 +358,24 @@ fn reliability(
     let (observed, _) = array(observed, "observed", 1)?;
     let q = probcast::Quantiles::new(self::levels(&levels)?, values).map_err(refused)?;
     q.reliability(&observed).map(Reliability).map_err(refused)
+}
+
+/// A forecast recalibrated on past forecasts and outcomes, flat row-major with its row count.
+#[pyfunction]
+fn recalibrate(
+    forecast: &Bound<'_, PyAny>,
+    past: &Bound<'_, PyAny>,
+    observed: &Bound<'_, PyAny>,
+    levels: Vec<f64>,
+) -> PyResult<(Vec<f64>, usize)> {
+    let levels = self::levels(&levels)?;
+    let (values, _) = array(forecast, "forecast", 2)?;
+    let (past, _) = array(past, "past", 2)?;
+    let (observed, _) = array(observed, "observed", 1)?;
+    let q = probcast::Quantiles::new(levels.clone(), values).map_err(refused)?;
+    let past = probcast::Quantiles::new(levels, past).map_err(refused)?;
+    let r = q.recalibrated(&past, &observed).map_err(refused)?;
+    Ok((r.values().to_vec(), r.len()))
 }
 
 /// The Murphy diagram of one level: the mean elementary score at every threshold.
@@ -374,6 +470,37 @@ fn diebold_mariano(differences: &Bound<'_, PyAny>, horizon: i64) -> PyResult<Die
     Ok(DieboldMariano { statistic: t.statistic, p_value: t.p_value, n: t.n, horizon: t.horizon })
 }
 
+/// A Giacomini–White conditional test result.
+#[pyclass(frozen, get_all, module = "probcast", name = "GiacominiWhite")]
+struct GiacominiWhite {
+    /// The Wald statistic, χ² with 2 degrees of freedom under the null.
+    statistic: f64,
+    /// Its p-value.
+    p_value: f64,
+    /// Number of loss differences.
+    n: usize,
+    /// Mean loss difference; negative when the first model's losses are lower.
+    mean: f64,
+}
+
+#[pymethods]
+impl GiacominiWhite {
+    fn __repr__(&self) -> String {
+        format!(
+            "GiacominiWhite(statistic={:.6}, p_value={:.6}, n={}, mean={:.6})",
+            self.statistic, self.p_value, self.n, self.mean
+        )
+    }
+}
+
+/// The Giacomini–White test of equal conditional predictive ability.
+#[pyfunction]
+fn giacomini_white(differences: &Bound<'_, PyAny>) -> PyResult<GiacominiWhite> {
+    let (d, _) = array(differences, "differences", 1)?;
+    let t = probcast::giacomini_white(&d).map_err(refused)?;
+    Ok(GiacominiWhite { statistic: t.statistic, p_value: t.p_value, n: t.n, mean: t.mean })
+}
+
 /// A comparison of models over series and days.
 #[pyclass(module = "probcast", name = "Board")]
 struct Board(probcast::Board);
@@ -388,6 +515,40 @@ impl Board {
     /// Adds one day's scores of `model` on `series`; a second set for the same key is refused.
     fn add(&mut self, series: &str, model: &str, day: &str, scores: &Scores) -> PyResult<()> {
         self.0.add(series, model, date(day)?, scores.0.clone()).map_err(refused)
+    }
+
+    /// Runs every built-in baseline over the days `first` to `last` in `tz`, each forecast from
+    /// the history known at `cutoff`.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the keyword arguments of Board.run_baselines")]
+    fn run_baselines(
+        &mut self,
+        series: &str,
+        history: &Bound<'_, PyAny>,
+        start: i64,
+        step_minutes: i64,
+        first: &str,
+        last: &str,
+        tz: &str,
+        day_step_minutes: i64,
+        levels: Vec<f64>,
+        cutoff: &str,
+    ) -> PyResult<()> {
+        let cutoff: probcast::Cutoff = cutoff.parse().map_err(refused)?;
+        let step_minutes = integer(step_minutes, "step_minutes", "a divisor of 60")?;
+        let day_step_minutes = integer(day_step_minutes, "day_step_minutes", "a divisor of 60")?;
+        let (values, _) = array(history, "history", 1)?;
+        let history =
+            probcast::Series::new(timestamp(start, "start")?, step_minutes, &values).map_err(refused)?;
+        let tz = zone(tz)?;
+        let days = probcast::Day::range(date(first)?, date(last)?, &tz, day_step_minutes).map_err(refused)?;
+        let models: Vec<&dyn Forecaster> = Baseline::ALL.iter().map(|b| b as &dyn Forecaster).collect();
+        self.0.run(series, &models, history, &days, &self::levels(&levels)?, cutoff).map_err(refused)
+    }
+
+    /// Every (series, model, day) a model could not forecast, with the reason.
+    #[getter]
+    fn failures<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        failures(py, self.0.failures())
     }
 
     /// Ranks the models by `metric`.
@@ -455,9 +616,16 @@ impl Ranking {
                 d.set_item("provisional", r.rating.map(|e| e.provisional))?;
                 d.set_item("calibration", r.calibration)?;
                 d.set_item("p_value", r.p_value)?;
+                d.set_item("mcs", r.mcs)?;
                 Ok(d)
             })
             .collect()
+    }
+
+    /// The board's failures, as dicts.
+    #[getter]
+    fn failures<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        failures(py, &self.0.failures)
     }
 
     fn __str__(&self) -> String {
@@ -477,13 +645,19 @@ fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Board>()?;
     m.add_class::<Ranking>()?;
     m.add_class::<DieboldMariano>()?;
+    m.add_class::<GiacominiWhite>()?;
     m.add_class::<Reliability>()?;
     m.add_class::<Murphy>()?;
     m.add_function(wrap_pyfunction!(reliability, m)?)?;
     m.add_function(wrap_pyfunction!(murphy, m)?)?;
+    m.add_function(wrap_pyfunction!(recalibrate, m)?)?;
     m.add_function(wrap_pyfunction!(score, m)?)?;
     m.add_function(wrap_pyfunction!(forecast, m)?)?;
+    m.add_function(wrap_pyfunction!(conformal, m)?)?;
+    m.add_function(wrap_pyfunction!(point, m)?)?;
+    m.add_function(wrap_pyfunction!(lag1, m)?)?;
     m.add_function(wrap_pyfunction!(diebold_mariano, m)?)?;
+    m.add_function(wrap_pyfunction!(giacomini_white, m)?)?;
     m.add("DECILES", probcast::Levels::deciles().iter().collect::<Vec<_>>())?;
     m.add("BASELINES", Baseline::ALL.iter().map(Forecaster::name).collect::<Vec<_>>())?;
     Ok(())

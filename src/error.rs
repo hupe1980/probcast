@@ -136,6 +136,15 @@ pub enum Error {
         /// The known names.
         known: &'static str,
     },
+    /// Fewer cases than a method needs.
+    TooFew {
+        /// What was counted.
+        what: String,
+        /// The fewest accepted.
+        needed: usize,
+        /// How many were given.
+        found: usize,
+    },
     /// An argument outside its domain (a level, a seed count, a horizon).
     Argument {
         /// The argument.
@@ -173,6 +182,9 @@ impl fmt::Display for Error {
                 write!(f, "{what}: expected length {expected}, found {found}")
             }
             Self::Empty { what } => write!(f, "{what} is empty"),
+            Self::TooFew { what, needed, found } => {
+                write!(f, "{what}: needs at least {needed}, found {found}")
+            }
             Self::TooLarge { what, limit } => write!(f, "{what} exceeds the limit of {limit}"),
             Self::NotFinite { what, row, level: Some(level), value } => {
                 write!(f, "row {row}, level {level}: {what} is {value}, not a finite number")

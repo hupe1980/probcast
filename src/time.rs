@@ -247,6 +247,48 @@ impl<'a> Series<'a> {
         day.starts().map(|t| self.at(t).unwrap_or(f64::NAN)).collect()
     }
 
+    /// The lag-1 autocorrelation: the Pearson correlation of each observed value with the next,
+    /// over adjacent pairs where both are observed, so gaps are allowed. `None` with fewer than 24
+    /// pairs, a constant series, or values so large that the sums overflow.
+    ///
+    /// On a forecast's errors it is what a scenario model needs to sample paths with the right
+    /// persistence. For an AR(1) process the correlation over k steps is ρᵏ (Box, Jenkins, Reinsel
+    /// & Ljung 2015, *Time Series Analysis*, 5th ed., §3.2), so ρ at a 60-minute step is ρ^¼ at
+    /// 15 minutes, when ρ ≥ 0.
+    ///
+    /// ```
+    /// use probcast::Series;
+    ///
+    /// let errors: Vec<f64> = (0..48).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    /// let s = Series::new("2026-01-01T00:00Z".parse().unwrap(), 60, &errors)?;
+    /// assert!((s.lag1().unwrap() + 1.0).abs() < 1e-12); // alternating: perfectly anti-correlated
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    #[must_use]
+    pub fn lag1(&self) -> Option<f64> {
+        let pairs: Vec<(f64, f64)> = self
+            .values
+            .windows(2)
+            .filter(|w| !w[0].is_nan() && !w[1].is_nan())
+            .map(|w| (w[0], w[1]))
+            .collect();
+        if pairs.len() < 24 {
+            return None;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "a slice length fits an f64 exactly below 2^53")]
+        let n = pairs.len() as f64;
+        let mx = pairs.iter().map(|p| p.0).sum::<f64>() / n;
+        let my = pairs.iter().map(|p| p.1).sum::<f64>() / n;
+        let (mut cov, mut vx, mut vy) = (0.0, 0.0, 0.0);
+        for (x, y) in &pairs {
+            cov += (x - mx) * (y - my);
+            vx += (x - mx) * (x - mx);
+            vy += (y - my) * (y - my);
+        }
+        let r = cov / (vx * vy).sqrt();
+        (vx > 0.0 && vy > 0.0 && r.is_finite()).then(|| r.clamp(-1.0, 1.0))
+    }
+
     /// The start of the first interval.
     #[must_use]
     pub fn start(&self) -> Timestamp {

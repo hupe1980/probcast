@@ -200,7 +200,8 @@ fn names_cannot_rewrite_the_terminal() {
     }
     let table = board.rank(Metric::Mae).to_string();
     assert!(!table.contains('\u{1b}') && !table.contains('\u{7}'), "{table}");
-    assert_eq!(table.lines().count(), 4, "{table}"); // title, header, two rows
+    assert_eq!(table.lines().count(), 5, "{table}"); // title, header, two rows, the MCS
+    assert!(table.lines().last().unwrap().contains("evil\\u{1b}"), "{table}");
 }
 
 #[test]
@@ -233,4 +234,81 @@ fn energybench_settings_follow_the_paper() {
     assert_eq!(Cutoff::DayStart.known_until(&d).unwrap(), d.start());
     assert_eq!(Levels::deciles().len(), 9);
     assert_eq!(Metric::Mae.name(), "MAE");
+}
+
+/// Deterministic noise in [−0.5, 0.5).
+fn noise(i: u64) -> f64 {
+    let mut z = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z ^= z >> 31;
+    #[expect(clippy::cast_precision_loss, reason = "test data")]
+    let u = (z >> 11) as f64 / (1_u64 << 53) as f64;
+    u - 0.5
+}
+
+#[test]
+fn the_model_confidence_set_keeps_the_equals_and_drops_the_clearly_worse() {
+    let mut board = Board::new();
+    for d in 1..=60_u64 {
+        let date = date(2026, 1, 1) + SignedDuration::from_hours(24 * i64::try_from(d).unwrap());
+        let common = noise(d) * 2.0; // a hard day is hard for everyone
+        board.add("load", "naive-week", date, point(3.0 + common + noise(d + 100))).unwrap();
+        board.add("load", "a", date, point(1.0 + common + noise(d + 200))).unwrap();
+        board.add("load", "b", date, point(1.0 + common + noise(d + 300))).unwrap();
+        if d != 7 {
+            board.add("load", "gappy", date, point(1.0 + common)).unwrap();
+        }
+    }
+    let r = board.rank(Metric::Mae);
+    let mcs = |m: &str| r.row(m).unwrap().mcs;
+    assert!(mcs("a").unwrap() >= 0.1 && mcs("b").unwrap() >= 0.1, "{r}");
+    assert!(mcs("naive-week").unwrap() < 0.05, "{r}");
+    assert_eq!(r.rows.iter().filter(|x| x.mcs == Some(1.0)).count(), 1);
+    assert_eq!(mcs("gappy"), None); // missed a day: outside the comparison
+    assert!(r.to_string().contains("90 % model confidence set (MCS p ≥ 0.10): "));
+    // Two series: units differ, so no MCS.
+    board.add("pv", "a", date(2026, 1, 2), point(1.0)).unwrap();
+    assert!(board.rank(Metric::Mae).rows.iter().all(|x| x.mcs.is_none()));
+}
+
+#[test]
+fn a_full_board_of_a_hundred_models_ranks_within_a_second() {
+    let mut board = Board::new();
+    for m in 0..MAX_MODELS {
+        let name = if m == 0 { "naive-week".to_owned() } else { format!("model-{m}") };
+        let mut d = date(2025, 1, 1);
+        for i in 0..365_u64 {
+            #[expect(clippy::cast_precision_loss, reason = "test data")]
+            let level = 1.0 + m as f64 * 0.001;
+            board.add("s", &name, d, point(level + noise(i * 1000 + m as u64))).unwrap();
+            d = d.tomorrow().unwrap();
+        }
+    }
+    let t = Instant::now();
+    let r = board.rank(Metric::Mae);
+    let took = t.elapsed();
+    assert!(r.rows.iter().all(|x| x.mcs.is_some()));
+    let budget = if cfg!(debug_assertions) { 60.0 } else { 1.0 };
+    assert!(took.as_secs_f64() < budget, "{took:?}");
+}
+
+#[test]
+fn identical_models_share_the_confidence_set_without_nan() {
+    let mut board = Board::new();
+    for d in 1..=30_u64 {
+        let date = date(2026, 1, 1) + SignedDuration::from_hours(24 * i64::try_from(d).unwrap());
+        let e = 1.0 + noise(d);
+        board.add("s", "naive-week", date, point(e)).unwrap();
+        board.add("s", "twin", date, point(e)).unwrap(); // zero variance for this pair
+        board.add("s", "worse", date, point(e + 2.0 + noise(d + 50))).unwrap();
+    }
+    let r = board.rank(Metric::Mae);
+    for row in &r.rows {
+        assert!(row.mcs.is_some_and(|p| (0.0..=1.0).contains(&p)), "{r}");
+    }
+    assert!(
+        r.row("twin").unwrap().mcs.unwrap() >= 0.1 && r.row("naive-week").unwrap().mcs.unwrap() >= 0.1,
+        "{r}"
+    );
+    assert!(r.row("worse").unwrap().mcs.unwrap() < 0.05, "{r}");
 }

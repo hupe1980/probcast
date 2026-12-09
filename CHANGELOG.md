@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.0 (2026-12-09)
+
+Calibration you can act on and comparisons that say when models are equal.
+
+- Calibration: `conformal` turns any point forecast into quantiles from its own past errors,
+  per local hour, using only errors known before the day. `Quantiles::recalibrated` repairs a
+  miscalibrated quantile forecast (conformalized quantile regression with the exact order
+  statistic); `Error::TooFew` says how many past cases a level needs.
+- Models: `Baseline::point`, a baseline's point forecast on its own; `Series::lag1`, the lag-1
+  autocorrelation of a series with gaps. The naive baselines are built on `conformal`.
+- Comparison: the model confidence set (Hansen, Lunde & Nason 2011, range statistic) as
+  `Row::mcs`, an `MCS` column and the 90 % set under the table; `giacomini_white`, the
+  conditional predictive ability test. `Cutoff` parses from and prints as `day-start` or
+  `HH:MM`.
+- Speed: ranking 100 models × 365 days takes 0.14 s (was 0.76 s); Bradley–Terry refits use
+  wins and games per line-up and start from the point fit. Results are unchanged.
+- Python: `conformal`, `point`, `lag1`, `recalibrate`, `giacomini_white`; `mcs` in ranking
+  rows; `Board.run_baselines` runs every baseline over a day range at a cut-off;
+  `Board.failures` and `Ranking.failures`.
+
+Changed: baselines on history coarser than the day (hourly history, a quarter-hourly day) count
+each past error once instead of once per interval, so their quantiles differ slightly. The
+printed ranking has an `MCS` column.
+
 ## 0.1.0 (2026-12-09)
 
 The first API; 0.0.1 only reserved the name. The Python package changes from a placeholder to

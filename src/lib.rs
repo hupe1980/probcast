@@ -15,9 +15,9 @@ mod time;
 
 pub use board::{Board, Cutoff, Estimate, Failure, MAX_MODELS, Metric, RESAMPLES, Ranking, Rating, Row};
 pub use diagnostics::{LevelReliability, Murphy, Reliability};
-pub use dm::{DieboldMariano, diebold_mariano};
+pub use dm::{DieboldMariano, GiacominiWhite, diebold_mariano, giacomini_white};
 pub use error::{Error, Result};
-pub use forecaster::{Baseline, Ensemble, Forecaster, WINDOW_DAYS, median_ensemble};
+pub use forecaster::{Baseline, Ensemble, Forecaster, WINDOW_DAYS, conformal, median_ensemble};
 pub use levels::{CentralInterval, Levels};
 pub use quantiles::Quantiles;
 pub use score::{IntervalScores, PointErrors, Scores, Wis, interval_score, pinball};
@@ -30,6 +30,8 @@ mod guides {
     struct GettingStarted;
     #[doc = include_str!("../site/content/docs/diagnostics.md")]
     struct Diagnostics;
+    #[doc = include_str!("../site/content/docs/baselines.md")]
+    struct Baselines;
 }
 
 /// The date-time library probcast's days and series are built on, re-exported so callers use

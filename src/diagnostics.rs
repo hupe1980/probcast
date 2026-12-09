@@ -1,5 +1,5 @@
 //! Why a forecast scores as it does: the CORP reliability diagram and score decomposition, and
-//! Murphy diagrams.
+//! Murphy diagrams; and the conformal repair of a miscalibrated forecast.
 
 use core::cmp::{Ordering, Reverse};
 use core::fmt;
@@ -165,6 +165,90 @@ impl Quantiles {
         })?;
         let alpha = self.levels().iter().nth(j).unwrap_or(level);
         Ok(murphy(&self.forecasts(j), observed, alpha))
+    }
+}
+
+impl Quantiles {
+    /// This forecast with each level shifted so that, on `past` forecasts of the same model and
+    /// their `observed` outcomes, the level is covered as often as it says: conformalized
+    /// quantile regression (Romano, Patterson & Candès 2019, *Advances in Neural Information Processing Systems* 32, §4), level by level.
+    ///
+    /// For level τ the shift is the ⌈τ(n+1)⌉-th smallest past residual `y − q_τ` over the n
+    /// observed cases, so a new outcome falls at or below the shifted quantile with probability
+    /// at least τ when past and new cases are exchangeable. Use it when the reliability diagram
+    /// shows a level off; recalibrate per hour or season by passing only those past cases. Rows
+    /// whose shifted quantiles cross are sorted (Chernozhukov, Fernández-Val & Galichon 2010).
+    /// NaN outcomes are not observed and skipped.
+    ///
+    /// ```
+    /// use probcast::{Levels, Quantiles};
+    ///
+    /// let l = Levels::new(&[0.1, 0.5, 0.9])?;
+    /// // Outcomes i + e with e cycling −5 … 5; the model is 10 too low and far too narrow.
+    /// let observed: Vec<f64> = (0..99).map(|i| f64::from(i) + f64::from(i % 11) - 5.0).collect();
+    /// let past = Quantiles::from_rows(l.clone(), (0..99).map(|i| {
+    ///     let c = f64::from(i) - 10.0;
+    ///     [c - 1.0, c, c + 1.0]
+    /// }))?;
+    /// let today = Quantiles::from_rows(l, [[39.0, 40.0, 41.0]])?;
+    /// // Shifted by the 10th, 50th and 90th of the 99 residuals: wider, and centred.
+    /// assert_eq!(today.recalibrated(&past, &observed)?.row(0).unwrap(), &[46.0, 50.0, 54.0]);
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::LevelsDiffer`] when `past` has other levels; [`Error::Length`] when `observed`
+    /// does not match `past`; [`Error::NotFinite`] for an infinite outcome; [`Error::TooFew`]
+    /// when a level needs more observed cases than given (τ(n+1) > n, so at least 9 for 0.9 and
+    /// 99 for 0.99); [`Error::NotFinite`] when a shifted quantile overflows.
+    pub fn recalibrated(&self, past: &Quantiles, observed: &[f64]) -> Result<Quantiles> {
+        if past.levels() != self.levels() {
+            return Err(Error::LevelsDiffer {
+                expected: self.levels().to_string(),
+                found: past.levels().to_string(),
+            });
+        }
+        if observed.len() != past.len() {
+            return Err(Error::Length {
+                what: "the observations",
+                expected: past.len(),
+                found: observed.len(),
+            });
+        }
+        if let Some((row, &value)) = observed.iter().enumerate().find(|(_, y)| y.is_infinite()) {
+            return Err(Error::NotFinite { what: "the observation", row, level: None, value });
+        }
+        let seen: Vec<usize> = (0..observed.len()).filter(|&i| !observed[i].is_nan()).collect();
+        let n = seen.len();
+        let shifts = self
+            .levels()
+            .basis_points()
+            .iter()
+            .enumerate()
+            .map(|(j, &bp)| {
+                // ⌈τ(n+1)⌉ in integers: τ = bp / 10 000.
+                let k = (usize::from(bp) * (n + 1)).div_ceil(10_000);
+                if k > n {
+                    // ⌈τ(m+1)⌉ ≤ m exactly when m ≥ τ / (1 − τ).
+                    let bp = usize::from(bp);
+                    let needed = bp.div_ceil(10_000 - bp).max(1);
+                    return Err(Error::TooFew {
+                        what: format!(
+                            "observed past cases for level {}",
+                            self.levels().get(j).unwrap_or(0.0)
+                        ),
+                        needed,
+                        found: n,
+                    });
+                }
+                let mut residuals: Vec<f64> =
+                    seen.iter().map(|&i| observed[i] - past.values()[i * past.levels().len() + j]).collect();
+                residuals.sort_by(f64::total_cmp);
+                Ok(residuals[k - 1])
+            })
+            .collect::<Result<Vec<f64>>>()?;
+        let values = self.rows().flat_map(|row| row.iter().zip(&shifts).map(|(q, s)| q + s)).collect();
+        Quantiles::rearranged(self.levels().clone(), values)
     }
 }
 
