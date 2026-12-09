@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "Guides for wattcast: probabilistic energy forecasting."
+description = "Guides for probcast: probabilistic energy forecasting."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"

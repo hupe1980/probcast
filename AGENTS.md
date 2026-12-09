@@ -1,4 +1,4 @@
-# AGENTS.md — wattcast
+# AGENTS.md — probcast
 
 Probabilistic energy forecasting in Rust: one interface for load, PV, wind and price forecasts as quantiles, baselines, ensembles and proper scoring. `README.md` describes the product and `site/content/docs/` the guides; this file
 holds the standing rules for an agent.

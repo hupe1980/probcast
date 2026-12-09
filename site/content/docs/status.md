@@ -1,10 +1,10 @@
 +++
 title = "Status"
-description = "What wattcast implements today, and what the first release brings."
+description = "What probcast implements today, and what the first release brings."
 weight = 120
 +++
 
-wattcast is **reserved**: version 0.0.1 holds the name on crates.io and PyPI and the project
+probcast is **reserved**: version 0.0.1 holds the name on crates.io and PyPI and the project
 setup, and has no API yet.
 
 ## Planned for the first release

@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "wattcast"
+name = "probcast"
 version = "0.0.1"

@@ -36,12 +36,12 @@ jobs:
         id: package
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "wattcast") | .version')
+            jq -er '.packages[] | select(.name == "probcast") | .version')
           if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Tag must match the package version v$version"
             exit 1
           fi
-          published=$(curl -fsSL --retry 3 https://index.crates.io/wa/tt/wattcast |
+          published=$(curl -fsSL --retry 3 https://index.crates.io/pr/ob/probcast |
             jq -sr --arg v "$version" '
               if any(.[]; .vers == $v and .yanked) then error("version is yanked")
               else any(.[]; .vers == $v) end')

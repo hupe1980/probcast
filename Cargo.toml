@@ -1,12 +1,12 @@
 [package]
-name = "wattcast"
+name = "probcast"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Probabilistic energy forecasting in Rust: one interface for load, PV, wind and price forecasts as quantiles, baselines, ensembles and proper scoring"
-documentation = "https://docs.rs/wattcast"
-homepage = "https://hupe1980.github.io/wattcast/"
-repository = "https://github.com/hupe1980/wattcast"
+documentation = "https://docs.rs/probcast"
+homepage = "https://hupe1980.github.io/probcast/"
+repository = "https://github.com/hupe1980/probcast"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 keywords = ["forecasting", "energy", "probabilistic", "quantile", "time-series"]

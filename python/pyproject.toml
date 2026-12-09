@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 # A placeholder that reserves the name; the first release replaces it with a maturin build
 # of the Rust crate.
 [project]
-name = "wattcast"
+name = "probcast"
 version = "0.0.1"
 description = "Probabilistic energy forecasting in Rust: one interface for load, PV, wind and price forecasts as quantiles, baselines, ensembles and proper scoring"
 readme = "README.md"
@@ -22,5 +22,5 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://hupe1980.github.io/wattcast/"
-Source = "https://github.com/hupe1980/wattcast"
+Homepage = "https://hupe1980.github.io/probcast/"
+Source = "https://github.com/hupe1980/probcast"

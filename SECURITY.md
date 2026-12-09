@@ -1,6 +1,6 @@
 # Security policy
 
-wattcast will read forecasts and observations from files and other parties. On any input, each of these
+probcast will read forecasts and observations from files and other parties. On any input, each of these
 is a bug; please report it privately:
 
 - a panic, a hang, or unbounded memory;
@@ -10,7 +10,7 @@ is a bug; please report it privately:
 ## Reporting
 
 Please report vulnerabilities privately through
-[GitHub security advisories](https://github.com/hupe1980/wattcast/security/advisories/new)
+[GitHub security advisories](https://github.com/hupe1980/probcast/security/advisories/new)
 rather than a public issue.
 
 ## Supported versions
