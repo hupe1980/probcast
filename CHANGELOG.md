@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0 (2026-12-11)
+
+Sampled paths, and the scores that judge them.
+
+- Paths: `Quantiles::sample` draws trajectories that follow the forecast in each interval and a
+  `Copula` between them. `Copula::fit` learns the dependence from past forecasts and outcomes,
+  `Copula::ar1` assumes it from one correlation; `Copula::select` with `Day::slots` serves
+  clock-change days.
+- Scores: `Paths::energy_score` and `Paths::variogram_score`, for paths from any source;
+  `Paths::quantiles` turns samples into quantiles.
+- Errors: `Error::PastDay` names the past day that was refused.
+- Python: `Copula`, `sample`, `energy_score`, `variogram_score`, `day_slots`.
+- Documentation: a guide to paths, and EnergyBench's public forecasts scored with probcast.
+
 ## 0.2.0 (2026-12-09)
 
 Calibration you can act on and comparisons that say when models are equal.

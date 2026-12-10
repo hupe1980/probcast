@@ -2,6 +2,9 @@
 title = "Baselines"
 description = "The four built-in baselines, the median ensemble, issue times without look-ahead, conformal quantiles for any point forecast, and bringing your own model."
 weight = 30
+
+[extra]
+seo_title = "Naive and conformal baselines for energy forecasts"
 +++
 
 Every comparison needs a reference that is always there. probcast's baselines need nothing but
@@ -76,8 +79,8 @@ assert_eq!(q.len(), 24);
 ```
 {% </rust> %}
 
-For scenarios, `Series::lag1` gives the lag-1 autocorrelation of the errors (gaps allowed). For
-an AR(1) process it converts between steps as ρᵏ, so ρ per hour is ρ^¼ per quarter-hour.
+To draw scenarios from the quantiles, see [paths](@/docs/paths.md). `Series::lag1` gives the
+persistence of the errors they need; ρ per hour is ρ^¼ per quarter-hour.
 
 ## Your own model
 

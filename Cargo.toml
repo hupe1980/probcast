@@ -1,9 +1,9 @@
 [package]
 name = "probcast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Probabilistic energy forecasting in Rust: quantile forecasts for load, PV, wind and prices, proper scores, baselines, conformal calibration and model comparison"
+description = "Probabilistic energy forecasting: quantile forecasts and sampled paths for load, PV, wind and prices, proper scores, baselines, conformal calibration and model comparison"
 documentation = "https://docs.rs/probcast"
 homepage = "https://hupe1980.github.io/probcast/"
 repository = "https://github.com/hupe1980/probcast"

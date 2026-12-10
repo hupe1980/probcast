@@ -1,6 +1,6 @@
 # probcast
 
-**Probabilistic energy forecasting in Rust: one interface for load, PV, wind and price forecasts as quantiles, baselines, ensembles and proper scoring.**
+**Probabilistic energy forecasting in Rust and Python: one interface for load, PV, wind and price forecasts as quantiles and paths, with baselines, proper scores and honest model comparison.**
 
 [![CI](https://github.com/hupe1980/probcast/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/probcast/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/probcast.svg)](https://crates.io/crates/probcast)
@@ -51,9 +51,13 @@ fn main() -> Result<(), probcast::Error> {
 | Baselines | naive-day, naive-week, their blend and climatology; `conformal` turns any point forecast into quantiles from its past errors |
 | Ensembles | the median per level of any models |
 | Scores | pinball loss, quantile coverage with Wilson bands, MAE/RMSE/bias of the median, weighted interval score with its three components, interval (Winkler) scores and coverage; one pass, a year of quarter-hours in under a millisecond |
+| Paths | trajectories from a quantile forecast with a Gaussian copula learned from past days; energy and variogram scores, for paths from any model |
 | Diagnostics | CORP reliability diagrams and the split of the pinball loss into miscalibration, discrimination and uncertainty; Murphy diagrams with dominance; conformal recalibration with a finite-sample coverage guarantee |
 | Comparison | relative scores as ratios of sums on shared days (geometric mean across series), paired day-bootstrap intervals, pairwise relative skill, Bradley–Terry ratings on the Elo scale, calibration error, the model confidence set, Diebold–Mariano with the Harvey–Leybourne–Newbold correction and the Giacomini–White conditional test |
-| Python | `pip install probcast`: the same scores, baselines, diagnostics and board, numpy in and out |
+| Python | `pip install probcast`: the same scores, baselines, paths, diagnostics and board, numpy in and out |
+
+See it on real data: [EnergyBench's public forecasts](https://hupe1980.github.io/probcast/docs/energybench/),
+scored with probcast.
 
 Every score is computed exactly as its paper defines it, or the input is refused with the
 reason; the sources are cited on each item of the API reference.

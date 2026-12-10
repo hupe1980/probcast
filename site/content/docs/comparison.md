@@ -2,6 +2,9 @@
 title = "Comparison"
 description = "Rank forecasting models: relative scores with bootstrap intervals, Bradley–Terry ratings, the model confidence set, Diebold–Mariano and Giacomini–White tests."
 weight = 40
+
+[extra]
+seo_title = "Compare forecasting models: relative WIS and MCS"
 +++
 
 A [`Board`](https://docs.rs/probcast/latest/probcast/struct.Board.html) holds one set of
@@ -75,4 +78,5 @@ EnergyBench (arXiv 2611.07784) scores the deciles by relative MAE against naive-
 of sums, combined by geometric mean, rated by Bradley–Terry with 200 day resamples, with
 forecasts issued at 11:30 the day before. The same board reproduces it locally:
 `Levels::deciles()`, `Metric::Mae`, the default reference, `Cutoff::DayStart` for prices and
-`Cutoff::DayBefore { hour: 11, minute: 30 }` for measured targets.
+`Cutoff::DayBefore { hour: 11, minute: 30 }` for measured targets. Its public forecasts, scored with
+probcast, are [here](@/docs/energybench.md).

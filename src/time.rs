@@ -140,6 +140,32 @@ impl Day {
         })
     }
 
+    /// For each interval, its index by local time in an ordinary 24-hour day: `0..len` on most
+    /// days. A spring clock change skips the missing hour's indices, an autumn one repeats them.
+    ///
+    /// With [`Copula::select`](crate::Copula::select) it carries a dependence learned on ordinary
+    /// days over to the 92- and 100-interval ones.
+    ///
+    /// ```
+    /// use probcast::{Day, jiff::civil::date};
+    ///
+    /// let spring = Day::berlin(date(2026, 3, 29))?.slots(); // 02:00 to 03:00 does not exist
+    /// assert_eq!((spring.len(), spring[7], spring[8]), (92, 7, 12));
+    /// let autumn = Day::berlin(date(2026, 10, 25))?.slots(); // 02:00 to 03:00 happens twice
+    /// assert_eq!((autumn.len(), autumn[8], autumn[12]), (100, 8, 8));
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    #[must_use]
+    pub fn slots(&self) -> Vec<usize> {
+        self.starts()
+            .map(|t| {
+                let local = t.to_zoned_datetime(self.tz.clone());
+                let minute = i32::from(local.hour()) * 60 + i32::from(local.minute());
+                usize::try_from(minute / i32::from(self.step)).unwrap_or(0)
+            })
+            .collect()
+    }
+
     /// The day before, on the same grid.
     ///
     /// # Errors

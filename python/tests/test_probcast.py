@@ -336,3 +336,71 @@ def test_giacomini_white_and_mcs():
         board.add("s", "mine", day, pc.score([[1.0 + hard + 0.1 * math.cos(i * 7)]], [0.0], levels=[0.5]))
     rows = {r["model"]: r for r in board.rank("mae").rows}
     assert rows["mine"]["mcs"] == 1.0 and rows["naive-week"]["mcs"] < 0.05
+
+
+PATHS = json.loads((Path(__file__).parents[2] / "tests" / "fixtures" / "paths.json").read_text())
+
+
+@pytest.mark.parametrize("case", PATHS, ids=[f"{c['steps']} steps" for c in PATHS])
+def test_path_scores_equal_the_independent_fixtures(case):
+    paths = np.array(case["values"]).reshape(-1, case["steps"])
+    assert math.isclose(pc.energy_score(paths, case["observed"]), case["energy"], rel_tol=1e-12)
+    for p, score in case["variogram"]:
+        assert math.isclose(pc.variogram_score(paths, case["observed"], p), score, rel_tol=1e-12)
+
+
+def test_paths_from_history_to_score():
+    rng = np.random.default_rng(1)
+    z = np.array([-1.2815515655446004, 0.0, 1.2815515655446004])
+    levels = [0.1, 0.5, 0.9]
+    past = np.broadcast_to(50 + 5 * z, (30, 96, 3))
+    observed = 50 + 5 * rng.normal(size=(30, 1)) * np.ones((1, 96))      # days off by one amount
+    copula = pc.Copula.fit(past, observed, levels)
+    assert copula.steps == 96 and repr(copula) == "Copula(steps=96)"
+    assert np.allclose(copula.correlation(), 1.0)
+    drawn = pc.sample(past[0], copula, levels, paths=400, seed=3)
+    assert drawn.shape == (400, 96) and drawn.flags.writeable
+    assert np.allclose(drawn, drawn[:, :1])                               # and so are the paths
+    assert np.array_equal(drawn, pc.sample(past[0], copula, levels, paths=400, seed=3))
+    apart = pc.sample(past[0], pc.Copula.ar1(96, 0.0), levels, paths=400, seed=3)
+    y = np.full(96, 56.0)
+    assert pc.energy_score(drawn, y) < pc.energy_score(apart, y)
+    assert pc.variogram_score(drawn, y) < pc.variogram_score(apart, y)
+
+    spring = copula.select(pc.day_slots(date(2026, 3, 29)))
+    assert pc.sample(past[0][:92], spring, levels).shape == (200, 92)
+
+
+@pytest.mark.parametrize(
+    "call, needle",
+    [
+        (lambda: pc.Copula.fit(np.ones((12, 4, 9)), np.ones((12, 5))), "days × steps"),
+        (lambda: pc.Copula.fit(np.ones((12, 4, 3)), np.ones((12, 4))), "9 levels"),
+        (lambda: pc.Copula.fit(np.ones((0, 4, 9)), np.ones((0, 4))), "empty"),
+        (lambda: pc.Copula.fit(np.ones((12, 0, 9)), np.ones((12, 0))), "empty"),
+        (lambda: pc.Copula.fit(np.ones((9, 4, 9)), np.ones((9, 4))), "at least 10, found 9"),
+        (lambda: pc.Copula.fit(np.ones((12, 4, 9)), np.full((12, 4), np.nan)), "past day 0: row 0"),
+        (lambda: pc.Copula.ar1(96, 1.0), "rho is 1"),
+        (lambda: pc.Copula.ar1(-1, 0.5), "steps is -1"),
+        (lambda: pc.Copula.ar1(2**40, 0.5), "limit of 2000"),
+        (lambda: pc.Copula.ar1(4, 0.5).select([4]), "a selected step is 4"),
+        (lambda: pc.Copula.ar1(4, 0.5).select([-1]), "a step is -1"),
+        (lambda: pc.sample(np.ones((4, 9)), "ar1"), "must be a Copula, not str"),
+        (lambda: pc.sample(np.ones((4, 9)), pc.Copula.ar1(3, 0.5)), "the copula's steps"),
+        (lambda: pc.sample(np.ones((4, 9)), pc.Copula.ar1(4, 0.5), paths=10**9), "limit of 10000"),
+        (lambda: pc.sample(np.ones((4, 9)), pc.Copula.ar1(4, 0.5), paths=-5), "paths is -5"),
+        (lambda: pc.sample(np.ones((4, 9)), pc.Copula.ar1(4, 0.5), seed=-1), "seed is -1"),
+        (lambda: pc.energy_score(np.ones((5, 4)), np.ones(3)), "observations"),
+        (lambda: pc.energy_score(np.ones((5, 0)), np.ones(0)), "no steps"),
+        (lambda: pc.variogram_score(np.ones((5, 4)), np.ones(4), 0.0), "the order p is 0"),
+        (lambda: pc.day_slots(date(2026, 3, 29), step_minutes=7), "does not divide an hour"),
+    ],
+)
+def test_path_refusals(call, needle):
+    with pytest.raises(ValueError, match=re.escape(needle)):
+        call()
+
+
+def test_a_copula_is_made_by_fit_or_ar1():
+    with pytest.raises(TypeError, match="Copula.fit"):
+        pc.Copula()

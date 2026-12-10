@@ -1,7 +1,7 @@
 # Security policy
 
-probcast will read forecasts and observations from files and other parties. On any input, each of these
-is a bug; please report it privately:
+probcast scores forecasts and observations that may come from other parties. On any input, each of
+these is a bug; please report it privately:
 
 - a panic, a hang, or unbounded memory;
 - a score that differs from its documented definition for any input, including empty or non-finite values;

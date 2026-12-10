@@ -1,7 +1,7 @@
 # probcast
 
-Probabilistic energy forecasting: quantile forecasts, baselines, proper scores and honest model
-comparison for load, PV, wind and prices. Computed by the Rust crate
+Probabilistic energy forecasting: quantile forecasts, sampled paths, baselines, proper scores and
+honest model comparison for load, PV, wind and prices. Computed by the Rust crate
 [`probcast`](https://crates.io/crates/probcast); numpy in, numpy out.
 
 ```bash
@@ -39,6 +39,8 @@ rows = ranking.rows                                  # list of dicts: pandas.Dat
 - `conformal(centre, errors, *, start, step_minutes, day)`: quantiles for your own point
   forecast from its past errors; `point`, `lag1` for a baseline's point forecast and error
   persistence.
+- `Copula.fit`, `Copula.ar1`, `sample`: scenarios from a quantile forecast; `energy_score` and
+  `variogram_score` judge them.
 - `reliability`, `murphy`: why a forecast scores as it does; `recalibrate` repairs it.
 - `Board`, `diebold_mariano`, `giacomini_white`: the comparison; ranking rows carry the
   model confidence set p-value (`mcs`).

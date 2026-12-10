@@ -24,7 +24,7 @@
   <section class="hero">
     <p class="eyebrow">Rust library · Python package · MIT or Apache-2.0</p>
     <h1>Probabilistic energy forecasting, scored honestly</h1>
-    <p class="lede">Quantile forecasts for load, PV, wind and prices: proper scores, baselines without look-ahead, conformal calibration, and model rankings that say when models are equal.</p>
+    <p class="lede">Quantile forecasts for load, PV, wind and prices: proper scores, baselines without look-ahead, conformal calibration, sampled paths, and model rankings that say when models are equal.</p>
     <p class="install"><code>cargo add probcast</code> · <code>pip install probcast</code></p>
     <div class="cta">
       <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
@@ -39,7 +39,9 @@
       <a class="card card-link" href="{{ get_url(path='@/docs/scores.md') }}"><h3>Proper scores</h3><p>Pinball loss, weighted interval score with its components, interval scores, coverage with Wilson bands, MAE/RMSE/bias. A year of quarter-hours in under a millisecond.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/diagnostics.md') }}"><h3>Diagnostics</h3><p>CORP reliability diagrams, the split of the score into miscalibration, discrimination and uncertainty, Murphy diagrams, and conformal recalibration to repair it.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/baselines.md') }}"><h3>Baselines</h3><p>Naive-day, naive-week, blend and climatology; conformal quantiles for any point forecast; a median ensemble; forecasts cut at the issue time.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/paths.md') }}"><h3>Paths</h3><p>Scenarios from quantile forecasts with a Gaussian copula learned from past days, judged by the energy and variogram scores. Clock-change days included.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/comparison.md') }}"><h3>Comparison</h3><p>Relative scores on shared days with day-bootstrap intervals, pairwise skill, Bradley–Terry ratings, the model confidence set, and Diebold–Mariano and Giacomini–White tests.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/energybench.md') }}"><h3>EnergyBench results</h3><p>Public day-ahead forecasts of European prices, load, wind and solar, scored: relative WIS with intervals, coverage, reliability and paths.</p></a>
     </div>
   </section>
 

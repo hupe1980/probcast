@@ -2,6 +2,9 @@
 title = "Diagnostics"
 description = "Why a forecast scores as it does: CORP reliability diagrams, the MCB/DSC/UNC split of the pinball loss, Murphy diagrams, and conformal recalibration."
 weight = 25
+
+[extra]
+seo_title = "Reliability and Murphy diagrams for quantiles"
 +++
 
 A score says how good a forecast is, not why. Two diagnostics answer that.

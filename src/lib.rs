@@ -3,22 +3,26 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod board;
+mod copula;
 mod diagnostics;
 mod dm;
 mod error;
 mod forecaster;
 mod levels;
+mod paths;
 mod quantiles;
 mod score;
 mod stats;
 mod time;
 
 pub use board::{Board, Cutoff, Estimate, Failure, MAX_MODELS, Metric, RESAMPLES, Ranking, Rating, Row};
+pub use copula::Copula;
 pub use diagnostics::{LevelReliability, Murphy, Reliability};
 pub use dm::{DieboldMariano, GiacominiWhite, diebold_mariano, giacomini_white};
 pub use error::{Error, Result};
 pub use forecaster::{Baseline, Ensemble, Forecaster, WINDOW_DAYS, conformal, median_ensemble};
 pub use levels::{CentralInterval, Levels};
+pub use paths::{MAX_PATHS, MAX_STEPS, Paths};
 pub use quantiles::Quantiles;
 pub use score::{IntervalScores, PointErrors, Scores, Wis, interval_score, pinball};
 pub use time::{Day, Series};
@@ -32,6 +36,8 @@ mod guides {
     struct Diagnostics;
     #[doc = include_str!("../site/content/docs/baselines.md")]
     struct Baselines;
+    #[doc = include_str!("../site/content/docs/paths.md")]
+    struct Paths;
 }
 
 /// The date-time library probcast's days and series are built on, re-exported so callers use

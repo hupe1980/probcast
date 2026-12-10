@@ -1,6 +1,6 @@
 +++
 title = "probcast"
-description = "Probabilistic energy forecasting in Rust and Python: quantile forecasts for load, PV, wind and prices, proper scores, conformal calibration, model rankings."
+description = "Probabilistic energy forecasting in Rust and Python: quantile forecasts, sampled paths, proper scores, conformal calibration and model rankings with confidence sets."
 template = "index.html"
 
 [[extra.faq]]
@@ -28,10 +28,14 @@ q = "How do I fix a miscalibrated quantile forecast?"
 a = "Shift each level by a quantile of the model's past residuals: conformalized quantile regression (Romano, Patterson & Candès 2019). probcast's recalibrated uses the exact order statistic, so each level is covered at least as often as it says when past and new cases are exchangeable."
 
 [[extra.faq]]
+q = "How do I generate scenarios from a quantile forecast?"
+a = "Learn how the intervals move together from past forecasts and outcomes, then sample: a Gaussian copula joins the quantiles of each interval into equally likely paths. In probcast that is Copula::fit and sample; the energy score and the variogram score tell whether the paths are good."
+
+[[extra.faq]]
 q = "Does probcast train models?"
 a = "No. Models come from any library; probcast defines the forecast, scores it and compares models. It does no I/O."
 
 [[extra.faq]]
 q = "Can I use it from Python?"
-a = "Yes: pip install probcast gives the same scores, baselines, diagnostics and board, numpy in and out, computed by the Rust crate."
+a = "Yes: pip install probcast gives the same scores, baselines, paths, diagnostics and board, numpy in and out, computed by the Rust crate."
 +++

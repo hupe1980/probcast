@@ -2,6 +2,9 @@
 title = "Scores"
 description = "Pinball loss, coverage, WIS and its components, interval scores and median errors: what each measures and where it comes from."
 weight = 20
+
+[extra]
+seo_title = "Pinball loss, WIS and coverage explained"
 +++
 
 `Quantiles::score(&observed)` computes every score in one pass. Each is the average over cases
@@ -78,4 +81,8 @@ built, naming the row, both levels and both values. If your model is known to cr
 (Chernozhukov, Fernández-Val & Galichon 2010, *Econometrica* 78(3)); it is a choice you make
 explicitly, never a silent repair.
 
-To see *why* a forecast scores as it does, see [diagnostics](@/docs/diagnostics.md).
+## What these scores do not see
+
+These scores judge each interval alone. For trajectories over several intervals, see the energy
+and variogram scores of [paths](@/docs/paths.md#are-the-paths-any-good). To see *why* a forecast
+scores as it does, see [diagnostics](@/docs/diagnostics.md).

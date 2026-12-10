@@ -136,6 +136,13 @@ pub enum Error {
         /// The known names.
         known: &'static str,
     },
+    /// One of several past days was refused.
+    PastDay {
+        /// Its position in the input, from 0.
+        index: usize,
+        /// Why.
+        source: Box<Error>,
+    },
     /// Fewer cases than a method needs.
     TooFew {
         /// What was counted.
@@ -185,6 +192,7 @@ impl fmt::Display for Error {
             Self::TooFew { what, needed, found } => {
                 write!(f, "{what}: needs at least {needed}, found {found}")
             }
+            Self::PastDay { index, source } => write!(f, "past day {index}: {source}"),
             Self::TooLarge { what, limit } => write!(f, "{what} exceeds the limit of {limit}"),
             Self::NotFinite { what, row, level: Some(level), value } => {
                 write!(f, "row {row}, level {level}: {what} is {value}, not a finite number")
@@ -222,7 +230,14 @@ impl fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::PastDay { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl From<jiff::Error> for Error {
     fn from(e: jiff::Error) -> Self {

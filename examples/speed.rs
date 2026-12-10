@@ -1,10 +1,10 @@
-//! How long scoring and a baseline take: `cargo run --release --example speed`.
+//! How long scoring, a baseline and sampled paths take: `cargo run --release --example speed`.
 
 use std::time::Instant;
 
 use probcast::jiff::SignedDuration;
 use probcast::jiff::civil::date;
-use probcast::{Baseline, Day, Forecaster, Levels, Quantiles, Series};
+use probcast::{Baseline, Copula, Day, Forecaster, Levels, Quantiles, Series};
 
 fn main() -> Result<(), probcast::Error> {
     // A year of quarter-hours, nine deciles each.
@@ -36,5 +36,21 @@ fn main() -> Result<(), probcast::Error> {
         let q = b.forecast(series, &day, &Levels::deciles())?;
         println!("{:<12} one day ({} intervals): {:?}", b.name(), q.len(), t.elapsed());
     }
+
+    let forecast = Quantiles::from_rows(
+        Levels::deciles(),
+        (0..96).map(|i| (1..=9).map(|k| f64::from(i + k)).collect::<Vec<_>>()),
+    )?;
+    let outcomes: Vec<Vec<f64>> =
+        (0..28).map(|d| (0..96).map(|i| f64::from(i + 5 + (d * 7 + i / 8) % 9 - 4)).collect()).collect();
+    let t = Instant::now();
+    let copula = Copula::fit(outcomes.iter().map(|y| (&forecast, &y[..])))?;
+    println!("copula from 28 days × 96 intervals: {:?}", t.elapsed());
+    let t = Instant::now();
+    let paths = forecast.sample(&copula, 200, 1)?;
+    println!("200 paths: {:?}", t.elapsed());
+    let t = Instant::now();
+    let (energy, variogram) = (paths.energy_score(&outcomes[0])?, paths.variogram_score(&outcomes[0], 0.5)?);
+    println!("their energy ({energy:.2}) and variogram ({variogram:.0}) scores: {:?}", t.elapsed());
     Ok(())
 }

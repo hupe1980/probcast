@@ -1,7 +1,10 @@
 +++
 title = "Python"
-description = "probcast in Python: scores, baselines, conformal quantiles, diagnostics and model rankings on numpy arrays, computed in Rust."
+description = "probcast in Python: scores, baselines, conformal quantiles, sampled paths, diagnostics and model rankings on numpy arrays, computed in Rust."
 weight = 50
+
+[extra]
+seo_title = "Score probabilistic energy forecasts in Python"
 +++
 
 ```bash
@@ -51,10 +54,21 @@ Your own point forecast gets quantiles from its past errors the same way:
 q = pc.conformal(my_point, past_errors,          # one value per interval; observed − forecast
                  start=errors_start, step_minutes=60, day=date(2026, 6, 29))
 pc.point("naive-week", history, start=t0, step_minutes=15, day=d)   # a baseline's point forecast
-pc.lag1(past_errors)                             # lag-1 autocorrelation, for scenarios
+pc.lag1(past_errors)                             # their persistence, for Copula.ar1
 ```
- See [baselines](@/docs/baselines.md) for what each does and which issue time
-fits which target.
+
+See [baselines](@/docs/baselines.md) for what each does and which issue time fits which target.
+
+## Paths
+
+```python
+copula = pc.Copula.fit(past, outcomes)           # days × steps × levels, days × steps
+copula = pc.Copula.ar1(96, 0.95)                 # or: one correlation, no history
+paths = pc.sample(today, copula, paths=200, seed=1)   # today: 96 × levels; paths: 200 × 96
+pc.energy_score(paths, observed), pc.variogram_score(paths, observed)
+```
+
+`energy_score` and `variogram_score` take samples from any model. See [paths](@/docs/paths.md).
 
 ## Compare
 

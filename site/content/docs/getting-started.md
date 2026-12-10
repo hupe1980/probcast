@@ -2,6 +2,9 @@
 title = "Getting started"
 description = "Install probcast, score a quantile forecast, forecast a baseline without look-ahead and rank models, in Rust."
 weight = 10
+
+[extra]
+seo_title = "Evaluate a probabilistic energy forecast in Rust"
 +++
 
 ## Install

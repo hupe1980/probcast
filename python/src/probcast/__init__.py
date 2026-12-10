@@ -20,12 +20,14 @@ from numpy.typing import ArrayLike
 
 from probcast import _probcast
 from probcast._probcast import Board as _Board
+from probcast._probcast import Copula as _Copula
 from probcast._probcast import DieboldMariano, GiacominiWhite, Murphy, Ranking, Reliability, Scores
 
 __all__ = [
     "BASELINES",
     "DECILES",
     "Board",
+    "Copula",
     "DieboldMariano",
     "GiacominiWhite",
     "Murphy",
@@ -33,15 +35,19 @@ __all__ = [
     "Reliability",
     "Scores",
     "conformal",
+    "day_slots",
     "diebold_mariano",
+    "energy_score",
     "forecast",
     "giacomini_white",
     "lag1",
+    "murphy",
     "point",
     "recalibrate",
-    "murphy",
     "reliability",
+    "sample",
     "score",
+    "variogram_score",
 ]
 __version__ = _version("probcast")
 
@@ -228,6 +234,109 @@ def lag1(values: ArrayLike) -> float | None:
     fewer than 24 pairs or a constant series. For an AR(1) process, ρ per hour is ρ**0.25 per
     quarter-hour."""
     return _probcast.lag1(_array(values, "values", 1))
+
+
+class Copula:
+    """How the intervals of a horizon move together: a Gaussian copula, learned by ``fit`` or
+    assumed by ``ar1``. ``sample`` draws paths with it.
+
+    >>> Copula.ar1(96, 0.9)
+    Copula(steps=96)
+    """
+
+    __slots__ = ("_copula",)
+
+    def __init__(self) -> None:
+        raise TypeError("use Copula.fit(past, observed) or Copula.ar1(steps, rho)")
+
+    @classmethod
+    def _of(cls, copula: _Copula) -> Copula:
+        self = object.__new__(cls)
+        self._copula = copula
+        return self
+
+    @classmethod
+    def fit(cls, past: ArrayLike, observed: ArrayLike, levels: Sequence[float] = DECILES) -> Copula:
+        """Learns the dependence from at least 10 past days: ``past`` forecasts as days × steps ×
+        levels, their ``observed`` outcomes as days × steps. It is the correlation of the outcomes'
+        normal scores (Zhang et al. 2024) by rank, so a miscalibrated forecast does not distort it.
+        Leave out days with a gap or a clock change."""
+        return cls._of(_Copula.fit(_array(past, "past", 3), _array(observed, "observed", 2), list(levels)))
+
+    @classmethod
+    def ar1(cls, steps: int, rho: float) -> Copula:
+        """Steps i and j correlate by ``rho ** abs(i - j)``: for when there are no past
+        forecasts. ``lag1`` of past errors estimates ``rho``."""
+        return cls._of(_Copula.ar1(steps, rho))
+
+    def select(self, steps: Sequence[int]) -> Copula:
+        """The dependence between the given steps, in their order; with ``day_slots`` a copula of
+        96-interval days serves the clock-change days."""
+        return Copula._of(self._copula.select([int(s) for s in steps]))
+
+    @property
+    def steps(self) -> int:
+        """The number of steps."""
+        return self._copula.steps
+
+    def correlation(self) -> np.ndarray:
+        """The correlation matrix on the normal scale, steps × steps."""
+        return np.asarray(self._copula.correlation(), dtype=np.float64).reshape(self.steps, self.steps)
+
+    def __repr__(self) -> str:
+        return f"Copula(steps={self.steps})"
+
+
+def sample(
+    forecast: ArrayLike,
+    copula: Copula,
+    levels: Sequence[float] = DECILES,
+    *,
+    paths: int = 200,
+    seed: int = 0,
+) -> np.ndarray:
+    """Draws equally likely ``paths`` that follow ``forecast`` (steps × levels) at each step and
+    ``copula`` between steps. Returns paths × steps; the same seed repeats them, so give each day
+    its own.
+
+    Beyond the outer levels the distribution is extrapolated: ``np.clip`` the result for a
+    quantity with a physical range, such as solar at 0. ``drawn.sum(axis=1)`` gives the daily
+    totals, ``np.quantile(drawn, levels, axis=0).T`` the quantiles again.
+
+    >>> drawn = sample([[8.0, 10.0, 12.0]] * 24, Copula.ar1(24, 0.9), [0.1, 0.5, 0.9])
+    >>> drawn.shape
+    (200, 24)
+    """
+    if not isinstance(copula, Copula):
+        raise ValueError(f"copula must be a Copula, not {type(copula).__name__}")
+    if not 0 <= seed < 2**64:
+        raise ValueError(f"seed is {seed}: it must be in 0 .. 2**64 - 1")
+    drawn = _probcast.sample(_forecast2d(forecast), copula._copula, list(levels), paths, seed)
+    return np.frombuffer(drawn, dtype=np.float64).reshape(paths, -1).copy()
+
+
+def energy_score(paths: ArrayLike, observed: ArrayLike) -> float:
+    """The energy score (Gneiting & Raftery 2007) of ``paths`` (paths × steps, from ``sample`` or
+    any model that emits samples) against one outcome per step; lower is better. Compare models at
+    the same number of paths."""
+    return _probcast.energy_score(_array(paths, "paths", 2), _array(observed, "observed", 1))
+
+
+def variogram_score(paths: ArrayLike, observed: ArrayLike, p: float = 0.5) -> float:
+    """The variogram score of order ``p`` (Scheuerer & Hamill 2015), all weights one; lower is
+    better. More sensitive to the dependence between steps than ``energy_score``, blind to a
+    shift of every step: read both."""
+    return _probcast.variogram_score(_array(paths, "paths", 2), _array(observed, "observed", 1), p)
+
+
+def day_slots(day: _dt.date, *, tz: str = "Europe/Berlin", step_minutes: int = 15) -> np.ndarray:
+    """Each interval's index by local time in an ordinary day, for ``Copula.select``: a spring
+    clock change skips an hour's indices, an autumn one repeats them.
+
+    >>> len(day_slots(_dt.date(2026, 3, 29))), len(day_slots(_dt.date(2026, 10, 25)))
+    (92, 100)
+    """
+    return np.asarray(_probcast.day_slots(_day(day), tz, step_minutes), dtype=np.intp)
 
 
 def diebold_mariano(differences: ArrayLike, horizon: int = 1) -> DieboldMariano:

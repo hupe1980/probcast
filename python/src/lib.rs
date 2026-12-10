@@ -9,7 +9,7 @@ use probcast::{Baseline, Forecaster};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict};
 
 /// Every refusal of the crate, with its message unchanged.
 fn refused(e: probcast::Error) -> PyErr {
@@ -281,6 +281,109 @@ fn lag1(values: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
     let series =
         probcast::Series::new(probcast::jiff::Timestamp::UNIX_EPOCH, 60, &values).map_err(refused)?;
     Ok(series.lag1())
+}
+
+/// The dependence between a forecast's intervals.
+#[pyclass(frozen, module = "probcast", name = "Copula")]
+struct Copula(probcast::Copula);
+
+#[pymethods]
+impl Copula {
+    /// Learns the dependence from `past` (days × steps × levels) and `observed` (days × steps).
+    #[staticmethod]
+    fn fit(past: &Bound<'_, PyAny>, observed: &Bound<'_, PyAny>, levels: Vec<f64>) -> PyResult<Self> {
+        let levels = self::levels(&levels)?;
+        let (past, shape) = array(past, "past", 3)?;
+        let (observed, seen) = array(observed, "observed", 2)?;
+        if shape[..2] != seen[..] || shape[2] != levels.len() {
+            return Err(PyValueError::new_err(format!(
+                "past must be days × steps × {} levels and observed days × steps, not {shape:?} and {seen:?}",
+                levels.len()
+            )));
+        }
+        if past.is_empty() {
+            return Err(PyValueError::new_err("past is empty"));
+        }
+        let days = past
+            .chunks_exact(shape[1] * shape[2])
+            .enumerate()
+            .map(|(index, day)| {
+                probcast::Quantiles::new(levels.clone(), day.to_vec())
+                    .map_err(|e| refused(probcast::Error::PastDay { index, source: Box::new(e) }))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        probcast::Copula::fit(days.iter().zip(observed.chunks_exact(shape[1]))).map(Self).map_err(refused)
+    }
+
+    /// First-order autoregressive dependence.
+    #[staticmethod]
+    fn ar1(steps: i64, rho: f64) -> PyResult<Self> {
+        let steps = integer(steps, "steps", "at least 1")?;
+        probcast::Copula::ar1(steps, rho).map(Self).map_err(refused)
+    }
+
+    /// The dependence between the given steps, in their order.
+    fn select(&self, steps: Vec<i64>) -> PyResult<Self> {
+        let steps =
+            steps.into_iter().map(|s| integer(s, "a step", "at least 0")).collect::<PyResult<Vec<_>>>()?;
+        self.0.select(&steps).map(Self).map_err(refused)
+    }
+
+    /// The number of steps.
+    #[getter]
+    fn steps(&self) -> usize {
+        self.0.steps()
+    }
+
+    /// The correlation matrix on the normal scale, flat row-major.
+    fn correlation(&self) -> Vec<f64> {
+        let n = self.0.steps();
+        (0..n * n).filter_map(|k| self.0.correlation(k / n, k % n)).collect()
+    }
+}
+
+/// Paths drawn from a forecast, as the bytes of a row-major float64 array (paths × steps).
+#[pyfunction]
+fn sample<'py>(
+    py: Python<'py>,
+    forecast: &Bound<'py, PyAny>,
+    copula: &Copula,
+    levels: Vec<f64>,
+    paths: i64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let (values, _) = array(forecast, "forecast", 2)?;
+    let paths = integer(paths, "paths", "at least 2")?;
+    let q = probcast::Quantiles::new(self::levels(&levels)?, values).map_err(refused)?;
+    let drawn = q.sample(&copula.0, paths, seed).map_err(refused)?;
+    let bytes: Vec<u8> = drawn.values().iter().flat_map(|v| v.to_ne_bytes()).collect();
+    Ok(PyBytes::new(py, &bytes))
+}
+
+fn paths(paths: &Bound<'_, PyAny>) -> PyResult<probcast::Paths> {
+    let (values, shape) = array(paths, "paths", 2)?;
+    probcast::Paths::new(shape[1], values).map_err(refused)
+}
+
+/// The energy score of paths (paths × steps).
+#[pyfunction]
+fn energy_score(paths: &Bound<'_, PyAny>, observed: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let (observed, _) = array(observed, "observed", 1)?;
+    self::paths(paths)?.energy_score(&observed).map_err(refused)
+}
+
+/// The variogram score of order `p` of paths (paths × steps).
+#[pyfunction]
+fn variogram_score(paths: &Bound<'_, PyAny>, observed: &Bound<'_, PyAny>, p: f64) -> PyResult<f64> {
+    let (observed, _) = array(observed, "observed", 1)?;
+    self::paths(paths)?.variogram_score(&observed, p).map_err(refused)
+}
+
+/// Each interval's index by local time in an ordinary day.
+#[pyfunction]
+fn day_slots(day: &str, tz: &str, step_minutes: i64) -> PyResult<Vec<usize>> {
+    let step_minutes = integer(step_minutes, "step_minutes", "a divisor of 60")?;
+    Ok(probcast::Day::new(date(day)?, zone(tz)?, step_minutes).map_err(refused)?.slots())
 }
 
 /// The CORP decomposition of the pinball loss, per level and on average.
@@ -643,6 +746,7 @@ impl Ranking {
 fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Scores>()?;
     m.add_class::<Board>()?;
+    m.add_class::<Copula>()?;
     m.add_class::<Ranking>()?;
     m.add_class::<DieboldMariano>()?;
     m.add_class::<GiacominiWhite>()?;
@@ -652,6 +756,10 @@ fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(murphy, m)?)?;
     m.add_function(wrap_pyfunction!(recalibrate, m)?)?;
     m.add_function(wrap_pyfunction!(score, m)?)?;
+    m.add_function(wrap_pyfunction!(sample, m)?)?;
+    m.add_function(wrap_pyfunction!(energy_score, m)?)?;
+    m.add_function(wrap_pyfunction!(variogram_score, m)?)?;
+    m.add_function(wrap_pyfunction!(day_slots, m)?)?;
     m.add_function(wrap_pyfunction!(forecast, m)?)?;
     m.add_function(wrap_pyfunction!(conformal, m)?)?;
     m.add_function(wrap_pyfunction!(point, m)?)?;
