@@ -146,11 +146,46 @@ fn unknown_baseline_name() {
 #[test]
 fn cutoffs_parse_strictly() {
     use probcast::Cutoff;
-    for bad in ["1130", "25:00", "11:60", "11.30", " 11:30", "", "1:30", "Day-Start", "+1:30"] {
+    for bad in [
+        "11:30",
+        "prices",
+        "prices@1130",
+        "prices@25:00",
+        "metered@11:60",
+        "metered@ 11:30",
+        "",
+        "prices@1:30",
+        "Prices@11:30",
+        "prices@+1:30",
+        "prices@11:30@",
+    ] {
         let e = bad.parse::<Cutoff>().unwrap_err();
-        assert!(msg(&e).contains("day-start, or HH:MM"), "{bad}: {e}");
+        assert!(msg(&e).contains("prices@HH:MM, metered@HH:MM"), "{bad}: {e}");
     }
-    for good in ["day-start", "00:00", "11:30", "23:59"] {
+    for good in ["prices@11:30", "metered@00:00", "metered@23:59"] {
         assert_eq!(good.parse::<Cutoff>().unwrap().to_string(), good);
+    }
+}
+
+#[test]
+fn a_model_that_cannot_forecast_says_why() {
+    let day = Day::berlin(date(2026, 11, 28)).unwrap();
+    let e = Error::no_forecast("ridge", &day, "yesterday is not known");
+    assert_eq!(msg(&e), "ridge cannot forecast 2026-11-28: yesterday is not known");
+}
+
+#[test]
+fn impossible_clock_times_and_lags_are_refused() {
+    use probcast::Cutoff;
+    let day = Day::berlin(date(2026, 6, 1)).unwrap();
+    for (hour, minute) in [(24, 0), (11, 60), (-1, 0), (i8::MAX, i8::MIN)] {
+        assert!(matches!(day.local_time_before(1, hour, minute), Err(Error::Time { .. })));
+        assert!(matches!(Cutoff::Prices(hour, minute).issued_at(&day), Err(Error::Time { .. })));
+    }
+    let history = Series::new(day.start(), 15, &[1.0]).unwrap();
+    for days in [i32::MIN, -7_000_000, 7_000_000, i32::MAX] {
+        assert!(matches!(day.local_time_before(days, 0, 0), Err(Error::Time { .. })), "{days}");
+        assert!(matches!(day.same_local_time(day.start(), days), Err(Error::Time { .. })), "{days}");
+        assert!(history.lagged(&day, days).iter().all(|v| v.is_nan()), "{days}");
     }
 }

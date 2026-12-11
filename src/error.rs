@@ -109,14 +109,23 @@ pub enum Error {
         /// The step, in minutes.
         minutes: u16,
     },
-    /// A model cannot forecast the day from the history known at the issue time.
-    NoHistory {
+    /// A model cannot forecast the day; see [`Error::no_forecast`].
+    NoForecast {
         /// The model.
         model: String,
         /// The day.
         day: String,
-        /// What it lacked.
-        needed: &'static str,
+        /// Why not, e.g. "yesterday is not in the history".
+        reason: String,
+    },
+    /// Two versions of an archived forecast with the same issue time.
+    DuplicateVersion {
+        /// The model.
+        model: String,
+        /// The day.
+        day: String,
+        /// The issue time.
+        issued_at: String,
     },
     /// The same (series, model, day) scored twice.
     Duplicate {
@@ -161,6 +170,23 @@ pub enum Error {
         /// The value given.
         value: f64,
     },
+}
+
+impl Error {
+    /// `model` cannot forecast `day`, and why: what a [`Forecaster`](crate::Forecaster) returns when
+    /// its history does not support a forecast.
+    ///
+    /// ```
+    /// use probcast::{Day, Error, jiff::civil::date};
+    ///
+    /// let e = Error::no_forecast("ridge", &Day::berlin(date(2026, 6, 1))?, "yesterday is not known");
+    /// assert_eq!(e.to_string(), "ridge cannot forecast 2026-06-01: yesterday is not known");
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    #[must_use]
+    pub fn no_forecast(model: &str, day: &crate::Day, reason: impl Into<String>) -> Self {
+        Self::NoForecast { model: model.to_owned(), day: day.date().to_string(), reason: reason.into() }
+    }
 }
 
 impl fmt::Display for Error {
@@ -214,8 +240,11 @@ impl fmt::Display for Error {
             Self::DayNotOnGrid { day, minutes } => {
                 write!(f, "{day} is not a whole number of {minutes}-minute steps")
             }
-            Self::NoHistory { model, day, needed } => {
-                write!(f, "{model} cannot forecast {day}: {needed}")
+            Self::NoForecast { model, day, reason } => {
+                write!(f, "{model} cannot forecast {day}: {reason}")
+            }
+            Self::DuplicateVersion { model, day, issued_at } => {
+                write!(f, "{model} already has a forecast of {day} issued at {issued_at}")
             }
             Self::Duplicate { series, model, day } => {
                 write!(f, "{model} on {day} in series {series:?} is already scored")

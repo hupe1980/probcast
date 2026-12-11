@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use probcast::jiff::SignedDuration;
 use probcast::jiff::civil::date;
-use probcast::{Baseline, Copula, Day, Forecaster, Levels, Quantiles, Series};
+use probcast::{Baseline, Copula, Cutoff, Day, Forecaster, Levels, Quantiles, Series};
 
 fn main() -> Result<(), probcast::Error> {
     // A year of quarter-hours, nine deciles each.
@@ -31,9 +31,11 @@ fn main() -> Result<(), probcast::Error> {
     let start = day.start() - SignedDuration::from_hours(24 * 36);
     let history: Vec<f64> = (0..96 * 36).map(|i| f64::from(i % 96)).collect();
     let series = Series::new(start, 15, &history)?;
+    let levels = Levels::deciles();
+    let task = Cutoff::Prices(11, 30).task(series, &day, &levels)?;
     for b in Baseline::ALL {
         let t = Instant::now();
-        let q = b.forecast(series, &day, &Levels::deciles())?;
+        let q = b.forecast(&task)?;
         println!("{:<12} one day ({} intervals): {:?}", b.name(), q.len(), t.elapsed());
     }
 

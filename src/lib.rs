@@ -13,9 +13,10 @@ mod paths;
 mod quantiles;
 mod score;
 mod stats;
+mod task;
 mod time;
 
-pub use board::{Board, Cutoff, Estimate, Failure, MAX_MODELS, Metric, RESAMPLES, Ranking, Rating, Row};
+pub use board::{Board, Estimate, Failure, MAX_MODELS, Metric, RESAMPLES, Ranking, Rating, Row};
 pub use copula::Copula;
 pub use diagnostics::{LevelReliability, Murphy, Reliability};
 pub use dm::{DieboldMariano, GiacominiWhite, diebold_mariano, giacomini_white};
@@ -25,6 +26,7 @@ pub use levels::{CentralInterval, Levels};
 pub use paths::{MAX_PATHS, MAX_STEPS, Paths};
 pub use quantiles::Quantiles;
 pub use score::{IntervalScores, PointErrors, Scores, Wis, interval_score, pinball};
+pub use task::{Archive, Cutoff, Task};
 pub use time::{Day, Series};
 
 /// The guides' Rust examples, compiled and run as doctests so they cannot drift.

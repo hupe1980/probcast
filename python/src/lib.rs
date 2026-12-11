@@ -5,7 +5,7 @@
 use probcast::jiff::Timestamp;
 use probcast::jiff::civil::Date;
 use probcast::jiff::tz::TimeZone;
-use probcast::{Baseline, Forecaster};
+use probcast::{Baseline, Forecaster, Task};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -217,11 +217,11 @@ fn forecast(
     let tz = zone(tz)?;
     let day = probcast::Day::new(date(day)?, tz, day_step_minutes).map_err(refused)?;
     let levels = self::levels(&levels)?;
-    let q = match known_until {
-        Some(t) => baseline.forecast_as_of(history, &day, &levels, timestamp(t, "known_until")?),
-        None => baseline.forecast(history, &day, &levels),
-    }
-    .map_err(refused)?;
+    let task = match known_until {
+        Some(t) => Task::metered(history, &day, &levels, timestamp(t, "known_until")?),
+        None => Task::prices(history, &day, &levels, day.start()),
+    };
+    let q = baseline.forecast(&task).map_err(refused)?;
     Ok((q.values().to_vec(), q.len()))
 }
 
@@ -249,6 +249,46 @@ fn point(
     }
     let day = probcast::Day::new(date(day)?, zone(tz)?, day_step_minutes).map_err(refused)?;
     Ok(baseline.point(history, &day))
+}
+
+/// The values at the same local time `days` days before each interval of `day`, NaN where missing.
+#[pyfunction]
+fn lagged(
+    history: &Bound<'_, PyAny>,
+    days: i64,
+    start: i64,
+    step_minutes: i64,
+    day: &str,
+    tz: &str,
+    day_step_minutes: i64,
+) -> PyResult<Vec<f64>> {
+    let days = integer(days, "days", "a 32-bit integer")?;
+    let step_minutes = integer(step_minutes, "step_minutes", "a divisor of 60")?;
+    let day_step_minutes = integer(day_step_minutes, "day_step_minutes", "a divisor of 60")?;
+    let (values, _) = array(history, "history", 1)?;
+    let history =
+        probcast::Series::new(timestamp(start, "start")?, step_minutes, &values).map_err(refused)?;
+    let day = probcast::Day::new(date(day)?, zone(tz)?, day_step_minutes).map_err(refused)?;
+    Ok(history.lagged(&day, days))
+}
+
+/// The values of `day` by local time, as many as an ordinary day has intervals.
+#[pyfunction]
+fn by_local_time(
+    history: &Bound<'_, PyAny>,
+    start: i64,
+    step_minutes: i64,
+    day: &str,
+    tz: &str,
+    day_step_minutes: i64,
+) -> PyResult<Vec<f64>> {
+    let step_minutes = integer(step_minutes, "step_minutes", "a divisor of 60")?;
+    let day_step_minutes = integer(day_step_minutes, "day_step_minutes", "a divisor of 60")?;
+    let (values, _) = array(history, "history", 1)?;
+    let history =
+        probcast::Series::new(timestamp(start, "start")?, step_minutes, &values).map_err(refused)?;
+    let day = probcast::Day::new(date(day)?, zone(tz)?, day_step_minutes).map_err(refused)?;
+    Ok(history.by_local_time(&day))
 }
 
 /// Conformal quantiles around a point forecast, as a flat row-major list and its row count.
@@ -481,6 +521,41 @@ fn recalibrate(
     Ok((r.values().to_vec(), r.len()))
 }
 
+/// A forecast shifted by quantile tracking over past days, flat row-major with its row count.
+#[pyfunction]
+fn track(
+    forecast: &Bound<'_, PyAny>,
+    past: Vec<Bound<'_, PyAny>>,
+    observed: Vec<Bound<'_, PyAny>>,
+    levels: Vec<f64>,
+    rate: f64,
+) -> PyResult<(Vec<f64>, usize)> {
+    if past.len() != observed.len() {
+        return Err(PyValueError::new_err(format!(
+            "past has {} days and observed {}: they must match",
+            past.len(),
+            observed.len()
+        )));
+    }
+    let levels = self::levels(&levels)?;
+    let (values, _) = array(forecast, "forecast", 2)?;
+    let q = probcast::Quantiles::new(levels.clone(), values).map_err(refused)?;
+    let days = past
+        .iter()
+        .zip(&observed)
+        .enumerate()
+        .map(|(index, (past, observed))| {
+            let (past, _) = array(past, "a past day", 2)?;
+            let (observed, _) = array(observed, "a past day's outcomes", 1)?;
+            let past = probcast::Quantiles::new(levels.clone(), past)
+                .map_err(|e| refused(probcast::Error::PastDay { index, source: Box::new(e) }))?;
+            Ok((past, observed))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let r = q.tracked(days.iter().map(|(q, y)| (q, &y[..])), rate).map_err(refused)?;
+    Ok((r.values().to_vec(), r.len()))
+}
+
 /// The Murphy diagram of one level: the mean elementary score at every threshold.
 #[pyclass(frozen, module = "probcast", name = "Murphy")]
 struct Murphy(probcast::Murphy);
@@ -604,6 +679,48 @@ fn giacomini_white(differences: &Bound<'_, PyAny>) -> PyResult<GiacominiWhite> {
     Ok(GiacominiWhite { statistic: t.statistic, p_value: t.p_value, n: t.n, mean: t.mean })
 }
 
+/// Forecasts made elsewhere, with the instants they were issued.
+#[pyclass(module = "probcast", name = "Archive")]
+struct Archive {
+    versions: probcast::Archive,
+    tz: TimeZone,
+    step: u16,
+    levels: probcast::Levels,
+}
+
+#[pymethods]
+impl Archive {
+    #[new]
+    fn new(name: &str, tz: &str, step_minutes: i64, levels: Vec<f64>) -> PyResult<Self> {
+        Ok(Self {
+            versions: probcast::Archive::new(name),
+            tz: zone(tz)?,
+            step: integer(step_minutes, "step_minutes", "a divisor of 60")?,
+            levels: self::levels(&levels)?,
+        })
+    }
+
+    /// Adds the forecast of `day` issued at `issued_at`.
+    fn add(&mut self, day: &str, issued_at: i64, forecast: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (values, _) = array(forecast, "forecast", 2)?;
+        let day = probcast::Day::new(date(day)?, self.tz.clone(), self.step).map_err(refused)?;
+        let forecast = probcast::Quantiles::new(self.levels.clone(), values).map_err(refused)?;
+        self.versions.add(&day, timestamp(issued_at, "issued_at")?, forecast).map_err(refused)
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        self.versions.name()
+    }
+}
+
+/// A model `Board.run` takes: a baseline's name or an archive.
+#[derive(FromPyObject)]
+enum Model<'py> {
+    Baseline(String),
+    Archive(PyRef<'py, Archive>),
+}
+
 /// A comparison of models over series and days.
 #[pyclass(module = "probcast", name = "Board")]
 struct Board(probcast::Board);
@@ -620,10 +737,10 @@ impl Board {
         self.0.add(series, model, date(day)?, scores.0.clone()).map_err(refused)
     }
 
-    /// Runs every built-in baseline over the days `first` to `last` in `tz`, each forecast from
-    /// the history known at `cutoff`.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the keyword arguments of Board.run_baselines")]
-    fn run_baselines(
+    /// Runs baselines and archives over the days `first` to `last` in `tz`, each forecast as of
+    /// `cutoff`.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the keyword arguments of Board.run")]
+    fn run(
         &mut self,
         series: &str,
         history: &Bound<'_, PyAny>,
@@ -631,6 +748,7 @@ impl Board {
         step_minutes: i64,
         first: &str,
         last: &str,
+        models: Vec<Model<'_>>,
         tz: &str,
         day_step_minutes: i64,
         levels: Vec<f64>,
@@ -644,7 +762,21 @@ impl Board {
             probcast::Series::new(timestamp(start, "start")?, step_minutes, &values).map_err(refused)?;
         let tz = zone(tz)?;
         let days = probcast::Day::range(date(first)?, date(last)?, &tz, day_step_minutes).map_err(refused)?;
-        let models: Vec<&dyn Forecaster> = Baseline::ALL.iter().map(|b| b as &dyn Forecaster).collect();
+        let baselines = models
+            .iter()
+            .map(|m| match m {
+                Model::Baseline(name) => name.parse().map(Some).map_err(refused),
+                Model::Archive(_) => Ok(None),
+            })
+            .collect::<PyResult<Vec<Option<Baseline>>>>()?;
+        let models: Vec<&dyn Forecaster> = models
+            .iter()
+            .zip(&baselines)
+            .filter_map(|(m, b)| match m {
+                Model::Archive(a) => Some(&a.versions as &dyn Forecaster),
+                Model::Baseline(_) => b.as_ref().map(|b| b as &dyn Forecaster),
+            })
+            .collect();
         self.0.run(series, &models, history, &days, &self::levels(&levels)?, cutoff).map_err(refused)
     }
 
@@ -745,6 +877,7 @@ impl Ranking {
 #[pyo3(name = "_probcast")]
 fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Scores>()?;
+    m.add_class::<Archive>()?;
     m.add_class::<Board>()?;
     m.add_class::<Copula>()?;
     m.add_class::<Ranking>()?;
@@ -764,6 +897,9 @@ fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(conformal, m)?)?;
     m.add_function(wrap_pyfunction!(point, m)?)?;
     m.add_function(wrap_pyfunction!(lag1, m)?)?;
+    m.add_function(wrap_pyfunction!(lagged, m)?)?;
+    m.add_function(wrap_pyfunction!(by_local_time, m)?)?;
+    m.add_function(wrap_pyfunction!(track, m)?)?;
     m.add_function(wrap_pyfunction!(diebold_mariano, m)?)?;
     m.add_function(wrap_pyfunction!(giacomini_white, m)?)?;
     m.add("DECILES", probcast::Levels::deciles().iter().collect::<Vec<_>>())?;

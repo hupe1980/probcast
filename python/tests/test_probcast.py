@@ -239,12 +239,12 @@ def test_reliability_and_murphy():
         pc.murphy(forecast, y, 0.3, [0.1, 0.5, 0.9])
 
 
-def test_run_baselines_matches_a_hand_loop_and_lists_failures():
+def test_run_matches_a_hand_loop_and_lists_failures():
     start = datetime(2026, 2, 1, tzinfo=UTC)
     history = weekly(70)
     first, last = date(2026, 3, 9), date(2026, 3, 20)
     board = pc.Board()
-    board.run_baselines("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC")
+    board.run("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC", cutoff="prices@11:30")
     by_hand = pc.Board()
     day = first
     while day <= last:
@@ -258,7 +258,7 @@ def test_run_baselines_matches_a_hand_loop_and_lists_failures():
     assert board.failures == []
 
     late = pc.Board()
-    late.run_baselines("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC", cutoff="11:30")
+    late.run("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC", cutoff="metered@11:30")
     failed = {(f["model"], f["day"]) for f in late.failures}
     assert ("naive-day", first) in failed and ("blend", last) in failed
     assert all(f["model"] in ("naive-day", "blend") and "cannot forecast" in f["reason"] for f in late.failures)
@@ -267,11 +267,11 @@ def test_run_baselines_matches_a_hand_loop_and_lists_failures():
     assert {r["model"] for r in ranking.rows if r["days"] > 0} == {"naive-week", "climatology"}
 
 
-@pytest.mark.parametrize("cutoff", ["1130", "25:00", "11:60", "11.30", ""])
+@pytest.mark.parametrize("cutoff", ["11:30", "day-start", "prices@25:00", "metered@11:60", "prices@11.30", ""])
 def test_bad_cutoffs_are_refused(cutoff):
-    with pytest.raises(ValueError, match="day-start, or HH:MM"):
-        pc.Board().run_baselines("s", weekly(40), start=datetime(2026, 2, 1, tzinfo=UTC), step_minutes=15,
-                                 first=date(2026, 3, 9), last=date(2026, 3, 9), tz="UTC", cutoff=cutoff)
+    with pytest.raises(ValueError, match="prices@HH:MM, metered@HH:MM"):
+        pc.Board().run("s", weekly(40), start=datetime(2026, 2, 1, tzinfo=UTC), step_minutes=15,
+                       first=date(2026, 3, 9), last=date(2026, 3, 9), tz="UTC", cutoff=cutoff)
 
 
 def test_a_python_backtest_is_fast():
@@ -279,8 +279,8 @@ def test_a_python_backtest_is_fast():
     start = datetime(2026, 1, 1, tzinfo=UTC)
     board = pc.Board()
     t = time.perf_counter()
-    board.run_baselines("load", weekly(95), start=start, step_minutes=15,
-                        first=date(2026, 2, 5), last=date(2026, 4, 5), tz="Europe/Berlin")
+    board.run("load", weekly(95), start=start, step_minutes=15,
+              first=date(2026, 2, 5), last=date(2026, 4, 5), cutoff="prices@11:30")
     assert time.perf_counter() - t < 1.0
     assert board.rank("wis").days == 60
 
@@ -404,3 +404,60 @@ def test_path_refusals(call, needle):
 def test_a_copula_is_made_by_fit_or_ar1():
     with pytest.raises(TypeError, match="Copula.fit"):
         pc.Copula()
+
+
+def test_an_archive_answers_as_it_stood_at_the_cutoff():
+    start = datetime(2026, 2, 1, tzinfo=UTC)
+    day = date(2026, 3, 20)
+    vendor = pc.Archive("vendor", tz="UTC")
+    cut = datetime(2026, 3, 19, 11, 30, tzinfo=UTC)
+    vendor.add(day, cut + timedelta(microseconds=1), np.full((96, 9), 1e9))  # just too late
+    vendor.add(day, cut, np.full((96, 9), 50.0))
+    vendor.add(day, cut - timedelta(hours=1), np.full((96, 9), -1e9))
+    board = pc.Board()
+    run = dict(start=start, step_minutes=15, first=day, last=day, tz="UTC")
+    board.run("price", weekly(60), models=["naive-week", vendor], cutoff="prices@11:30", **run)
+    mean = {r["model"]: r["mean"] for r in board.rank("mae").rows}
+    assert set(mean) == {"naive-week", "vendor"} and mean["vendor"] < 100
+    early = pc.Board()
+    early.run("price", weekly(60), models=vendor, cutoff="prices@09:00", **run)
+    assert early.failures[0]["reason"] == "vendor cannot forecast 2026-03-20: no version issued in time"
+    assert vendor.name == "vendor" and repr(vendor) == "Archive('vendor')"
+    with pytest.raises(ValueError, match="already has a forecast of 2026-03-20"):
+        vendor.add(day, cut, np.full((96, 9), 1.0))
+    with pytest.raises(ValueError, match="expected length 96, found 95"):
+        vendor.add(day, cut, np.full((95, 9), 1.0))
+    with pytest.raises(ValueError, match="issued_at must be timezone-aware"):
+        vendor.add(day, datetime(2026, 3, 19), np.full((96, 9), 1.0))
+    with pytest.raises(ValueError, match="unknown baseline"):
+        board.run("price", weekly(60), models=["mine"], cutoff="prices@11:30", **run)
+
+
+def test_local_time_lookups_survive_the_clock_change():
+    start = datetime(2026, 3, 21, 23, tzinfo=UTC)  # Berlin midnight, a week before the change
+    day = date(2026, 3, 29)
+    history = np.arange(96 * 7 + 92, dtype=float)
+    kwargs = dict(start=start, step_minutes=15, day=day)
+    week_ago = pc.lagged(history, 7, **kwargs)
+    assert len(week_ago) == 92 and list(week_ago[[0, 7, 8]]) == [0, 7, 12]
+    assert np.isnan(pc.lagged(history, 8, **kwargs)).all()
+    by_time = pc.by_local_time(history, **kwargs)
+    assert len(by_time) == 96
+    assert np.array_equal(by_time[pc.day_slots(day)], history[96 * 7:])
+    with pytest.raises(ValueError, match="days is 4294967296"):
+        pc.lagged(history, 2**32, **kwargs)
+
+
+def test_tracking_follows_drift_and_names_a_bad_day():
+    levels = [0.1, 0.5, 0.9]
+    today = np.array([[9.0, 10.0, 11.0]])
+    past, observed = [today, np.repeat(today, 2, axis=0)], [[14.0], [14.0, np.nan]]
+    moved = pc.track(today, past, observed, levels)
+    assert moved.shape == (1, 3) and (moved > today).all()
+    assert np.array_equal(pc.track(today, [], [], levels), today)
+    with pytest.raises(ValueError, match="past day 1: the observations: expected length 2, found 1"):
+        pc.track(today, past, [[14.0], [14.0]], levels)
+    with pytest.raises(ValueError, match="past has 2 days and observed 1"):
+        pc.track(today, past, [[14.0]], levels)
+    with pytest.raises(ValueError, match="the rate is 2"):
+        pc.track(today, past, observed, levels, rate=2.0)

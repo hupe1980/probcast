@@ -24,7 +24,7 @@ models without deciles are left out.
   mean over zones, with a 95 % [day-bootstrap interval](@/docs/comparison.md#reading-the-ranking).
 - **80 % interval covers**: the share of outcomes between the 0.1 and 0.9 quantiles; ideally 80 %.
 - **MCB, DSC**: [miscalibration and discrimination](@/docs/diagnostics.md) as a share of the
-  uncertainty, mean over zones. Recalibration can save at most the MCB.
+  uncertainty, mean over zones.
 
 ### Price
 
@@ -89,6 +89,23 @@ models without deciles are left out.
 | `timesfm3_cov` | 0.292 (0.238–0.351) | 82 % | 2 % | 83 % |
 | `chronos2_cov` | 0.296 (0.252–0.343) | 80 % | 3 % | 83 % |
 | `naive_weekly` | 1.000 (1.000–1.000) | 83 % | 24 % | 61 % |
+
+## Recalibration
+
+Does [recalibration](@/docs/diagnostics.md#repairing-miscalibration) help? Every day is repaired
+from at least 7 past days, the latest two days before it, with `tracked` at a rate of 0.05. The gap is
+the mean distance between a level and the share of outcomes below it, in percentage points; the
+pinball loss is relative to the published forecast. 12,186 forecast days.
+
+| Target | Gap as published | `recalibrated` | `tracked` | Pinball `recalibrated` | Pinball `tracked` |
+|---|---|---|---|---|---|
+| price | 9.8 | 10.6 | 7.3 | 0.993 | 0.972 |
+| load | 7.3 | 7.4 | 5.7 | 1.018 | 1.000 |
+| wind | 6.5 | 7.9 | 5.3 | 1.065 | 1.015 |
+| solar | 15.6 | 10.0 | 4.7 | 0.988 | 1.004 |
+
+Tracking closes part of the gap on every target, for a pinball loss between 2.8 % lower (price) and
+1.5 % higher (wind).
 
 ## Paths
 

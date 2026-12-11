@@ -19,6 +19,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from probcast import _probcast
+from probcast._probcast import Archive as _Archive
 from probcast._probcast import Board as _Board
 from probcast._probcast import Copula as _Copula
 from probcast._probcast import DieboldMariano, GiacominiWhite, Murphy, Ranking, Reliability, Scores
@@ -26,6 +27,7 @@ from probcast._probcast import DieboldMariano, GiacominiWhite, Murphy, Ranking, 
 __all__ = [
     "BASELINES",
     "DECILES",
+    "Archive",
     "Board",
     "Copula",
     "DieboldMariano",
@@ -34,6 +36,7 @@ __all__ = [
     "Ranking",
     "Reliability",
     "Scores",
+    "by_local_time",
     "conformal",
     "day_slots",
     "diebold_mariano",
@@ -41,12 +44,14 @@ __all__ = [
     "forecast",
     "giacomini_white",
     "lag1",
+    "lagged",
     "murphy",
     "point",
     "recalibrate",
     "reliability",
     "sample",
     "score",
+    "track",
     "variogram_score",
 ]
 __version__ = _version("probcast")
@@ -131,9 +136,37 @@ def recalibrate(
     """``forecast`` with each level shifted so it is covered as often as it says on the
     ``past`` forecasts and their ``observed`` outcomes (conformalized quantile regression;
     Romano et al. 2019). NaN outcomes are skipped; level τ needs at least τ/(1−τ) of them.
-    Crossed rows are sorted."""
+    Crossed rows are sorted. When the errors drift, use ``track``."""
     values, rows = _probcast.recalibrate(
         _forecast2d(forecast), _forecast2d(past), _array(observed, "observed", 1), list(levels)
+    )
+    return np.asarray(values, dtype=np.float64).reshape(rows, -1)
+
+
+def track(
+    forecast: ArrayLike,
+    past: Sequence[ArrayLike],
+    observed: Sequence[ArrayLike],
+    levels: Sequence[float] = DECILES,
+    *,
+    rate: float = 0.05,
+) -> np.ndarray:
+    """``forecast`` with each level shifted by what its coverage on past days taught: quantile
+    tracking (Angelopoulos, Candès & Tibshirani 2023), which follows drift. ``past`` holds one
+    forecast (intervals × levels) per day, oldest first, ``observed`` its outcomes; days may differ
+    in length and NaN outcomes are skipped. A higher ``rate`` adapts faster and costs sharpness.
+
+    >>> today = [[9.0, 10.0, 11.0]]
+    >>> fixed = track(today, [today] * 100, [[14.0]] * 100, [0.1, 0.5, 0.9])  # always 4 too low
+    >>> bool(abs(fixed[0, 1] - 14.0) < 0.2)
+    True
+    """
+    values, rows = _probcast.track(
+        _forecast2d(forecast),
+        [_forecast2d(p) for p in past],
+        [_array(y, "observed", 1) for y in observed],
+        list(levels),
+        rate,
     )
     return np.asarray(values, dtype=np.float64).reshape(rows, -1)
 
@@ -224,6 +257,63 @@ def point(
             tz,
             step_minutes if day_step_minutes is None else day_step_minutes,
             None if known_until is None else _seconds(known_until, "known_until"),
+        ),
+        dtype=np.float64,
+    )
+
+
+def lagged(
+    history: ArrayLike,
+    days: int,
+    *,
+    start: _dt.datetime,
+    step_minutes: int,
+    day: _dt.date,
+    tz: str = "Europe/Berlin",
+    day_step_minutes: int | None = None,
+) -> np.ndarray:
+    """For each interval of ``day``, the value at the same local time ``days`` days earlier, NaN
+    where the history lacks it: a lag feature that survives clock changes. A local time the earlier
+    day skipped moves on by the jump (02:30 to 03:30), one it had twice is the first of them."""
+    return np.asarray(
+        _probcast.lagged(
+            _array(history, "history", 1),
+            days,
+            _seconds(start, "start"),
+            step_minutes,
+            _day(day),
+            tz,
+            step_minutes if day_step_minutes is None else day_step_minutes,
+        ),
+        dtype=np.float64,
+    )
+
+
+def by_local_time(
+    history: ArrayLike,
+    *,
+    start: _dt.datetime,
+    step_minutes: int,
+    day: _dt.date,
+    tz: str = "Europe/Berlin",
+    day_step_minutes: int | None = None,
+) -> np.ndarray:
+    """The values of ``day`` by local time, as many as an ordinary day has intervals: an hour the
+    clock repeats is averaged, one it skips interpolated. ``values[day_slots(day)]`` leads back to
+    one value per interval.
+
+    >>> spring = _dt.datetime(2026, 3, 28, 23, tzinfo=_dt.timezone.utc)
+    >>> len(by_local_time(range(92), start=spring, step_minutes=15, day=_dt.date(2026, 3, 29)))
+    96
+    """
+    return np.asarray(
+        _probcast.by_local_time(
+            _array(history, "history", 1),
+            _seconds(start, "start"),
+            step_minutes,
+            _day(day),
+            tz,
+            step_minutes if day_step_minutes is None else day_step_minutes,
         ),
         dtype=np.float64,
     )
@@ -352,11 +442,51 @@ def giacomini_white(differences: ArrayLike) -> GiacominiWhite:
     return _probcast.giacomini_white(_array(differences, "differences", 1))
 
 
+class Archive:
+    """Forecasts made elsewhere, with the instants they were issued: a vendor's, or your own from
+    production. ``Board.run`` scores the latest version issued by its cut-off, so a revision sent
+    after the auction never counts.
+
+    >>> vendor = Archive("vendor", step_minutes=60, levels=[0.5])
+    >>> issued = _dt.datetime(2026, 6, 9, 8, tzinfo=_dt.timezone.utc)
+    >>> vendor.add(_dt.date(2026, 6, 10), issued, [80.0] * 24)
+    """
+
+    __slots__ = ("_archive",)
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        tz: str = "Europe/Berlin",
+        step_minutes: int = 15,
+        levels: Sequence[float] = DECILES,
+    ) -> None:
+        self._archive = _Archive(name, tz, step_minutes, list(levels))
+
+    @property
+    def name(self) -> str:
+        """The model's name on a board."""
+        return self._archive.name
+
+    def add(self, day: _dt.date, issued_at: _dt.datetime, forecast: ArrayLike) -> None:
+        """Adds the ``forecast`` (intervals × levels) of ``day`` issued at ``issued_at``, in any
+        order; a second one for the same day and instant is refused. A fraction of a second counts
+        as the next second, so no version counts as earlier than it was."""
+        if isinstance(issued_at, _dt.datetime) and issued_at.microsecond:
+            issued_at = issued_at.replace(microsecond=0) + _dt.timedelta(seconds=1)
+        self._archive.add(_day(day), _seconds(issued_at, "issued_at"), _forecast2d(forecast))
+
+    def __repr__(self) -> str:
+        return f"Archive({self.name!r})"
+
+
 class Board:
     """Daily scores of models on series, compared against a reference (naive-week).
 
     >>> board = Board()
-    >>> board.run_baselines("price", prices, start=t0, step_minutes=15, first=d1, last=d2)  # doctest: +SKIP
+    >>> board.run("price", prices, start=t0, step_minutes=15, first=d1, last=d2,
+    ...           cutoff="prices@11:30")                               # doctest: +SKIP
     >>> board.add("price", "mine", date(2026, 6, 1), scores)          # doctest: +SKIP
     >>> print(board.rank("wis"))                                       # doctest: +SKIP
     """
@@ -370,7 +500,7 @@ class Board:
         """Adds one day's scores; a second set for the same (series, model, day) is refused."""
         self._board.add(series, model, _day(day), scores)
 
-    def run_baselines(
+    def run(
         self,
         series: str,
         history: ArrayLike,
@@ -379,22 +509,29 @@ class Board:
         step_minutes: int,
         first: _dt.date,
         last: _dt.date,
+        cutoff: str,
+        models: Sequence[str | Archive] = BASELINES,
         tz: str = "Europe/Berlin",
         day_step_minutes: int | None = None,
         levels: Sequence[float] = DECILES,
-        cutoff: str = "day-start",
     ) -> None:
-        """Forecasts every day from ``first`` to ``last`` with each baseline (``BASELINES``),
-        scores it against ``history`` and adds it. ``cutoff``: ``"day-start"`` (day-ahead
-        prices) or ``"HH:MM"`` local the day before (``"11:30"`` for metered targets); a
-        baseline that cannot forecast a day is listed in ``failures``."""
-        self._board.run_baselines(
+        """Forecasts every day from ``first`` to ``last`` with each of ``models`` (names from
+        ``BASELINES`` and ``Archive`` objects), scores it against ``history`` and adds it.
+
+        ``cutoff`` says when forecasts are issued, as a local time the day before, and what is
+        known then: ``"prices@11:30"`` for day-ahead prices, known to the end of that day, or
+        ``"metered@11:30"`` for load, wind and solar, known up to that time. A model that cannot
+        forecast a day is listed in ``failures``."""
+        if isinstance(models, (str, Archive)):
+            models = [models]
+        self._board.run(
             series,
             _array(history, "history", 1),
             _seconds(start, "start"),
             step_minutes,
             _day(first),
             _day(last),
+            [m._archive if isinstance(m, Archive) else m for m in models],
             tz,
             step_minutes if day_step_minutes is None else day_step_minutes,
             list(levels),

@@ -4,11 +4,17 @@ use probcast::jiff::civil::date;
 use probcast::jiff::tz::TimeZone;
 use probcast::jiff::{SignedDuration, Timestamp};
 use probcast::{
-    Baseline, Day, Ensemble, Error, Forecaster, Levels, Quantiles, Series, conformal, median_ensemble,
+    Baseline, Day, Ensemble, Error, Forecaster, Levels, Quantiles, Result, Series, Task, conformal,
+    median_ensemble,
 };
 
 fn berlin() -> TimeZone {
     TimeZone::get("Europe/Berlin").unwrap()
+}
+
+/// The forecast of `day` issued at 11:30 the day before, when all earlier prices are known.
+fn prices(model: &dyn Forecaster, history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
+    model.forecast(&Task::prices(history, day, levels, day.local_time_before(1, 11, 30)?))
 }
 
 /// Quarter-hourly history from `start` for `days` days: a value that depends only on the local
@@ -41,19 +47,12 @@ fn days_follow_the_clock_changes() {
 }
 
 #[test]
-fn energybench_issue_time_is_eleven_thirty_the_day_before() {
-    let d = Day::berlin(date(2026, 6, 2)).unwrap();
-    let t = d.local_time_before(1, 11, 30).unwrap();
-    assert_eq!(t.to_string(), "2026-06-01T09:30:00Z");
-}
-
-#[test]
 fn naive_week_repeats_a_weekly_pattern_exactly_even_across_dst() {
     let day = Day::berlin(date(2026, 3, 29)).unwrap(); // spring change: 92 intervals
     let start = day.start() - SignedDuration::from_hours(24 * 40);
     let values = weekly(start, 40);
     let history = Series::new(start, 15, &values).unwrap();
-    let q = Baseline::NaiveWeek.forecast(history, &day, &Levels::deciles()).unwrap();
+    let q = prices(&Baseline::NaiveWeek, history, &day, &Levels::deciles()).unwrap();
     assert_eq!(q.len(), 92);
     let tz = berlin();
     for (t, row) in day.starts().zip(q.rows()) {
@@ -75,13 +74,13 @@ fn every_baseline_forecasts_with_enough_history_and_refuses_without() {
     let values = weekly(start, 36);
     let history = Series::new(start, 15, &values).unwrap();
     for b in Baseline::ALL {
-        let q = b.forecast(history, &day, &Levels::new(&[0.1, 0.5, 0.9]).unwrap()).unwrap();
+        let q = prices(&b, history, &day, &Levels::new(&[0.1, 0.5, 0.9]).unwrap()).unwrap();
         assert_eq!(q.len(), 96, "{b}");
     }
     let short = Series::new(start, 15, &values[..96 * 3]).unwrap();
     for b in Baseline::ALL {
-        let e = b.forecast(short, &day, &Levels::deciles()).unwrap_err();
-        assert!(matches!(e, Error::NoHistory { .. }), "{b}: {e}");
+        let e = prices(&b, short, &day, &Levels::deciles()).unwrap_err();
+        assert!(matches!(e, Error::NoForecast { .. }), "{b}: {e}");
         assert!(e.to_string().contains(b.name()) && e.to_string().contains("2026-06-10"));
     }
 }
@@ -92,30 +91,8 @@ fn hourly_history_serves_a_quarter_hour_day() {
     let start = day.start() - SignedDuration::from_hours(24 * 36);
     let values: Vec<f64> = (0..24 * 36).map(|i| f64::from(i % 24)).collect();
     let history = Series::new(start, 60, &values).unwrap();
-    let q = Baseline::NaiveDay.forecast(history, &day, &Levels::new(&[0.5]).unwrap()).unwrap();
+    let q = prices(&Baseline::NaiveDay, history, &day, &Levels::new(&[0.5]).unwrap()).unwrap();
     assert_eq!(q.len(), 96);
-}
-
-#[test]
-fn forecast_as_of_cannot_see_what_was_not_yet_known() {
-    let day = Day::berlin(date(2026, 6, 10)).unwrap();
-    let start = day.start() - SignedDuration::from_hours(24 * 36);
-    let values = weekly(start, 37); // includes the delivery day itself
-    let history = Series::new(start, 15, &values).unwrap();
-    let levels = Levels::new(&[0.5]).unwrap();
-    let known = day.local_time_before(1, 11, 30).unwrap();
-    let before = Baseline::NaiveWeek.forecast_as_of(history, &day, &levels, known).unwrap();
-    // Poison everything after the cut: the forecast must not change.
-    let cut = usize::try_from(known.duration_since(start).as_mins() / 15).unwrap();
-    let mut poisoned_values = values.clone();
-    for v in &mut poisoned_values[cut..] {
-        *v = 1e9;
-    }
-    let poisoned = Series::new(start, 15, &poisoned_values).unwrap();
-    let after = Baseline::NaiveWeek.forecast_as_of(poisoned, &day, &levels, known).unwrap();
-    assert_eq!(before, after);
-    // Naive-day needs yesterday afternoon, which is not known at 11:30 yesterday.
-    assert!(Baseline::NaiveDay.forecast_as_of(history, &day, &levels, known).is_err());
 }
 
 #[test]
@@ -136,11 +113,11 @@ fn the_ensemble_forecaster_needs_two_members() {
     let history = Series::new(start, 15, &values).unwrap();
     let levels = Levels::deciles();
     let e = Ensemble::new(vec![&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Climatology]);
-    let q = e.forecast(history, &day, &levels).unwrap();
+    let q = prices(&e, history, &day, &levels).unwrap();
     assert_eq!(q.len(), 96);
     let short = Series::new(start, 15, &values[..96 * 8]).unwrap();
     // Only climatology (7 days) can forecast from 8 days: one member is not an ensemble.
-    assert!(e.forecast(short, &day, &levels).is_err());
+    assert!(prices(&e, short, &day, &levels).is_err());
 }
 
 /// Hourly errors for the 22 days before `day`: day d (oldest first) holds (d mod 11) − 5 at
@@ -162,7 +139,7 @@ fn conformal_spreads_the_past_errors_around_the_centre() {
     }
     // Errors on or after the day's start are not known yet, and are not used.
     let late = Series::new(day.start(), 60, &values).unwrap();
-    assert!(matches!(conformal(&[100.0; 24], &day, late, &Levels::deciles()), Err(Error::NoHistory { .. })));
+    assert!(matches!(conformal(&[100.0; 24], &day, late, &Levels::deciles()), Err(Error::NoForecast { .. })));
 }
 
 #[test]
@@ -203,7 +180,7 @@ fn a_naive_baseline_is_its_point_forecast_made_conformal() {
         }
         let errors = Series::new(days[28].start(), 15, &errors).unwrap();
         let by_hand = conformal(&b.point(history, &day), &day, errors, &l).unwrap();
-        assert_eq!(b.forecast(history, &day, &l).unwrap(), by_hand, "{b}");
+        assert_eq!(prices(&b, history, &day, &l).unwrap(), by_hand, "{b}");
     }
 }
 
@@ -215,7 +192,7 @@ fn forecasts_are_deterministic() {
     let history = Series::new(start, 15, &values).unwrap();
     let ensemble = Ensemble::new(vec![&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Climatology]);
     let l = Levels::deciles();
-    assert_eq!(ensemble.forecast(history, &day, &l).unwrap(), ensemble.forecast(history, &day, &l).unwrap());
+    assert_eq!(prices(&ensemble, history, &day, &l).unwrap(), prices(&ensemble, history, &day, &l).unwrap());
 }
 
 #[test]
@@ -254,7 +231,7 @@ fn climatology_points_at_its_median() {
     let start = day.start() - SignedDuration::from_hours(24 * 35);
     let values = weekly(start, 35);
     let history = Series::new(start, 15, &values).unwrap();
-    let q = Baseline::Climatology.forecast(history, &day, &Levels::deciles()).unwrap();
+    let q = prices(&Baseline::Climatology, history, &day, &Levels::deciles()).unwrap();
     assert_eq!(Baseline::Climatology.point(history, &day), q.column(0.5).unwrap());
     let short = Series::new(day.start() - SignedDuration::from_hours(24 * 3), 15, &values[..96 * 3]).unwrap();
     assert!(Baseline::Climatology.point(short, &day).iter().all(|p| p.is_nan()));
@@ -269,8 +246,8 @@ fn an_hourly_error_counts_once_on_a_quarter_hour_day() {
         (0..24 * 36).map(|i| f64::from(i % 24) + (f64::from(i) * 0.731).sin() * 9.0).collect();
     let history = Series::new(start, 60, &values).unwrap();
     let l = Levels::deciles();
-    let q = Baseline::NaiveDay.forecast(history, &quarter, &l).unwrap();
-    let h = Baseline::NaiveDay.forecast(history, &hourly, &l).unwrap();
+    let q = prices(&Baseline::NaiveDay, history, &quarter, &l).unwrap();
+    let h = prices(&Baseline::NaiveDay, history, &hourly, &l).unwrap();
     // Each quarter-hour carries its hour's forecast: the same errors, each counted once.
     for (i, row) in q.rows().enumerate() {
         assert_eq!(row, h.row(i / 4).unwrap(), "quarter-hour {i}");
@@ -301,6 +278,6 @@ fn a_half_hour_clock_change_falls_back_to_the_days_grid() {
     let start = day.start() - SignedDuration::from_hours(24 * 36);
     let values: Vec<f64> = (0..24 * 36).map(|i| f64::from(i % 24) + (f64::from(i) * 0.731).sin()).collect();
     let history = Series::new(start, 60, &values).unwrap();
-    let q = Baseline::NaiveWeek.forecast(history, &day, &Levels::deciles()).unwrap();
+    let q = prices(&Baseline::NaiveWeek, history, &day, &Levels::deciles()).unwrap();
     assert_eq!(q.len(), 48);
 }

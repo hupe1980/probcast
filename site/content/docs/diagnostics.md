@@ -115,3 +115,35 @@ Pass only the cases that resemble the ones to repair (the same hour, the same se
 it local. Shifting levels separately can cross a row; crossed rows are sorted, which never
 raises the pinball loss (Chernozhukov, Fernández-Val & Galichon 2010). Score the result on
 cases the recalibration has not seen: in-sample it looks better than it is.
+
+### When the errors drift
+
+Exchangeable means the past looks like tomorrow. When a season or a market changes, it does not.
+`forecast.tracked(past_days, rate)` follows the drift: day after day, a level that covered too few
+outcomes moves up and one that covered too many moves down (quantile tracking; Angelopoulos, Candès &
+Tibshirani 2023, *NeurIPS* 36, §2.1).
+
+{% <rust> %}
+```rust
+use probcast::{Levels, Quantiles};
+
+let today = Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?, [[9.0, 10.0, 11.0]])?;
+// Oldest first: (forecast, outcomes) per day. Here the outcome was always 14.
+let past = vec![(&today, &[14.0][..]); 100];
+let fixed = today.tracked(past, 0.05)?;
+assert!((fixed.row(0).unwrap()[1] - 14.0).abs() < 0.2);
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+Over T past days the coverage is within `(1 + rate) / (rate · T)` of each level whatever the data, which
+binds only over hundreds of days. A higher `rate` adapts faster and costs sharpness; start at 0.05.
+
+| | `recalibrated` | `tracked` |
+|---|---|---|
+| Assumes | past and new cases are exchangeable | nothing |
+| Guarantees | coverage of the next case | long-run coverage |
+| Use it when | the error pattern is stable and cases are many | the pattern drifts, or you repair every day |
+
+On [EnergyBench's public forecasts](@/docs/energybench.md#recalibration) tracking brings every target
+closer to its levels; static recalibration does so only for solar.

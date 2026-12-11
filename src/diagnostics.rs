@@ -178,7 +178,8 @@ impl Quantiles {
     /// at least τ when past and new cases are exchangeable. Use it when the reliability diagram
     /// shows a level off; recalibrate per hour or season by passing only those past cases. Rows
     /// whose shifted quantiles cross are sorted (Chernozhukov, Fernández-Val & Galichon 2010).
-    /// NaN outcomes are not observed and skipped.
+    /// NaN outcomes are not observed and skipped. When the errors drift, use
+    /// [`Quantiles::tracked`].
     ///
     /// ```
     /// use probcast::{Levels, Quantiles};
@@ -202,22 +203,7 @@ impl Quantiles {
     /// when a level needs more observed cases than given (τ(n+1) > n, so at least 9 for 0.9 and
     /// 99 for 0.99); [`Error::NotFinite`] when a shifted quantile overflows.
     pub fn recalibrated(&self, past: &Quantiles, observed: &[f64]) -> Result<Quantiles> {
-        if past.levels() != self.levels() {
-            return Err(Error::LevelsDiffer {
-                expected: self.levels().to_string(),
-                found: past.levels().to_string(),
-            });
-        }
-        if observed.len() != past.len() {
-            return Err(Error::Length {
-                what: "the observations",
-                expected: past.len(),
-                found: observed.len(),
-            });
-        }
-        if let Some((row, &value)) = observed.iter().enumerate().find(|(_, y)| y.is_infinite()) {
-            return Err(Error::NotFinite { what: "the observation", row, level: None, value });
-        }
+        self.check_past(past, observed)?;
         let seen: Vec<usize> = (0..observed.len()).filter(|&i| !observed[i].is_nan()).collect();
         let n = seen.len();
         let shifts = self
@@ -249,6 +235,97 @@ impl Quantiles {
             .collect::<Result<Vec<f64>>>()?;
         let values = self.rows().flat_map(|row| row.iter().zip(&shifts).map(|(q, s)| q + s)).collect();
         Quantiles::rearranged(self.levels().clone(), values)
+    }
+
+    /// This forecast with each level shifted by what its coverage on the `past` days, oldest first,
+    /// taught: quantile tracking (Angelopoulos, Candès & Tibshirani 2023, *Advances in Neural
+    /// Information Processing Systems* 36, §2.1, eq. 7). It needs no exchangeability, so it follows
+    /// a model whose errors drift with season or market.
+    ///
+    /// After each day the shift of level τ moves by η · (τ − the share of outcomes at or below the
+    /// shifted quantile): up when it covered too few, down when too many. The step η is `rate` times
+    /// the level's largest past residual `|y − q_τ|`. Over the T past days the coverage is then within
+    /// (1 + rate) / (rate · T) of τ whatever the data (Proposition 1); that says little before T
+    /// is in the hundreds. A higher `rate` adapts faster and costs sharpness; 0.05 is a good start.
+    ///
+    /// Days may differ in length. NaN outcomes are skipped, and without past days the forecast is
+    /// unchanged. Rows whose shifted quantiles cross are sorted.
+    ///
+    /// ```
+    /// use probcast::{Levels, Quantiles};
+    ///
+    /// let l = Levels::new(&[0.1, 0.5, 0.9])?;
+    /// let today = Quantiles::from_rows(l, [[9.0, 10.0, 11.0]])?;
+    /// // 100 days on which the outcome was 14: the model is too low.
+    /// let past = vec![(&today, &[14.0][..]); 100];
+    /// let fixed = today.tracked(past, 0.05)?;
+    /// assert!((fixed.row(0).unwrap()[1] - 14.0).abs() < 0.2);
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a rate outside (0, 1]; [`Error::PastDay`] naming the day for other
+    /// levels, a length mismatch or an infinite outcome; [`Error::NotFinite`] when a shifted
+    /// quantile overflows.
+    pub fn tracked<'a>(
+        &self,
+        past: impl IntoIterator<Item = (&'a Quantiles, &'a [f64])>,
+        rate: f64,
+    ) -> Result<Quantiles> {
+        if !(rate > 0.0 && rate <= 1.0) {
+            return Err(Error::Argument { what: "the rate", expected: "in (0, 1]", value: rate });
+        }
+        // Per day and observed interval: y − q at every level.
+        let mut days: Vec<Vec<f64>> = Vec::new();
+        let mut largest = vec![0.0_f64; self.levels().len()];
+        for (index, (forecast, observed)) in past.into_iter().enumerate() {
+            self.check_past(forecast, observed).map_err(|e| Error::PastDay { index, source: Box::new(e) })?;
+            let mut residuals = Vec::with_capacity(forecast.values().len());
+            for (row, &y) in forecast.rows().zip(observed).filter(|(_, y)| !y.is_nan()) {
+                residuals.extend(row.iter().map(|q| y - q));
+            }
+            for row in residuals.chunks_exact(largest.len()) {
+                for (b, r) in largest.iter_mut().zip(row) {
+                    *b = b.max(r.abs());
+                }
+            }
+            if !residuals.is_empty() {
+                days.push(residuals);
+            }
+        }
+        let shifts = self.levels().iter().zip(&largest).enumerate().map(|(j, (level, b))| {
+            days.iter().fold(0.0, |shift, day| {
+                let residuals = day.iter().skip(j).step_by(largest.len());
+                #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+                let covered =
+                    residuals.clone().filter(|&&r| r <= shift).count() as f64 / residuals.len() as f64;
+                shift + rate * b * (level - covered)
+            })
+        });
+        let shifts: Vec<f64> = shifts.collect();
+        let values = self.rows().flat_map(|row| row.iter().zip(&shifts).map(|(q, s)| q + s)).collect();
+        Quantiles::rearranged(self.levels().clone(), values)
+    }
+
+    /// Whether `past` and its outcomes can teach this forecast.
+    fn check_past(&self, past: &Quantiles, observed: &[f64]) -> Result<()> {
+        if past.levels() != self.levels() {
+            return Err(Error::LevelsDiffer {
+                expected: self.levels().to_string(),
+                found: past.levels().to_string(),
+            });
+        }
+        if observed.len() != past.len() {
+            return Err(Error::Length {
+                what: "the observations",
+                expected: past.len(),
+                found: observed.len(),
+            });
+        }
+        if let Some((row, &value)) = observed.iter().enumerate().find(|(_, y)| y.is_infinite()) {
+            return Err(Error::NotFinite { what: "the observation", row, level: None, value });
+        }
+        Ok(())
     }
 }
 

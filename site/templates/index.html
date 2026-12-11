@@ -37,11 +37,11 @@
     <h2 id="what">What it does</h2>
     <div class="grid">
       <a class="card card-link" href="{{ get_url(path='@/docs/scores.md') }}"><h3>Proper scores</h3><p>Pinball loss, weighted interval score with its components, interval scores, coverage with Wilson bands, MAE/RMSE/bias. A year of quarter-hours in under a millisecond.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/diagnostics.md') }}"><h3>Diagnostics</h3><p>CORP reliability diagrams, the split of the score into miscalibration, discrimination and uncertainty, Murphy diagrams, and conformal recalibration to repair it.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/baselines.md') }}"><h3>Baselines</h3><p>Naive-day, naive-week, blend and climatology; conformal quantiles for any point forecast; a median ensemble; forecasts cut at the issue time.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/diagnostics.md') }}"><h3>Diagnostics</h3><p>CORP reliability diagrams, the split of the score into miscalibration, discrimination and uncertainty, Murphy diagrams, and recalibration to repair it, even when errors drift.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/baselines.md') }}"><h3>Baselines and backtests</h3><p>Naive-day, naive-week, blend and climatology; vendor forecasts replayed as they stood at the issue time; conformal quantiles for any point forecast.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/paths.md') }}"><h3>Paths</h3><p>Scenarios from quantile forecasts with a Gaussian copula learned from past days, judged by the energy and variogram scores. Clock-change days included.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/comparison.md') }}"><h3>Comparison</h3><p>Relative scores on shared days with day-bootstrap intervals, pairwise skill, Bradley–Terry ratings, the model confidence set, and Diebold–Mariano and Giacomini–White tests.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/energybench.md') }}"><h3>EnergyBench results</h3><p>Public day-ahead forecasts of European prices, load, wind and solar, scored: relative WIS with intervals, coverage, reliability and paths.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/energybench.md') }}"><h3>EnergyBench results</h3><p>Public day-ahead forecasts of European prices, load, wind and solar, scored: relative WIS with intervals, coverage, recalibration and paths.</p></a>
     </div>
   </section>
 
@@ -52,6 +52,16 @@ let scores = forecast.score(&amp;[43.5, 53.0])?;
 println!("{scores}"); // pinball, WIS = dispersion + over- + underprediction, intervals, MAE</code></pre>
 <pre><code class="language-python">scores = probcast.score(forecast, observed, levels=[0.1, 0.5, 0.9])
 scores.wis, scores.mae</code></pre>
+  </section>
+
+  <section aria-labelledby="backtest">
+    <h2 id="backtest">Backtest a vendor, as issued</h2>
+<pre><code class="language-python">vendor = probcast.Archive("vendor")
+vendor.add(day, issued_at, forecast)  # every version; the latest issued in time counts
+board = probcast.Board()
+board.run("DE-LU price", prices, start=start, step_minutes=15, first=first, last=last,
+          models=[*probcast.BASELINES, vendor], cutoff="prices@11:30")
+print(board.rank("wis"))</code></pre>
   </section>
 
   <section aria-labelledby="faq">

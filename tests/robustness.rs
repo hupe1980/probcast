@@ -4,7 +4,7 @@ use probcast::jiff::Timestamp;
 use probcast::jiff::civil::date;
 use probcast::jiff::tz::TimeZone;
 use probcast::{
-    Baseline, Board, Day, Ensemble, Forecaster, Levels, Metric, Quantiles, Series, conformal,
+    Baseline, Board, Day, Ensemble, Forecaster, Levels, Metric, Quantiles, Series, Task, conformal,
     diebold_mariano, interval_score, median_ensemble, pinball,
 };
 
@@ -121,11 +121,11 @@ fn baselines_on_hostile_history_never_panic() {
         let Ok(history) = Series::new(start, step, &values) else { continue };
         let ensemble = Ensemble::new(vec![&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Climatology]);
         for b in Baseline::ALL {
-            if let Ok(q) = b.forecast(history, &day, &Levels::deciles()) {
+            if let Ok(q) = b.forecast(&Task::prices(history, &day, &Levels::deciles(), day.start())) {
                 assert_eq!(q.len(), 92);
             }
         }
-        let _ = ensemble.forecast(history, &day, &Levels::new(&[0.5]).unwrap());
+        let _ = ensemble.forecast(&Task::metered(history, &day, &Levels::new(&[0.5]).unwrap(), day.start()));
         assert!(history.lag1().is_none_or(|r| (-1.0..=1.0).contains(&r)), "round {round}");
         let centre: Vec<f64> = (0..92 + rng.below(3) - 1).map(|_| rng.value()).collect();
         if let Ok(q) = conformal(&centre, &day, history, &Levels::deciles()) {

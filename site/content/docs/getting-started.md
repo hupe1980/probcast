@@ -1,6 +1,6 @@
 +++
 title = "Getting started"
-description = "Install probcast, score a quantile forecast, forecast a baseline without look-ahead and rank models, in Rust."
+description = "Install probcast, score a quantile forecast, forecast a baseline without look-ahead, rank models and plug in your own, in Rust."
 weight = 10
 
 [extra]
@@ -61,20 +61,24 @@ history: a start, a step and the values, NaN where nothing was observed.
 {% <rust> %}
 ```rust
 use probcast::jiff::{SignedDuration, civil::date};
-use probcast::{Baseline, Day, Forecaster, Levels, Series};
+use probcast::{Baseline, Cutoff, Day, Forecaster, Levels, Series};
 
 let day = Day::berlin(date(2026, 3, 29))?; // the clock springs forward: 92 quarter-hours
 let start = day.start() - SignedDuration::from_hours(24 * 35);
 # let prices: Vec<f64> = (0..96 * 35).map(|i| 80.0 + f64::from(i % 96) + 5.0 * (f64::from(i) * 0.37).sin()).collect();
 let history = Series::new(start, 15, &prices)?;
-let q = Baseline::NaiveWeek.forecast_as_of(history, &day, &Levels::deciles(), day.start())?;
+let levels = Levels::deciles();
+let task = Cutoff::Prices(11, 30).task(history, &day, &levels)?; // issued at 11:30 the day before
+let q = Baseline::NaiveWeek.forecast(&task)?;
 assert_eq!(q.len(), 92);
 # Ok::<(), probcast::Error>(())
 ```
 {% </rust> %}
 
-`forecast_as_of` cuts the history at the issue time, so no model sees what was not yet known.
-The [baselines guide](@/docs/baselines.md) says which issue time fits which target.
+A [`Task`](https://docs.rs/probcast/latest/probcast/struct.Task.html) holds only the history known
+when the forecast is issued, so no model sees more. `Cutoff::Prices` is for day-ahead prices,
+`Cutoff::Metered` for load, wind and solar:
+[why they differ](@/docs/baselines.md#issue-times-no-look-ahead).
 
 ## Rank models
 
@@ -94,7 +98,7 @@ let ensemble = Ensemble::new(vec![&Baseline::NaiveDay, &Baseline::NaiveWeek, &Ba
 let models: [&dyn Forecaster; 5] =
     [&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Blend, &Baseline::Climatology, &ensemble];
 let mut board = Board::new();
-board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::DayStart)?;
+board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::Prices(11, 30))?;
 println!("{}", board.rank(Metric::Wis));
 # Ok::<(), probcast::Error>(())
 ```
@@ -122,24 +126,35 @@ model confidence set keeps naive-week, blend and the ensemble: 60 days cannot te
 ## Your own model
 
 Implement [`Forecaster`](https://docs.rs/probcast/latest/probcast/trait.Forecaster.html): a
-name and one `forecast` method. Baselines, ensembles and boards then work with it.
+name and one `forecast` method. Ensembles and boards then work with it.
 
 {% <rust> %}
 ```rust
-use probcast::{Day, Forecaster, Levels, Quantiles, Result, Series};
+use probcast::{Error, Forecaster, Quantiles, Result, Task};
 
-struct Persistence;
+/// Last week's value, ± 10 at the outer deciles.
+struct LastWeek;
 
-impl Forecaster for Persistence {
+impl Forecaster for LastWeek {
     fn name(&self) -> &str {
-        "persistence"
+        "last-week"
     }
 
-    fn forecast(&self, history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
-        let last = history.values().iter().rev().find(|v| !v.is_nan()).copied().unwrap_or(0.0);
-        let row: Vec<f64> = levels.iter().map(|l| last + 25.0 * (l - 0.5)).collect();
-        Quantiles::from_rows(levels.clone(), vec![row; day.len()])
+    fn forecast(&self, task: &Task<'_>) -> Result<Quantiles> {
+        let point = task.history.lagged(task.day, 7); // same local time, clock changes included
+        if point.iter().any(|v| v.is_nan()) {
+            return Err(Error::no_forecast(self.name(), task.day, "last week is not fully known"));
+        }
+        let row = |v: f64| task.levels.iter().map(move |l| v + 25.0 * (l - 0.5)).collect::<Vec<_>>();
+        Quantiles::from_rows(task.levels.clone(), point.into_iter().map(row))
     }
 }
 ```
 {% </rust> %}
+
+Two lookups make features that survive clock changes: `Series::lagged` gives a day's values from n
+days earlier at the same local time, and `Series::by_local_time` gives every day the same length, with
+a repeated hour averaged and a skipped one interpolated.
+
+Forecasts that already exist need no model: put them in an
+[`Archive`](@/docs/baselines.md#forecasts-made-elsewhere).

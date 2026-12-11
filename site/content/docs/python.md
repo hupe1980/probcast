@@ -1,6 +1,6 @@
 +++
 title = "Python"
-description = "probcast in Python: scores, baselines, conformal quantiles, sampled paths, diagnostics and model rankings on numpy arrays, computed in Rust."
+description = "probcast in Python: scores, baselines, conformal quantiles, sampled paths, recalibration and backtests without look-ahead on numpy arrays, computed in Rust."
 weight = 50
 
 [extra]
@@ -57,7 +57,14 @@ pc.point("naive-week", history, start=t0, step_minutes=15, day=d)   # a baseline
 pc.lag1(past_errors)                             # their persistence, for Copula.ar1
 ```
 
-See [baselines](@/docs/baselines.md) for what each does and which issue time fits which target.
+Two lookups make features that survive clock changes:
+
+```python
+pc.lagged(history, 7, start=t0, step_minutes=15, day=d)         # the same local time a week earlier
+pc.by_local_time(history, start=t0, step_minutes=15, day=d)     # always 96 quarter-hours
+```
+
+See [baselines](@/docs/baselines.md) for what each baseline does.
 
 ## Paths
 
@@ -73,13 +80,16 @@ pc.energy_score(paths, observed), pc.variogram_score(paths, observed)
 ## Compare
 
 ```python
+mine = pc.Archive("my-model")                    # your forecasts, with their issue times
+for day, issued_at, forecast in my_forecasts:
+    mine.add(day, issued_at, forecast)           # 92, 96 or 100 × 9 in Berlin
+
 board = pc.Board()                               # reference: naive-week
-board.run_baselines(                             # every baseline, every day, no look-ahead
+board.run(                                       # every model, every day, no look-ahead
     "load", history, start=start, step_minutes=15,
-    first=date(2026, 9, 1), last=date(2026, 10, 30), cutoff="11:30",
+    first=date(2026, 9, 1), last=date(2026, 10, 30),
+    models=[*pc.BASELINES, mine], cutoff="metered@11:30",
 )
-for day, observed in my_days:                    # your model's forecasts, scored per day
-    board.add("load", "my-model", day, pc.score(my_forecast(day), observed))
 ranking = board.rank("wis")                      # "mae", "rmse", "wis", "pinball"
 print(ranking)
 import pandas as pd
@@ -87,8 +97,11 @@ pd.DataFrame(ranking.rows)                       # model, days, relative, relati
 board.failures                                   # [{"series", "model", "day", "reason"}, …]
 ```
 
-`cutoff` is `"day-start"` (day-ahead prices, the default) or `"HH:MM"` local the day before
-(`"11:30"` for metered load, wind and solar); see [baselines](@/docs/baselines.md#issue-times-no-look-ahead).
+`cutoff` is `"prices@HH:MM"` for day-ahead prices or `"metered@HH:MM"` for load, wind and solar: when
+forecasts are issued the day before, and [what was known then](@/docs/baselines.md#issue-times-no-look-ahead).
+An archive answers with the latest version issued by the cut-off. Scores computed elsewhere join with
+`board.add(series, model, day, scores)`.
+
 Each row's `mcs` is its model confidence set p-value: the 90 % set of best models is the rows
 with `mcs >= 0.1`. `pc.diebold_mariano(differences, horizon=1)` and
 `pc.giacomini_white(differences)` test two models' daily loss differences. See
@@ -104,6 +117,7 @@ a, b = pc.murphy(f_a, observed, 0.9), pc.murphy(f_b, observed, 0.9)
 a.dominates(b)                                   # better under every consistent score
 a.theta, a.value                                 # the Murphy curve, for plotting
 fixed = pc.recalibrate(forecast, past_forecasts, past_observed, levels)   # conformal repair
+fixed = pc.track(today, past_days, past_outcomes, levels)                 # repair that follows drift
 ```
 
 See [diagnostics](@/docs/diagnostics.md).

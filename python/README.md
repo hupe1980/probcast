@@ -19,15 +19,18 @@ print(scores)               # pinball and coverage per level, MAE/RMSE/bias, WIS
 scores.wis, scores.mae
 ```
 
-Rank your models against the naive-week reference over many days:
+Rank your model against the naive-week reference, each day as it stood at the issue time:
 
 ```python
 from datetime import date
 
+mine = pc.Archive("mine")                            # your forecasts, with their issue times
+mine.add(date(2026, 6, 1), issued_at, forecast)      # one per day; the latest in time counts
+
 board = pc.Board()                                   # reference: naive-week
-board.run_baselines("DE-LU price", prices, start=start, step_minutes=15,
-                    first=date(2026, 5, 1), last=date(2026, 6, 30))   # no look-ahead
-board.add("DE-LU price", "mine", date(2026, 6, 1), scores)          # one per model and day
+board.run("DE-LU price", prices, start=start, step_minutes=15,
+          first=date(2026, 5, 1), last=date(2026, 6, 30),
+          models=[*pc.BASELINES, mine], cutoff="prices@11:30")        # no look-ahead
 ranking = board.rank("wis")
 print(ranking)                                       # relative WIS with 95 % intervals, skill, Elo
 rows = ranking.rows                                  # list of dicts: pandas.DataFrame(rows)
@@ -39,10 +42,12 @@ rows = ranking.rows                                  # list of dicts: pandas.Dat
 - `conformal(centre, errors, *, start, step_minutes, day)`: quantiles for your own point
   forecast from its past errors; `point`, `lag1` for a baseline's point forecast and error
   persistence.
+- `lagged`, `by_local_time`: features by local time, right on clock-change days.
 - `Copula.fit`, `Copula.ar1`, `sample`: scenarios from a quantile forecast; `energy_score` and
   `variogram_score` judge them.
-- `reliability`, `murphy`: why a forecast scores as it does; `recalibrate` repairs it.
-- `Board`, `diebold_mariano`, `giacomini_white`: the comparison; ranking rows carry the
+- `reliability`, `murphy`: why a forecast scores as it does; `recalibrate` repairs it and
+  `track` keeps it repaired when the errors drift.
+- `Archive`, `Board`, `diebold_mariano`, `giacomini_white`: the comparison; ranking rows carry the
   model confidence set p-value (`mcs`).
 
 Every refusal is a `ValueError` saying what, where and which value. Wheels: CPython ≥ 3.11 on

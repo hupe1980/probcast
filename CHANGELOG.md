@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0 (2026-12-11)
+
+Backtests that know when a forecast was issued.
+
+- `Archive`: forecasts made elsewhere with their issue times; a board or an ensemble uses the latest
+  version issued by the cut-off.
+- `Quantiles::tracked`: recalibration that follows drift (quantile tracking).
+- `Day::same_local_time`, `Series::lagged` and `Series::by_local_time`: lookups by local time, right
+  on clock-change days.
+- `Error::no_forecast` builds a model's refusal.
+- Baselines take less than half the time.
+- Python: `Archive`, `track`, `lagged`, `by_local_time`; `Board.run` takes baselines and archives.
+
+Changed:
+
+- `Forecaster::forecast` takes one `Task` (history, day, levels, `issued_at`); `forecast_as_of` is
+  gone. Make a task with `Cutoff::task`, `Task::prices` or `Task::metered`.
+- `Cutoff::DayStart` is `Cutoff::Prices(11, 30)` and `Cutoff::DayBefore { hour, minute }` is
+  `Cutoff::Metered(hour, minute)`; as text `prices@11:30` and `metered@11:30`.
+- `Error::NoHistory { needed }` is `Error::NoForecast { reason }`.
+- Python: `Board.run_baselines` is `Board.run`, and `cutoff` is required.
+
+Fixed: an impossible clock time or lag in `Day::local_time_before` or a `Cutoff` is refused; it
+panicked.
+
 ## 0.3.0 (2026-12-11)
 
 Sampled paths, and the scores that judge them.

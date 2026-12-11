@@ -26,8 +26,8 @@ fn main() -> Result<(), probcast::Error> {
     println!("{scores}"); // pinball and coverage per level, MAE/RMSE/bias, WIS, interval scores
     assert_eq!(scores.median.unwrap().mae, 4.75);
 
-    // Rank models over 30 Berlin delivery days against naive-week, each day forecast from what
-    // was known when it began.
+    // Rank models over 30 Berlin delivery days against naive-week, each day forecast from the
+    // prices known at 11:30 the day before.
     let tz = TimeZone::get("Europe/Berlin")?;
     let days = Day::range(date(2026, 5, 1), date(2026, 5, 30), &tz, 15)?;
     let start = days[0].start() - SignedDuration::from_hours(24 * 35);
@@ -36,7 +36,7 @@ fn main() -> Result<(), probcast::Error> {
 
     let models: [&dyn Forecaster; 3] = [&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Climatology];
     let mut board = Board::new();
-    board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::DayStart)?;
+    board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::Prices(11, 30))?;
     println!("{}", board.rank(Metric::Wis)); // relative WIS with 95 % intervals, skill, Elo
     Ok(())
 }
@@ -47,14 +47,15 @@ fn main() -> Result<(), probcast::Error> {
 | | |
 |---|---|
 | Forecasts | `Quantiles`: rows × levels, checked (finite, non-crossing) or refused naming row, level and value; `Day` and `Series` on any grid in any time zone, clock changes included (92/96/100 quarter-hours) |
-| Models | the `Forecaster` trait; `forecast_as_of` cuts history at the issue time, so nothing looks ahead |
+| Models | the `Forecaster` trait: one method on a `Task`, whose history is cut to what was known at the issue time; `Archive` replays a vendor's forecasts as they stood then |
+| Features | lagged values and whole days by local time, right on clock-change days |
 | Baselines | naive-day, naive-week, their blend and climatology; `conformal` turns any point forecast into quantiles from its past errors |
 | Ensembles | the median per level of any models |
 | Scores | pinball loss, quantile coverage with Wilson bands, MAE/RMSE/bias of the median, weighted interval score with its three components, interval (Winkler) scores and coverage; one pass, a year of quarter-hours in under a millisecond |
 | Paths | trajectories from a quantile forecast with a Gaussian copula learned from past days; energy and variogram scores, for paths from any model |
-| Diagnostics | CORP reliability diagrams and the split of the pinball loss into miscalibration, discrimination and uncertainty; Murphy diagrams with dominance; conformal recalibration with a finite-sample coverage guarantee |
+| Diagnostics | CORP reliability diagrams and the split of the pinball loss into miscalibration, discrimination and uncertainty; Murphy diagrams with dominance; conformal recalibration with a finite-sample guarantee, and quantile tracking that follows drift |
 | Comparison | relative scores as ratios of sums on shared days (geometric mean across series), paired day-bootstrap intervals, pairwise relative skill, Bradley–Terry ratings on the Elo scale, calibration error, the model confidence set, Diebold–Mariano with the Harvey–Leybourne–Newbold correction and the Giacomini–White conditional test |
-| Python | `pip install probcast`: the same scores, baselines, paths, diagnostics and board, numpy in and out |
+| Python | `pip install probcast`: the same scores, baselines, archives, paths, diagnostics and board, numpy in and out |
 
 See it on real data: [EnergyBench's public forecasts](https://hupe1980.github.io/probcast/docs/energybench/),
 scored with probcast.

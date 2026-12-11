@@ -9,7 +9,8 @@
 
 EnergyBench (Genov, Martinez Alonso & Bergmeir 2026, arXiv 2611.07784) publishes every forecast,
 outcome and score under CC BY 4.0. This script checks probcast's scores against the published ones
-and adds what EnergyBench does not report: intervals on the relative WIS, reliability, and paths.
+and adds what EnergyBench does not report: intervals on the relative WIS, reliability,
+recalibration and paths.
 
     uv run tools/energybench.py [folder]     # the folder keeps the download (about 105 MB)
 """
@@ -68,9 +69,19 @@ models without deciles are left out.
   mean over zones, with a 95 % [day-bootstrap interval](@/docs/comparison.md#reading-the-ranking).
 - **80 % interval covers**: the share of outcomes between the 0.1 and 0.9 quantiles; ideally 80 %.
 - **MCB, DSC**: [miscalibration and discrimination](@/docs/diagnostics.md) as a share of the
-  uncertainty, mean over zones. Recalibration can save at most the MCB.
+  uncertainty, mean over zones.
 
 {ranking}
+## Recalibration
+
+Does [recalibration](@/docs/diagnostics.md#repairing-miscalibration) help? Every day is repaired
+from at least 7 past days, the latest two days before it, with `tracked` at a rate of 0.05. The gap is
+the mean distance between a level and the share of outcomes below it, in percentage points; the
+pinball loss is relative to the published forecast. {recalibration}
+
+Tracking closes part of the gap on every target, for a pinball loss between 2.8 % lower (price) and
+1.5 % higher (wind).
+
 ## Paths
 
 Are [sampled paths](@/docs/paths.md) better when intervals move together? Every day is drawn 200
@@ -169,6 +180,47 @@ def ranking(table: pd.DataFrame) -> str:
     return "\n".join(out)
 
 
+def recalibration(table: pd.DataFrame) -> str:
+    """Each forecast as published, recalibrated statically and tracked, from days two before it."""
+    level = np.array(pc.DECILES)
+    results: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    tested = 0
+    for (_, _, target), g in table.groupby(["model", "zone", "target"]):
+        g = g.sort_values("day")
+        sums = {name: [0.0, np.zeros(len(level)), 0] for name in ("raw", "static", "tracked")}
+        for today in g.itertuples():
+            past = g[g["day"] <= today.day - timedelta(days=2)]
+            if len(past) < 7:
+                continue
+            q, y = past["q"].tolist(), past["y"].tolist()
+            tested += 1
+            for name, fixed in {
+                "raw": today.q,
+                "static": pc.recalibrate(today.q, np.vstack(q), np.concatenate(y)),
+                "tracked": pc.track(today.q, q, y),
+            }.items():
+                s, n = pc.score(fixed, today.y), len(today.y)
+                sums[name][0] += s.mean_pinball * n
+                sums[name][1] += np.array(s.quantile_coverage) * n
+                sums[name][2] += n
+        if sums["raw"][2]:
+            for name, (loss, covered, n) in sums.items():
+                gap = np.abs(covered / n - level).mean()
+                results.setdefault((target, name), []).append((np.log(loss / sums["raw"][0]), gap))
+    out = [
+        f"{tested:,} forecast days.\n",
+        "| Target | Gap as published | `recalibrated` | `tracked` | Pinball `recalibrated` | Pinball `tracked` |",
+        "|---|---|---|---|---|---|",
+    ]
+    for target in TARGETS:
+        means = {name: np.mean(results[target, name], axis=0) for name in ("raw", "static", "tracked")}
+        gaps = " | ".join(f"{100 * gap:.1f}" for _, gap in means.values())
+        out.append(
+            f"| {target} | {gaps} | {np.exp(means['static'][0]):.3f} | {np.exp(means['tracked'][0]):.3f} |"
+        )
+    return "\n".join(out)
+
+
 def paths(table: pd.DataFrame) -> str:
     """Three ways of making paths, each day with only what was known two days before it."""
     totals: dict[tuple[str, str], list[np.ndarray]] = {}
@@ -223,6 +275,7 @@ def main() -> None:
         last=table["day"].max(),
         models=table["model"].nunique(),
         ranking=ranking(table),
+        recalibration=recalibration(table),
         paths=paths(table),
         revision=REVISION[:7],
     )

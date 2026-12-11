@@ -6,7 +6,7 @@ use probcast::jiff::civil::{Date, date};
 use probcast::jiff::{SignedDuration, Timestamp};
 use probcast::{
     Baseline, Board, Cutoff, Day, Ensemble, Error, Forecaster, Levels, MAX_MODELS, Metric, Quantiles,
-    RESAMPLES, Result, Scores, Series,
+    RESAMPLES, Result, Scores, Series, Task,
 };
 
 /// Scores of a one-interval median forecast `error` away from the outcome: MAE = |error|.
@@ -113,15 +113,16 @@ impl Forecaster for Oracle<'_> {
         "oracle"
     }
 
-    fn forecast(&self, _: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
-        let rows: Vec<Vec<f64>> = day
+    fn forecast(&self, task: &Task<'_>) -> Result<Quantiles> {
+        let rows: Vec<Vec<f64>> = task
+            .day
             .starts()
             .map(|t| {
                 let y = self.truth.at(t).unwrap_or(0.0) + 0.3;
-                levels.iter().map(|l| y + 2.0 * (l - 0.5)).collect()
+                task.levels.iter().map(|l| y + 2.0 * (l - 0.5)).collect()
             })
             .collect();
-        Quantiles::from_rows(levels.clone(), rows)
+        Quantiles::from_rows(task.levels.clone(), rows)
     }
 }
 
@@ -161,9 +162,7 @@ fn a_backtest_ranks_the_better_model_first_with_an_interval_below_one() {
     ];
     let mut board = Board::new();
     // Measured load: known up to 11:30 the day before, so naive-day cannot forecast.
-    board
-        .run("load", &models, series, &days, &Levels::deciles(), Cutoff::DayBefore { hour: 11, minute: 30 })
-        .unwrap();
+    board.run("load", &models, series, &days, &Levels::deciles(), Cutoff::Metered(11, 30)).unwrap();
     let r = board.rank(Metric::Wis);
     let first = &r.rows[0];
     assert_eq!(first.model, "oracle");
@@ -228,10 +227,8 @@ fn energybench_settings_follow_the_paper() {
     // §3.7: 200 day resamples. §3.2: forecasts issued 11:30 local time the day before.
     assert_eq!(RESAMPLES, 200);
     let d = Day::berlin(date(2026, 6, 2)).unwrap();
-    let issue = Cutoff::DayBefore { hour: 11, minute: 30 }.known_until(&d).unwrap();
-    assert_eq!(issue.to_string(), "2026-06-01T09:30:00Z");
-    // Prices of the day before were published the day before that: all of it is known.
-    assert_eq!(Cutoff::DayStart.known_until(&d).unwrap(), d.start());
+    let issued = Cutoff::Metered(11, 30).issued_at(&d).unwrap();
+    assert_eq!(issued.to_string(), "2026-06-01T09:30:00Z");
     assert_eq!(Levels::deciles().len(), 9);
     assert_eq!(Metric::Mae.name(), "MAE");
 }

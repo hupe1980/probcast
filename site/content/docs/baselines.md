@@ -1,6 +1,6 @@
 +++
 title = "Baselines"
-description = "The four built-in baselines, the median ensemble, issue times without look-ahead, conformal quantiles for any point forecast, and bringing your own model."
+description = "Naive baselines, issue times without look-ahead, backtests of vendor forecasts as they were issued, and conformal quantiles for any point forecast."
 weight = 30
 
 [extra]
@@ -32,22 +32,51 @@ errors, fewer than 7 days for climatology, or the value it repeats was not obser
 
 ## Issue times: no look-ahead
 
-`forecast_as_of(history, day, levels, known_until)` cuts every interval that ended after
-`known_until` before forecasting. What is known when depends on the target, and a
-[`Cutoff`](https://docs.rs/probcast/latest/probcast/enum.Cutoff.html) says it for a whole
-backtest:
+A backtest is honest when each forecast uses only what was known when it was issued. A
+[`Cutoff`](https://docs.rs/probcast/latest/probcast/enum.Cutoff.html) names the issue time, a local
+time on the day before delivery, and the kind of series, which decides what was known by then:
 
-| Target | Cutoff | Why |
-|---|---|---|
-| day-ahead prices | `Cutoff::DayStart` | the previous day's prices were published the day before it, so all of it is known |
-| metered load, wind, solar | `Cutoff::DayBefore { hour: 11, minute: 30 }` | known up to the issue time, 11:30 local the day before (EnergyBench, arXiv 2611.07784, §3.2) |
+| Target | Cutoff | As text | Known when issued |
+|---|---|---|---|
+| day-ahead prices | `Cutoff::Prices(11, 30)` | `prices@11:30` | the whole day before delivery: its prices were published a day earlier |
+| metered load, wind, solar | `Cutoff::Metered(11, 30)` | `metered@11:30` | every interval that had ended by 11:30 |
 
-A `Cutoff` also parses from text: `"day-start"` or `"11:30"` (strictly `HH:MM`), which is how
-Python takes it.
+11:30 is EnergyBench's issue time, half an hour before the day-ahead auction closes (arXiv
+2611.07784, §3.2). For any other instant, `Task::prices` and `Task::metered` take one.
 
-With the 11:30 cut-off, the afternoon of the day before is not yet known, so **naive-day and
-blend cannot forecast** those hours and refuse; on a board they show up as failed days.
-naive-week and climatology work, which is why naive-week is the reference.
+With metered data the afternoon of the day before is not yet known, so **naive-day and blend cannot
+forecast** and refuse; on a board they show up as failed days. naive-week and climatology work, which
+is why naive-week is the reference.
+
+## Forecasts made elsewhere
+
+An [`Archive`](https://docs.rs/probcast/latest/probcast/struct.Archive.html) holds forecasts with the
+instants they were issued: a vendor's, or your own from production. It is a `Forecaster` that answers
+with the latest version issued by the cut-off, so a revision sent after the auction never counts.
+
+{% <rust> %}
+```rust
+use probcast::jiff::civil::date;
+use probcast::{Archive, Baseline, Board, Cutoff, Day, Ensemble, Forecaster, Levels};
+# use probcast::{Quantiles, Series};
+
+let day = Day::berlin(date(2026, 6, 10))?;
+# let forecast = Quantiles::from_rows(Levels::deciles(), vec![[80.0; 9]; 96])?;
+# let revision = forecast.clone();
+# let prices = vec![80.0; 96 * 37];
+# let history = Series::new(day.end() - probcast::jiff::SignedDuration::from_hours(24 * 37), 15, &prices)?;
+let mut vendor = Archive::new("vendor");
+vendor.add(&day, day.local_time_before(1, 10, 0)?, forecast)?;
+vendor.add(&day, day.local_time_before(1, 18, 0)?, revision)?; // too late for 11:30
+
+let ensemble = Ensemble::new(vec![&vendor, &Baseline::NaiveWeek]);
+let mut board = Board::new();
+let models: [&dyn Forecaster; 3] = [&Baseline::NaiveWeek, &vendor, &ensemble];
+board.run("DE-LU price", &models, history, &[day], &Levels::deciles(), Cutoff::Prices(11, 30))?;
+assert!(board.failures().is_empty());
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
 
 ## The median ensemble
 
@@ -86,7 +115,6 @@ persistence of the errors they need; ρ per hour is ρ^¼ per quarter-hour.
 
 A model is anything that implements
 [`Forecaster`](https://docs.rs/probcast/latest/probcast/trait.Forecaster.html): a name and
-`forecast(history, day, levels) -> Result<Quantiles>`. A wrapper around a gradient boosting
-model, a foundation model behind an API or a vendor's file all fit; `forecast_as_of` and the
-board's runs come with it. Models that live in Python score in Python and add their scores to
-a board: see [Python](@/docs/python.md).
+`forecast(&task) -> Result<Quantiles>`, such as a wrapper around a gradient boosting model or a
+foundation model behind an API; [getting started](@/docs/getting-started.md#your-own-model) has one.
+Models that live in Python run there: see [Python](@/docs/python.md#compare).

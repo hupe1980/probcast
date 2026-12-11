@@ -255,3 +255,93 @@ fn recalibration_skips_missing_outcomes_and_sorts_crossed_rows() {
     let r = today.recalibrated(&crossed, &ys).unwrap(); // shifts 0 and −30
     assert_eq!(r.row(0).unwrap(), &[-30.0, 0.0]);
 }
+
+fn column(rows: &[f64]) -> Quantiles {
+    Quantiles::new(Levels::new(&[0.9]).unwrap(), rows.to_vec()).unwrap()
+}
+
+#[test]
+fn tracking_moves_the_shift_by_each_days_coverage() {
+    let (two, one) = (column(&[0.0, 0.0]), column(&[0.0]));
+    let today = column(&[10.0]);
+    // Largest residual 3, rate 0.5: a step of 1.5. Day 1 covers half: +1.5 · 0.4. Day 2 covers 0.5
+    // but not 3, as its 4 rows with NaN count only two: +0.6 again. The last day covers all: −0.15.
+    let four = column(&[0.0; 4]);
+    let past: [(&Quantiles, &[f64]); 4] =
+        [(&two, &[1.0, -2.0]), (&four, &[3.0, f64::NAN, 0.5, f64::NAN]), (&one, &[f64::NAN]), (&one, &[1.0])];
+    let shifted = today.tracked(past, 0.5).unwrap();
+    assert!((shifted.values()[0] - 11.05).abs() < 1e-12, "{shifted:?}");
+    assert_eq!(today.tracked([], 0.5).unwrap(), today);
+    assert_eq!(today.tracked([(&one, &[0.0][..])], 0.5).unwrap(), today); // never off: no step
+}
+
+#[test]
+fn tracked_coverage_stays_within_the_bound_of_proposition_1() {
+    let zero = column(&[0.0]);
+    let mut rng = Rng(9);
+    for rate in [0.01, 0.05, 0.3, 1.0] {
+        for kind in 0..4 {
+            let ys: Vec<[f64; 1]> = (0..300)
+                .map(|t| {
+                    [match kind {
+                        0 => 5.0,
+                        1 => -5.0,
+                        2 if t < 150 => rng.normal(),
+                        2 => 40.0 + rng.normal(),
+                        _ => {
+                            if t % 2 == 0 {
+                                9.0
+                            } else {
+                                -9.0
+                            }
+                        }
+                    }]
+                })
+                .collect();
+            let largest = ys.iter().map(|y| y[0].abs()).fold(0.0, f64::max);
+            let shift = zero.tracked(ys.iter().map(|y| (&zero, &y[..])), rate).unwrap().values()[0];
+            // The shift is η times the summed coverage gap, so this is |mean gap| ≤ (1 + r) / (r T).
+            assert!(shift.abs() <= (1.0 + rate) * largest, "rate {rate}, kind {kind}: {shift}");
+        }
+    }
+}
+
+#[test]
+fn tracking_follows_a_drift_that_static_recalibration_averages_away() {
+    let l = Levels::new(&[0.1, 0.5, 0.9]).unwrap();
+    let day = Quantiles::from_rows(l.clone(), vec![[-1.2816, 0.0, 1.2816]; 24]).unwrap();
+    let mut rng = Rng(5);
+    // The errors triple after 150 of 300 days.
+    let ys: Vec<Vec<f64>> =
+        (0..300).map(|d| (0..24).map(|_| rng.normal() * if d < 150 { 1.0 } else { 3.0 }).collect()).collect();
+    let (mut covered, mut loss) = ([0.0; 3], [0.0; 3]);
+    for d in 200..300 {
+        let past = Quantiles::from_rows(l.clone(), vec![[-1.2816, 0.0, 1.2816]; 24 * d]).unwrap();
+        let fixed = day.recalibrated(&past, &ys[..d].concat()).unwrap();
+        let tracked = day.tracked(ys[..d].iter().map(|y| (&day, &y[..])), 0.05).unwrap();
+        for (i, q) in [&day, &fixed, &tracked].into_iter().enumerate() {
+            let s = q.score(&ys[d]).unwrap();
+            covered[i] += s.intervals[0].coverage / 100.0;
+            loss[i] += s.mean_pinball();
+        }
+    }
+    let [raw, fixed, tracked] = covered.map(|c: f64| (c - 0.8).abs());
+    assert!(tracked < 0.03 && tracked < fixed && fixed < raw, "{covered:?}");
+    assert!(loss[2] < loss[1] && loss[1] < loss[0], "{loss:?}");
+}
+
+#[test]
+fn tracking_refuses_bad_input_and_names_the_day() {
+    let q = column(&[1.0]);
+    let good: (&Quantiles, &[f64]) = (&q, &[1.0]);
+    for rate in [0.0, -0.1, 1.5, f64::NAN, f64::INFINITY] {
+        assert!(matches!(q.tracked([good], rate), Err(Error::Argument { .. })), "{rate}");
+    }
+    let e = q.tracked([good, (&q, &[1.0, 2.0])], 0.05).unwrap_err();
+    assert_eq!(e.to_string(), "past day 1: the observations: expected length 1, found 2");
+    let other = Quantiles::from_rows(Levels::new(&[0.5]).unwrap(), [[1.0]]).unwrap();
+    assert!(matches!(q.tracked([(&other, &[1.0][..])], 0.05), Err(Error::PastDay { index: 0, .. })));
+    assert!(matches!(q.tracked([(&q, &[f64::INFINITY][..])], 0.05), Err(Error::PastDay { index: 0, .. })));
+    let low = column(&[-f64::MAX]);
+    assert!(matches!(q.tracked([(&low, &[f64::MAX][..])], 0.05), Err(Error::NotFinite { .. })));
+}

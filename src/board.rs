@@ -4,105 +4,16 @@ use core::fmt;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::Timestamp;
 use jiff::civil::Date;
 
 use crate::stats::SplitMix64;
-use crate::{Day, Error, Forecaster, Levels, Result, Scores, Series, diebold_mariano};
+use crate::{Cutoff, Day, Error, Forecaster, Levels, Result, Scores, Series, diebold_mariano};
 
 /// The most models one board holds: rating cost grows with the square of the model count.
 pub const MAX_MODELS: usize = 100;
 /// Paired day resamples behind every interval (EnergyBench §3.7).
 pub const RESAMPLES: usize = 200;
 const SEED: u64 = 0x2611_0778_4000_0001;
-
-/// When history counts as known for a delivery day, so a run never looks ahead.
-///
-/// EnergyBench issues every forecast at 11:30 local time the day before (arXiv 2611.07784, §3.2),
-/// but what is known then depends on the target: the previous day's day-ahead prices were
-/// published the day before that, so price forecasts see the whole previous day
-/// ([`Cutoff::DayStart`]); metered load, wind and solar are known only up to the issue time
-/// (`Cutoff::DayBefore { hour: 11, minute: 30 }`).
-///
-/// ```
-/// use probcast::{Cutoff, Day, jiff::civil::date};
-///
-/// let day = Day::berlin(date(2026, 6, 2))?;
-/// let issue = Cutoff::DayBefore { hour: 11, minute: 30 }.known_until(&day)?;
-/// assert_eq!(issue.to_string(), "2026-06-01T09:30:00Z"); // 11:30 CEST
-/// assert_eq!(Cutoff::DayStart.known_until(&day)?, day.start());
-/// # Ok::<(), probcast::Error>(())
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cutoff {
-    /// Everything before the delivery day's first interval.
-    DayStart,
-    /// Everything that ended by this local time on the day before.
-    DayBefore {
-        /// Hour, local time.
-        hour: i8,
-        /// Minute.
-        minute: i8,
-    },
-}
-
-impl Cutoff {
-    /// The instant up to which history is known for `day`.
-    ///
-    /// # Errors
-    /// [`Error::Time`] for a local time that does not exist on that day.
-    pub fn known_until(self, day: &Day) -> Result<Timestamp> {
-        match self {
-            Self::DayStart => Ok(day.start()),
-            Self::DayBefore { hour, minute } => day.local_time_before(1, hour, minute),
-        }
-    }
-}
-
-/// `day-start`, or `HH:MM` for that local time the day before (two digits each).
-///
-/// ```
-/// use probcast::Cutoff;
-///
-/// assert_eq!("11:30".parse::<Cutoff>()?, Cutoff::DayBefore { hour: 11, minute: 30 });
-/// assert_eq!(Cutoff::DayStart.to_string(), "day-start");
-/// assert!("1130".parse::<Cutoff>().is_err());
-/// # Ok::<(), probcast::Error>(())
-/// ```
-impl FromStr for Cutoff {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        let two = |d: &[u8]| -> Option<i8> {
-            match d {
-                [a @ b'0'..=b'9', b @ b'0'..=b'9'] => i8::try_from((a - b'0') * 10 + (b - b'0')).ok(),
-                _ => None,
-            }
-        };
-        let parsed = match s.as_bytes() {
-            b"day-start" => Some(Self::DayStart),
-            [h0, h1, b':', m0, m1] => match (two(&[*h0, *h1]), two(&[*m0, *m1])) {
-                (Some(hour @ 0..=23), Some(minute @ 0..=59)) => Some(Self::DayBefore { hour, minute }),
-                _ => None,
-            },
-            _ => None,
-        };
-        parsed.ok_or_else(|| Error::UnknownName {
-            what: "cut-off",
-            name: s.to_owned(),
-            known: "day-start, or HH:MM for that local time the day before",
-        })
-    }
-}
-
-impl fmt::Display for Cutoff {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DayStart => f.write_str("day-start"),
-            Self::DayBefore { hour, minute } => write!(f, "{hour:02}:{minute:02}"),
-        }
-    }
-}
 
 /// What a ranking compares.
 ///
@@ -283,12 +194,14 @@ impl Board {
         Ok(())
     }
 
-    /// Forecasts every day with every model from the history known at `cutoff`, scores it against
-    /// the history's own values for the day, and adds the scores. A model that cannot forecast a
-    /// day is recorded in [`Board::failures`]; a day with no observation at all is skipped.
+    /// Forecasts every day with every model as of `cutoff`, scores it against the history's own
+    /// values for the day, and adds the scores. A model that cannot forecast a day is recorded in
+    /// [`Board::failures`]; a day with no observation at all is skipped.
+    ///
+    /// Forecasts made elsewhere join as an [`Archive`](crate::Archive).
     ///
     /// # Errors
-    /// As [`Board::add`]; [`Error::Time`] when the cutoff cannot be placed.
+    /// As [`Board::add`] and [`Cutoff::issued_at`].
     pub fn run(
         &mut self,
         series: &str,
@@ -303,11 +216,9 @@ impl Board {
             if observed.iter().all(|y| y.is_nan()) {
                 continue;
             }
-            let known = cutoff.known_until(day)?;
+            let task = cutoff.task(history, day, levels)?;
             for model in models {
-                let result = model
-                    .forecast_as_of(history, day, levels, known)
-                    .and_then(|q| q.score_where_observed(&observed));
+                let result = model.forecast(&task).and_then(|q| q.score_where_observed(&observed));
                 match result {
                     Ok(scores) => self.add(series, model.name(), day.date(), scores)?,
                     Err(error) => {
@@ -978,7 +889,7 @@ impl fmt::Display for Ranking {
             let mut groups: BTreeMap<(&str, &str, String), (usize, Date, Date)> = BTreeMap::new();
             for x in &self.failures {
                 let reason = match &x.error {
-                    Error::NoHistory { needed, .. } => (*needed).to_owned(),
+                    Error::NoForecast { reason, .. } => reason.clone(),
                     other => other.to_string(),
                 };
                 let g = groups.entry((&x.series, &x.model, reason)).or_insert((0, x.day, x.day));

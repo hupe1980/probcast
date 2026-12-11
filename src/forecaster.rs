@@ -4,11 +4,11 @@ use core::fmt;
 use core::str::FromStr;
 use std::collections::BTreeMap;
 
+use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ToSpan};
 
 use crate::stats::quantile_sorted;
-use crate::{Day, Error, Levels, Quantiles, Result, Series};
+use crate::{Day, Error, Levels, Quantiles, Result, Series, Task};
 
 /// Days of history a baseline calibrates on.
 pub const WINDOW_DAYS: i32 = 28;
@@ -19,33 +19,40 @@ const MIN_ERRORS: usize = 24;
 /// Fewest past days climatology needs at each interval.
 const MIN_DAYS: usize = 7;
 
-/// A forecasting model: given the history known when it forecasts, a delivery day and the
-/// levels wanted, it returns one row of quantiles per interval of the day, or why it cannot.
+/// A forecasting model: given a [`Task`] (the history known, the day, the levels and the issue
+/// time), it returns one row of quantiles per interval of the day, or why it cannot.
 ///
 /// Anything can be a `Forecaster`: a baseline, the median ensemble, a wrapper around a gradient
-/// boosting model or a foundation model behind an API.
+/// boosting model or a foundation model behind an API. Forecasts already made are an
+/// [`Archive`](crate::Archive).
 ///
 /// ```
-/// use probcast::{Day, Forecaster, Levels, Quantiles, Result, Series};
+/// use probcast::{Cutoff, Day, Error, Forecaster, Levels, Quantiles, Result, Series, Task};
 ///
-/// /// The last observed value, ± 10 at the outer deciles.
-/// struct Persistence;
+/// /// Last week's value, ± 10 at the outer deciles.
+/// struct LastWeek;
 ///
-/// impl Forecaster for Persistence {
+/// impl Forecaster for LastWeek {
 ///     fn name(&self) -> &str {
-///         "persistence"
+///         "last-week"
 ///     }
 ///
-///     fn forecast(&self, history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
-///         let last = history.values().iter().rev().find(|v| !v.is_nan()).copied().unwrap_or(0.0);
-///         let row: Vec<f64> = levels.iter().map(|l| last + 25.0 * (l - 0.5)).collect();
-///         Quantiles::from_rows(levels.clone(), vec![row; day.len()])
+///     fn forecast(&self, task: &Task<'_>) -> Result<Quantiles> {
+///         let point = task.history.lagged(task.day, 7);
+///         if point.iter().any(|v| v.is_nan()) {
+///             return Err(Error::no_forecast(self.name(), task.day, "last week is not fully known"));
+///         }
+///         let row = |v: f64| task.levels.iter().map(move |l| v + 25.0 * (l - 0.5)).collect::<Vec<_>>();
+///         Quantiles::from_rows(task.levels.clone(), point.into_iter().map(row))
 ///     }
 /// }
 ///
-/// let day = Day::berlin(probcast::jiff::civil::date(2026, 6, 1))?;
-/// let history = Series::new(day.start() - probcast::jiff::SignedDuration::from_hours(1), 60, &[42.0])?;
-/// let q = Persistence.forecast(history, &day, &Levels::deciles())?;
+/// let day = Day::berlin(probcast::jiff::civil::date(2026, 6, 8))?;
+/// let start = Day::berlin(probcast::jiff::civil::date(2026, 6, 1))?.start();
+/// let values = [42.0; 96 * 7];
+/// let levels = Levels::deciles();
+/// let task = Cutoff::Metered(11, 30).task(Series::new(start, 15, &values)?, &day, &levels)?;
+/// let q = LastWeek.forecast(&task)?;
 /// assert_eq!((q.len(), q.row(0).unwrap()[4]), (96, 42.0));
 /// # Ok::<(), probcast::Error>(())
 /// ```
@@ -53,31 +60,11 @@ pub trait Forecaster {
     /// The model's name, as tables show it.
     fn name(&self) -> &str;
 
-    /// The forecast of `day` at `levels` from `history`.
+    /// The forecast of `task.day` at `task.levels`.
     ///
     /// # Errors
-    /// [`Error::NoHistory`] when the history does not support a forecast; any [`Error`] the model
-    /// meets.
-    fn forecast(&self, history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles>;
-
-    /// The forecast made with only the history known at `known_until`: every interval that
-    /// ended after it is cut away first, so the model cannot look ahead.
-    ///
-    /// What "known" means depends on the series: day-ahead prices of the day before delivery are
-    /// published the day before that, so pass the delivery day's start; measured load or PV is
-    /// known once metered, so pass the issue time.
-    ///
-    /// # Errors
-    /// As [`Forecaster::forecast`].
-    fn forecast_as_of(
-        &self,
-        history: Series<'_>,
-        day: &Day,
-        levels: &Levels,
-        known_until: Timestamp,
-    ) -> Result<Quantiles> {
-        self.forecast(history.before(known_until), day, levels)
-    }
+    /// [`Error::no_forecast`] when the history does not support one; any [`Error`] the model meets.
+    fn forecast(&self, task: &Task<'_>) -> Result<Quantiles>;
 }
 
 /// A built-in baseline. Each needs nothing but the series' own history, so one is always there to
@@ -143,34 +130,15 @@ impl Baseline {
     /// ```
     #[must_use]
     pub fn point(self, history: Series<'_>, day: &Day) -> Vec<f64> {
-        let tz = day.tz();
-        let mut seen = Vec::with_capacity(WINDOW_DAYS as usize);
-        day.starts()
-            .map(|t| match self {
-                Self::Climatology => {
-                    seen.clear();
-                    seen.extend(
-                        (1..=WINDOW_DAYS)
-                            .filter_map(|d| same_local_time(t, d, tz).and_then(|s| history.at(s))),
-                    );
-                    if seen.len() < MIN_DAYS {
-                        return f64::NAN;
-                    }
-                    seen.sort_by(f64::total_cmp);
-                    quantile_sorted(&seen, 0.5)
-                }
-                _ => self.point_at(&history, t, tz).unwrap_or(f64::NAN),
-            })
-            .collect()
-    }
-
-    fn point_at(self, history: &Series<'_>, t: Timestamp, tz: &TimeZone) -> Option<f64> {
-        let back = |days: i32| same_local_time(t, days, tz).and_then(|s| history.at(s));
+        let lagged = |days| history.lagged(day, days);
         match self {
-            Self::NaiveDay => back(1),
-            Self::NaiveWeek => back(7),
-            Self::Blend => Some(f64::midpoint(back(1)?, back(7)?)),
-            Self::Climatology => None,
+            Self::NaiveDay => lagged(1),
+            Self::NaiveWeek => lagged(7),
+            Self::Blend => lagged(1).into_iter().zip(lagged(7)).map(|(a, b)| f64::midpoint(a, b)).collect(),
+            Self::Climatology => recent(&history, day)
+                .iter()
+                .map(|seen| if seen.len() < MIN_DAYS { f64::NAN } else { quantile_sorted(seen, 0.5) })
+                .collect(),
         }
     }
 
@@ -198,32 +166,40 @@ impl Baseline {
         let errors = Series::new(start, step, &errors)?;
         let centre = self.point(history, day);
         around(self.name(), &centre, day, errors, levels, |_, _| {
-            self.no_history(day, "the value it repeats is not in the history")
+            self.no_forecast(day, "the value it repeats is not in the history")
         })
     }
 
     fn climatology(history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
-        let tz = day.tz();
-        let mut values = Vec::with_capacity(day.len() * levels.len());
-        let mut seen = Vec::with_capacity(28);
-        for t in day.starts() {
-            seen.clear();
-            seen.extend(
-                (1..=WINDOW_DAYS).filter_map(|d| same_local_time(t, d, tz).and_then(|s| history.at(s))),
-            );
-            if seen.len() < MIN_DAYS {
-                return Err(Self::Climatology
-                    .no_history(day, "fewer than 7 of the previous 28 days at some interval"));
-            }
-            seen.sort_by(f64::total_cmp);
-            values.extend(levels.iter().map(|l| quantile_sorted(&seen, l)));
+        let recent = recent(&history, day);
+        if recent.iter().any(|seen| seen.len() < MIN_DAYS) {
+            return Err(Self::Climatology
+                .no_forecast(day, "an interval has fewer than 7 values in the previous 28 days"));
         }
+        let values = recent.iter().flat_map(|seen| levels.iter().map(|l| quantile_sorted(seen, l))).collect();
         Quantiles::new(levels.clone(), values)
     }
 
-    fn no_history(self, day: &Day, needed: &'static str) -> Error {
-        Error::NoHistory { model: self.name().to_owned(), day: day.date().to_string(), needed }
+    fn no_forecast(self, day: &Day, reason: &str) -> Error {
+        Error::no_forecast(self.name(), day, reason)
     }
+}
+
+/// For each interval of `day`, the values at its local time on the previous [`WINDOW_DAYS`] days,
+/// ascending.
+fn recent(history: &Series<'_>, day: &Day) -> Vec<Vec<f64>> {
+    let mut seen = vec![Vec::with_capacity(WINDOW_DAYS as usize); day.len()];
+    for days in 1..=WINDOW_DAYS {
+        for (seen, v) in seen.iter_mut().zip(history.lagged(day, days)) {
+            if !v.is_nan() {
+                seen.push(v);
+            }
+        }
+    }
+    for seen in &mut seen {
+        seen.sort_by(f64::total_cmp);
+    }
+    seen
 }
 
 impl Forecaster for Baseline {
@@ -231,10 +207,10 @@ impl Forecaster for Baseline {
         Baseline::name(*self)
     }
 
-    fn forecast(&self, history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
+    fn forecast(&self, task: &Task<'_>) -> Result<Quantiles> {
         match self {
-            Self::Climatology => Self::climatology(history, day, levels),
-            _ => self.conformal(history, day, levels),
+            Self::Climatology => Self::climatology(task.history, task.day, task.levels),
+            _ => self.conformal(task.history, task.day, task.levels),
         }
     }
 }
@@ -282,7 +258,7 @@ impl FromStr for Baseline {
 ///
 /// # Errors
 /// [`Error::Length`] unless `centre` has one value per interval; [`Error::NotFinite`] for a
-/// centre that is not finite; [`Error::NoHistory`] with fewer than 24 errors in the window.
+/// centre that is not finite; [`Error::NoForecast`] with fewer than 24 errors in the window.
 pub fn conformal(centre: &[f64], day: &Day, errors: Series<'_>, levels: &Levels) -> Result<Quantiles> {
     if centre.len() != day.len() {
         return Err(Error::Length { what: "the centre", expected: day.len(), found: centre.len() });
@@ -325,11 +301,11 @@ fn around(
     }
     let mut pooled: Vec<f64> = by_hour.values().flatten().copied().collect();
     if pooled.len() < MIN_ERRORS {
-        return Err(Error::NoHistory {
-            model: model.to_owned(),
-            day: day.date().to_string(),
-            needed: "fewer than 24 of its own errors in the previous 28 days",
-        });
+        return Err(Error::no_forecast(
+            model,
+            day,
+            "fewer than 24 of its own errors in the previous 28 days",
+        ));
     }
     pooled.sort_by(f64::total_cmp);
     for errors in by_hour.values_mut() {
@@ -347,13 +323,6 @@ fn around(
         values.extend(levels.iter().map(|l| point + quantile_sorted(errors, l)));
     }
     Quantiles::new(levels.clone(), values)
-}
-
-/// The instant `days` days before `t` at the same local wall-clock time in `tz`. In a clock
-/// change gap the later time is taken, in a fold the earlier (RFC 5545 "compatible", jiff's
-/// default).
-fn same_local_time(t: Timestamp, days: i32, tz: &TimeZone) -> Option<Timestamp> {
-    t.to_zoned_datetime(tz.clone()).checked_sub(days.days()).ok().map(|z| z.timestamp())
 }
 
 fn local_hour(t: Timestamp, tz: &TimeZone) -> i8 {
@@ -439,15 +408,10 @@ impl Forecaster for Ensemble<'_> {
         "ensemble"
     }
 
-    fn forecast(&self, history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
-        let forecasts: Vec<Quantiles> =
-            self.members.iter().filter_map(|m| m.forecast(history, day, levels).ok()).collect();
+    fn forecast(&self, task: &Task<'_>) -> Result<Quantiles> {
+        let forecasts: Vec<Quantiles> = self.members.iter().filter_map(|m| m.forecast(task).ok()).collect();
         if forecasts.len() < 2 {
-            return Err(Error::NoHistory {
-                model: "ensemble".to_owned(),
-                day: day.date().to_string(),
-                needed: "at least two members with a forecast",
-            });
+            return Err(Error::no_forecast(self.name(), task.day, "fewer than two members have a forecast"));
         }
         median_ensemble(&forecasts.iter().collect::<Vec<_>>())
     }

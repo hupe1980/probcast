@@ -1,6 +1,6 @@
 +++
 title = "Comparison"
-description = "Rank forecasting models: relative scores with bootstrap intervals, Bradley–Terry ratings, the model confidence set, Diebold–Mariano and Giacomini–White tests."
+description = "Rank forecasting models: relative scores with bootstrap intervals, Bradley–Terry ratings, model confidence set, Diebold–Mariano and Giacomini–White tests."
 weight = 40
 
 [extra]
@@ -17,9 +17,10 @@ scores per (series, model, day) and ranks the models against a reference, naive-
   model from the history known at the [cut-off](@/docs/baselines.md#issue-times-no-look-ahead),
   scores it where observed and records why a model failed on a day. Days whose observations
   are all missing are skipped for every model.
-- `board.add(series, model, day, scores)` takes scores computed anywhere, so forecasts from
-  Python, a vendor or another system compare on the same terms. A second set for the same key
-  is refused; a board holds at most 100 models.
+- Forecasts made elsewhere join the run as an [`Archive`](@/docs/baselines.md#forecasts-made-elsewhere),
+  which counts only versions issued in time.
+- `board.add(series, model, day, scores)` takes scores computed anywhere. A second set for the same
+  key is refused; a board holds at most 100 models.
 
 ## Reading the ranking
 
@@ -77,6 +78,6 @@ it for day-ahead price forecasts.
 EnergyBench (arXiv 2611.07784) scores the deciles by relative MAE against naive-week as ratios
 of sums, combined by geometric mean, rated by Bradley–Terry with 200 day resamples, with
 forecasts issued at 11:30 the day before. The same board reproduces it locally:
-`Levels::deciles()`, `Metric::Mae`, the default reference, `Cutoff::DayStart` for prices and
-`Cutoff::DayBefore { hour: 11, minute: 30 }` for measured targets. Its public forecasts, scored with
-probcast, are [here](@/docs/energybench.md).
+`Levels::deciles()`, `Metric::Mae`, the default reference, `Cutoff::Prices(11, 30)` for prices and
+`Cutoff::Metered(10, 30)` for load, wind and solar, whose last hour it counts as not yet
+published. Its public forecasts, scored with probcast, are [here](@/docs/energybench.md).

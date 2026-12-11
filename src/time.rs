@@ -2,9 +2,9 @@
 
 use core::fmt;
 
-use jiff::civil::Date;
+use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
-use jiff::{SignedDuration, Timestamp, ToSpan};
+use jiff::{SignedDuration, Span, Timestamp};
 
 use crate::{Error, Result};
 
@@ -186,10 +186,34 @@ impl Day {
     /// EnergyBench's issue time 11:30 the day before: `day.local_time_before(1, 11, 30)`.
     ///
     /// # Errors
-    /// [`Error::Time`] when the time does not exist or is out of range.
+    /// [`Error::Time`] when `hour:minute` is no clock time or the day is out of range.
     pub fn local_time_before(&self, days_before: i32, hour: i8, minute: i8) -> Result<Timestamp> {
-        let date = self.date.checked_sub(days_before.days())?;
-        Ok(date.at(hour, minute, 0, 0).to_zoned_datetime(self.tz.clone())?.timestamp())
+        let date = self.date.checked_sub(Span::new().try_days(days_before)?)?;
+        let time = Time::new(hour, minute, 0, 0)?;
+        Ok(date.to_datetime(time).to_zoned_datetime(self.tz.clone())?.timestamp())
+    }
+
+    /// The instant at `t`'s local time `days_before` days earlier.
+    ///
+    /// On a clock change it follows RFC 5545: a local time the earlier day skipped moves on by
+    /// the jump (02:30 to 03:30), one it had twice is the first of them.
+    ///
+    /// ```
+    /// use probcast::{Day, jiff::civil::date};
+    ///
+    /// let day = Day::berlin(date(2026, 3, 30))?; // the day after the clock sprang forward
+    /// let t = day.local_time_before(0, 2, 30)?;
+    /// let local = |t: probcast::jiff::Timestamp| t.to_zoned_datetime(day.tz().clone()).time().to_string();
+    /// assert_eq!(local(day.same_local_time(t, 7)?), "02:30:00");
+    /// assert_eq!(local(day.same_local_time(t, 1)?), "03:30:00"); // 02:30 did not exist
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::Time`] when the day is out of range.
+    pub fn same_local_time(&self, t: Timestamp, days_before: i32) -> Result<Timestamp> {
+        let span = Span::new().try_days(days_before)?;
+        Ok(t.to_zoned_datetime(self.tz.clone()).checked_sub(span)?.timestamp())
     }
 }
 
@@ -271,6 +295,80 @@ impl<'a> Series<'a> {
     #[must_use]
     pub fn on(&self, day: &crate::Day) -> Vec<f64> {
         day.starts().map(|t| self.at(t).unwrap_or(f64::NAN)).collect()
+    }
+
+    /// For each interval of `day`, the value at the same local time `days` days earlier
+    /// ([`Day::same_local_time`]); NaN where it is not observed.
+    ///
+    /// ```
+    /// use probcast::{Day, Series, jiff::civil::date};
+    ///
+    /// let day = Day::berlin(date(2026, 6, 2))?;
+    /// let yesterday: Vec<f64> = (0..96).map(f64::from).collect();
+    /// let history = Series::new(day.previous()?.start(), 15, &yesterday)?;
+    /// assert_eq!(history.lagged(&day, 1), yesterday);
+    /// assert!(history.lagged(&day, 7).iter().all(|v| v.is_nan()));
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    #[must_use]
+    pub fn lagged(&self, day: &Day, days: i32) -> Vec<f64> {
+        // Two 24-hour days keep one distance throughout; only clock changes need a lookup each.
+        let hours_24 = |d: &Day| d.end.duration_since(d.start) == SignedDuration::from_hours(24);
+        let past = day.same_local_time(day.start, days).ok().and_then(|t| {
+            Day::new(t.to_zoned_datetime(day.tz.clone()).date(), day.tz.clone(), day.step).ok()
+        });
+        if let Some(past) = past.filter(|past| hours_24(past) && hours_24(day)) {
+            return self.on(&past);
+        }
+        day.starts()
+            .map(|t| day.same_local_time(t, days).ok().and_then(|s| self.at(s)).unwrap_or(f64::NAN))
+            .collect()
+    }
+
+    /// The values of `day` by local time, as many as an ordinary day has intervals: an hour the
+    /// clock repeats is averaged, one it skips is interpolated from its neighbours (Ziel & Steinert
+    /// 2016, *Energy Economics* 59, §3.2; arXiv 1509.00372). NaN where a value it needs is not
+    /// observed.
+    ///
+    /// So every day is a vector of one length, which a regression needs. [`Day::slots`] leads back:
+    /// `day.slots().iter().map(|&s| by_time[s])` is one value per interval.
+    ///
+    /// ```
+    /// use probcast::{Day, Series, jiff::civil::date, jiff::tz::TimeZone};
+    ///
+    /// let autumn = Day::new(date(2026, 10, 25), TimeZone::get("Europe/Berlin")?, 60)?;
+    /// let values: Vec<f64> = (0..25).map(f64::from).collect();
+    /// let by_time = Series::new(autumn.start(), 60, &values)?.by_local_time(&autumn);
+    /// assert_eq!((by_time.len(), by_time[2], by_time[3]), (24, 2.5, 4.0)); // 02:00 came twice
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    #[must_use]
+    pub fn by_local_time(&self, day: &Day) -> Vec<f64> {
+        let mut cells = vec![(0.0, 0.0); 24 * 60 / usize::from(day.step_minutes())];
+        for (value, slot) in self.on(day).into_iter().zip(day.slots()) {
+            cells[slot].0 += value;
+            cells[slot].1 += 1.0;
+        }
+        let mean = |i: usize| cells[i].0 / cells[i].1;
+        let seen = |i: &usize| cells[*i].1 > 0.0;
+        (0..cells.len())
+            .map(|i| {
+                if seen(&i) {
+                    return mean(i);
+                }
+                // Skipped by the clock: between the nearest slots, or the nearest one at midnight.
+                match ((0..i).rev().find(seen), (i + 1..cells.len()).find(seen)) {
+                    (Some(a), Some(b)) => {
+                        #[expect(clippy::cast_precision_loss, reason = "at most 1440 slots")]
+                        let w = (i - a) as f64 / (b - a) as f64;
+                        mean(a) + w * (mean(b) - mean(a))
+                    }
+                    (Some(a), None) => mean(a),
+                    (None, Some(b)) => mean(b),
+                    (None, None) => f64::NAN,
+                }
+            })
+            .collect()
     }
 
     /// The lag-1 autocorrelation: the Pearson correlation of each observed value with the next,

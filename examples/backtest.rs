@@ -19,7 +19,7 @@ fn main() -> Result<(), probcast::Error> {
 
     let mut board = Board::new();
     // Day-ahead prices: the previous day's prices are known when the day is forecast.
-    board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::DayStart)?;
+    board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::Prices(11, 30))?;
     println!("{}", board.rank(Metric::Wis));
     Ok(())
 }

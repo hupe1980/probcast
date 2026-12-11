@@ -111,10 +111,17 @@ class Copula:
     def correlation(self) -> list[float]: ...
 
 @final
+class Archive:
+    def __init__(self, name: str, tz: str, step_minutes: int, levels: list[float]) -> None: ...
+    def add(self, day: str, issued_at: int, forecast: Any) -> None: ...
+    @property
+    def name(self) -> str: ...
+
+@final
 class Board:
     def __init__(self, reference: str) -> None: ...
     def add(self, series: str, model: str, day: str, scores: Scores) -> None: ...
-    def run_baselines(
+    def run(
         self,
         series: str,
         history: Any,
@@ -122,6 +129,7 @@ class Board:
         step_minutes: int,
         first: str,
         last: str,
+        models: list[str | Archive],
         tz: str,
         day_step_minutes: int,
         levels: list[float],
@@ -158,6 +166,23 @@ def energy_score(paths: Any, observed: Any) -> float: ...
 def variogram_score(paths: Any, observed: Any, p: float) -> float: ...
 def day_slots(day: str, tz: str, step_minutes: int) -> list[int]: ...
 def lag1(values: Any) -> float | None: ...
+def lagged(
+    history: Any,
+    days: int,
+    start: int,
+    step_minutes: int,
+    day: str,
+    tz: str,
+    day_step_minutes: int,
+) -> list[float]: ...
+def by_local_time(
+    history: Any,
+    start: int,
+    step_minutes: int,
+    day: str,
+    tz: str,
+    day_step_minutes: int,
+) -> list[float]: ...
 def point(
     baseline: str,
     history: Any,
@@ -173,3 +198,6 @@ def giacomini_white(differences: Any) -> GiacominiWhite: ...
 def reliability(forecast: Any, observed: Any, levels: list[float]) -> Reliability: ...
 def murphy(forecast: Any, observed: Any, level: float, levels: list[float]) -> Murphy: ...
 def recalibrate(forecast: Any, past: Any, observed: Any, levels: list[float]) -> tuple[list[float], int]: ...
+def track(
+    forecast: Any, past: list[Any], observed: list[Any], levels: list[float], rate: float
+) -> tuple[list[float], int]: ...

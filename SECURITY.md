@@ -5,7 +5,8 @@ these is a bug; please report it privately:
 
 - a panic, a hang, or unbounded memory;
 - a score that differs from its documented definition for any input, including empty or non-finite values;
-- a forecast accepted whose quantiles are not ordered, without an error.
+- a forecast accepted whose quantiles are not ordered, without an error;
+- a score that used history or a forecast version from after the issue time.
 
 ## Reporting
 
