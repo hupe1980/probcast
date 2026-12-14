@@ -12,8 +12,12 @@ seo_title = "EnergyBench forecasts scored: WIS and coverage"
 forecast and outcome. This page scores them with probcast: delivery days 2026-09-15 to 2026-10-19, six
 zones, 35 models.
 
-**The scores agree.** On all 17,230 forecast days where both scored the same intervals, probcast's
-WIS and 80 % coverage equal EnergyBench's published values.
+**The scores agree.** On 17,230 forecast days with matching counts, WIS agrees within a
+relative tolerance of 1e-9 and 80 % coverage within an absolute tolerance of 1e-9.
+
+Of 18,666 complete forecast days, 248 lacked published WIS and 1,188 had
+a different observation count. We verify the delivery grid and refuse crossed quantiles.
+Matching counts alone cannot certify which slots the publisher used.
 
 ## Models
 

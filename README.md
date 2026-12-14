@@ -1,6 +1,6 @@
 # probcast
 
-**Probabilistic energy forecasting in Rust and Python: one interface for load, PV, wind and price forecasts as quantiles and paths, with baselines, proper scores and honest model comparison.**
+Evaluate probabilistic forecasts for electricity demand, solar, wind and prices in Rust and Python.
 
 [![CI](https://github.com/hupe1980/probcast/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/probcast/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/probcast.svg)](https://crates.io/crates/probcast)
@@ -10,10 +10,16 @@
 
 **[Documentation](https://hupe1980.github.io/probcast/) · [API reference](https://docs.rs/probcast) · [Python](https://hupe1980.github.io/probcast/docs/python/)**
 
-Bring your own model. probcast defines what a forecast is (quantiles on a delivery day's grid),
-scores it with proper scoring rules, and compares models against naive baselines without
-look-ahead, with intervals that say how sure the ranking is. No I/O: data in, forecasts and
-scores out.
+Score quantiles or sampled paths, check calibration and compare models on the same observations.
+Use forecast and measurement timestamps to replay what was available at each decision.
+
+```sh
+cargo add probcast
+# Python
+pip install probcast
+```
+
+## Score and backtest in Rust
 
 ```rust
 use probcast::jiff::{SignedDuration, civil::date, tz::TimeZone};
@@ -23,7 +29,7 @@ fn main() -> Result<(), probcast::Error> {
     // Score any forecast: one row per interval, one column per level.
     let forecast = Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?, [[38.0, 42.0, 47.0], [40.0, 45.0, 52.0]])?;
     let scores = forecast.score(&[43.5, 53.0])?;
-    println!("{scores}"); // pinball and coverage per level, MAE/RMSE/bias, WIS, interval scores
+    println!("{scores}"); // Includes pinball loss, WIS and coverage
     assert_eq!(scores.median.unwrap().mae, 4.75);
 
     // Rank models over 30 Berlin delivery days against naive-week, each day forecast from the
@@ -37,31 +43,43 @@ fn main() -> Result<(), probcast::Error> {
     let models: [&dyn Forecaster; 3] = [&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Climatology];
     let mut board = Board::new();
     board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::Prices(11, 30))?;
-    println!("{}", board.rank(Metric::Wis)); // relative WIS with 95 % intervals, skill, Elo
+    println!("{}", board.rank(Metric::Wis)?); // relative WIS with 95 % intervals, skill, Elo
     Ok(())
 }
 ```
 
-## What is in it
+## Reading a comparison
 
-| | |
+Start with `paired` and `slots`. They count the shared series-days and observed intervals
+behind each ratio. A relative WIS of 0.94 means 6% lower loss on those cases. Inspect
+`row.audit` for missing truth, model gaps and zero reference loss. A point estimate can
+remain useful when some bootstrap draws have no denominator. In that case the table shows
+the valid draw count and leaves the interval unavailable.
+
+For a vendor export, use Python’s `archives_from_columns` to validate timestamps, quantiles
+and revisions before replay. For a complete consecutive panel, try
+`board.relative_intervals(Metric::Wis, 7)?` to see how keeping adjacent days together
+changes uncertainty. Choose block lengths before inspecting results.
+
+## Choose a workflow
+
+| Task | API and example |
 |---|---|
-| Forecasts | `Quantiles`: rows × levels, checked (finite, non-crossing) or refused naming row, level and value; `Day` and `Series` on any grid in any time zone, clock changes included (92/96/100 quarter-hours) |
-| Models | the `Forecaster` trait: one method on a `Task`, whose history is cut to what was known at the issue time; `Archive` replays a vendor's forecasts as they stood then |
-| Features | lagged values and whole days by local time, right on clock-change days |
-| Baselines | naive-day, naive-week, their blend and climatology; `conformal` turns any point forecast into quantiles from its past errors |
-| Ensembles | the median per level of any models |
-| Scores | pinball loss, quantile coverage with Wilson bands, MAE/RMSE/bias of the median, weighted interval score with its three components, interval (Winkler) scores and coverage; one pass, a year of quarter-hours in under a millisecond |
-| Paths | trajectories from a quantile forecast with a Gaussian copula learned from past days; energy and variogram scores, for paths from any model |
-| Diagnostics | CORP reliability diagrams and the split of the pinball loss into miscalibration, discrimination and uncertainty; Murphy diagrams with dominance; conformal recalibration with a finite-sample guarantee, and quantile tracking that follows drift |
-| Comparison | relative scores as ratios of sums on shared days (geometric mean across series), paired day-bootstrap intervals, pairwise relative skill, Bradley–Terry ratings on the Elo scale, calibration error, the model confidence set, Diebold–Mariano with the Harvey–Leybourne–Newbold correction and the Giacomini–White conditional test |
-| Python | `pip install probcast`: the same scores, baselines, archives, paths, diagnostics and board, numpy in and out |
+| Compare against persistence | Use `Baseline::METERED` for metered inputs or `Baseline::PRICES` for prices known through the issue day. [Annual backtest](https://hupe1980.github.io/probcast/docs/season/) |
+| Replay delayed data | Check the grid with `Series::from_timestamps`. Pass `Publications::from_receipts` output to `Board::run_as_of` or `Stress::run_as_of`. [Wind replay](https://hupe1980.github.io/probcast/docs/wind/) |
+| Audit vendor forecasts | Store complete grids with `Archive::add_received`. Inspect `selected_version` for the latest issue received by the cutoff. [Vendor import](https://hupe1980.github.io/probcast/docs/python/#import-a-vendor-export) |
+| Diagnose errors | Check quantile coverage, reliability and Murphy diagrams. [Calibration guide](https://hupe1980.github.io/probcast/docs/diagnostics/) |
+| Evaluate scenarios | Sample correlated paths and compute energy and variogram scores. [Scenario guide](https://hupe1980.github.io/probcast/docs/paths/) |
+| Test resilience | Use `Stress` to measure the effect of delayed or missing inputs. [Model comparison](https://hupe1980.github.io/probcast/docs/comparison/) |
 
-See it on real data: [EnergyBench's public forecasts](https://hupe1980.github.io/probcast/docs/energybench/),
-scored with probcast.
+See [EnergyBench results](https://hupe1980.github.io/probcast/docs/energybench/),
+[performance measurements](https://hupe1980.github.io/probcast/docs/performance/) and
+[release notes](https://github.com/hupe1980/probcast/blob/main/CHANGELOG.md).
 
-Every score is computed exactly as its paper defines it, or the input is refused with the
-reason; the sources are cited on each item of the API reference.
+## Citing probcast
+
+Use [CITATION.cff](https://github.com/hupe1980/probcast/blob/main/CITATION.cff) and record the version or commit you ran.
+Cite the original methods separately when describing your analysis.
 
 ## License
 

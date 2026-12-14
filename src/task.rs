@@ -44,6 +44,10 @@ pub struct Task<'a> {
     /// When the forecast is issued. History may end later: at 11:30 the prices of the whole day are
     /// known.
     pub issued_at: Timestamp,
+    /// Whether the model may use its own inputs beyond this history, such as weather forecasts or a
+    /// calendar. True unless a [`Degradation`](crate::Degradation) took them away: a model that
+    /// has none to lose ignores it, one that has forecasts without them or refuses.
+    pub covariates: bool,
 }
 
 impl<'a> Task<'a> {
@@ -57,14 +61,14 @@ impl<'a> Task<'a> {
         let local = issued_at.to_zoned_datetime(day.tz().clone());
         let next_day = local.tomorrow().and_then(|t| t.start_of_day());
         let known = next_day.map_or(issued_at, |t| t.timestamp()).min(day.start());
-        Self { history: history.before(known), day, levels, issued_at }
+        Self { history: history.before(known), day, levels, issued_at, covariates: true }
     }
 
     /// A forecast of a metered series, such as load, wind or solar: known is every interval that had
     /// ended when it is issued.
     #[must_use]
     pub fn metered(history: Series<'a>, day: &'a Day, levels: &'a Levels, issued_at: Timestamp) -> Self {
-        Self { history: history.before(issued_at), day, levels, issued_at }
+        Self { history: history.before(issued_at), day, levels, issued_at, covariates: true }
     }
 }
 
@@ -158,7 +162,7 @@ impl fmt::Display for Cutoff {
 /// Forecasts made elsewhere, kept with the instants they were issued: a vendor's, a colleague's, or
 /// your own from production.
 ///
-/// As a [`Forecaster`] it answers with the latest version issued no later than
+/// As a [`Forecaster`] it answers with the latest issue received no later than
 /// [`Task::issued_at`], so a revision sent after the auction never counts.
 ///
 /// ```
@@ -181,7 +185,19 @@ impl fmt::Display for Cutoff {
 pub struct Archive {
     name: String,
     /// Per delivery day (start, end, step): its versions by issue time.
-    days: BTreeMap<(Timestamp, Timestamp, u16), BTreeMap<Timestamp, Quantiles>>,
+    days: BTreeMap<(Timestamp, Timestamp, u16), Versions>,
+}
+
+type Versions = BTreeMap<Timestamp, (Timestamp, Quantiles)>;
+
+/// Source and arrival clocks of a complete forecast (OpenTelemetry, 2026,
+/// Logs Data Model, `Timestamp` and `ObservedTimestamp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForecastVersion {
+    /// Source version identifier.
+    pub issued_at: Timestamp,
+    /// First usable receipt of the entire grid.
+    pub received_at: Timestamp,
 }
 
 impl Archive {
@@ -191,12 +207,29 @@ impl Archive {
         Self { name: name.into(), days: BTreeMap::new() }
     }
 
-    /// Adds the `forecast` of `day` issued at `issued_at`, in any order.
+    /// Adds the `forecast` of `day` issued at `issued_at`, assuming immediate receipt.
     ///
     /// # Errors
     /// [`Error::Length`] unless the forecast has one row per interval of the day;
     /// [`Error::DuplicateVersion`] when the day already has one issued at that instant.
     pub fn add(&mut self, day: &Day, issued_at: Timestamp, forecast: Quantiles) -> Result<()> {
+        self.add_received(day, issued_at, issued_at, forecast)
+    }
+
+    /// Store a complete grid with its first usable arrival time.
+    ///
+    /// # Errors
+    /// As for [`Self::add`], plus [`Error::Time`] if received before issue.
+    pub fn add_received(
+        &mut self,
+        day: &Day,
+        issued_at: Timestamp,
+        received_at: Timestamp,
+        forecast: Quantiles,
+    ) -> Result<()> {
+        if received_at < issued_at {
+            return Err(Error::Time { reason: "received_at precedes issued_at".into() });
+        }
         if forecast.len() != day.len() {
             return Err(Error::Length {
                 what: "an archived forecast's rows",
@@ -212,8 +245,31 @@ impl Archive {
                 issued_at: issued_at.to_string(),
             });
         }
-        versions.insert(issued_at, forecast);
+        versions.insert(issued_at, (received_at, forecast));
         Ok(())
+    }
+
+    /// Latest issue received by the inclusive cutoff, without copying forecast values.
+    ///
+    /// # Errors
+    /// [`Error::NoForecast`] if no complete version was available.
+    pub fn selected_version(&self, day: &Day, cutoff: Timestamp) -> Result<ForecastVersion> {
+        self.select(day, cutoff).map(|(version, _)| version)
+    }
+
+    fn select(&self, day: &Day, cutoff: Timestamp) -> Result<(ForecastVersion, &Quantiles)> {
+        let refuse = |reason| Error::no_forecast(&self.name, day, reason);
+        let versions = self.days.get(&key(day)).ok_or_else(|| refuse("no version of this day"))?;
+        let mut candidates = versions.range(..=cutoff).rev().peekable();
+        if candidates.peek().is_none() {
+            return Err(refuse("no version issued in time"));
+        }
+        candidates
+            .find_map(|(&issued_at, (received_at, forecast))| {
+                (*received_at <= cutoff)
+                    .then_some((ForecastVersion { issued_at, received_at: *received_at }, forecast))
+            })
+            .ok_or_else(|| refuse("no version received in time"))
     }
 }
 
@@ -223,15 +279,10 @@ impl Forecaster for Archive {
     }
 
     /// # Errors
-    /// [`Error::NoForecast`] without a version issued in time; [`Error::LevelsDiffer`] when it has
+    /// [`Error::NoForecast`] without a version received in time; [`Error::LevelsDiffer`] when it has
     /// other levels than the task.
     fn forecast(&self, task: &Task<'_>) -> Result<Quantiles> {
-        let refuse = |reason| Error::no_forecast(&self.name, task.day, reason);
-        let versions = self.days.get(&key(task.day)).ok_or_else(|| refuse("no version of this day"))?;
-        let (_, forecast) = versions
-            .range(..=task.issued_at)
-            .next_back()
-            .ok_or_else(|| refuse("no version issued in time"))?;
+        let (_, forecast) = self.select(task.day, task.issued_at)?;
         if forecast.levels() != task.levels {
             return Err(Error::LevelsDiffer {
                 expected: task.levels.to_string(),

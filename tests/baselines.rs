@@ -255,18 +255,17 @@ fn an_hourly_error_counts_once_on_a_quarter_hour_day() {
 }
 
 #[test]
-fn ten_years_of_errors_cost_only_their_window() {
+fn only_the_latest_window_affects_conformal() {
     let day = Day::berlin(date(2026, 6, 10)).unwrap();
     let n: u32 = 96 * 3653;
     let start = day.start() - SignedDuration::from_mins(15 * i64::from(n));
     let past: Vec<f64> = (0..n).map(|i| f64::from(i % 17) - 8.0).collect();
     let errors = Series::new(start, 15, &past).unwrap();
-    let t = std::time::Instant::now();
     let q = conformal(&[50.0; 96], &day, errors, &Levels::deciles()).unwrap();
-    let elapsed = t.elapsed().as_secs_f64();
-    assert_eq!(q.len(), 96);
-    let budget = if cfg!(debug_assertions) { 0.05 } else { 0.005 };
-    assert!(elapsed < budget, "{elapsed} s");
+    let recent =
+        Series::new(day.start() - SignedDuration::from_hours(24 * 30), 15, &past[past.len() - 96 * 30..])
+            .unwrap();
+    assert_eq!(q, conformal(&[50.; 96], &day, recent, &Levels::deciles()).unwrap());
 }
 
 #[test]

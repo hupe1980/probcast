@@ -93,3 +93,30 @@ fn lagged_is_the_lookup_at_the_same_local_time_on_every_day_of_a_year() {
         }
     }
 }
+
+#[test]
+fn timestamped_history() {
+    for d in [date(2019, 3, 31), date(2019, 10, 27)] {
+        let day = Day::new(d, TimeZone::get("Europe/Berlin").unwrap(), 60).unwrap();
+        let mut starts: Vec<_> = day.starts().collect();
+        let mut v = vec![5.; day.len()];
+        v[2] = f64::NAN;
+        let h = Series::from_timestamps(&starts, 60, &v).unwrap();
+        assert_eq!(h.at(day.start() - SignedDuration::from_nanos(1)), None);
+        assert_eq!(h.at(starts[2]), None);
+        assert_eq!(h.end(), day.end());
+        starts[2] = starts[1];
+        assert!(Series::from_timestamps(&starts, 60, &v).unwrap_err().to_string().contains("row 2"));
+    }
+}
+
+#[test]
+fn bounded_history() {
+    let a = date(1600, 1, 1).at(0, 0, 0, 0).in_tz("UTC").unwrap().timestamp();
+    let b = date(9000, 1, 1).at(0, 0, 0, 0).in_tz("UTC").unwrap().timestamp();
+    assert!(Series::from_timestamps(&[a, b], 60, &[0., 1.]).is_err());
+    assert!(Series::from_timestamps(&[], 60, &[]).is_err());
+    assert!(Series::from_timestamps(&[a], 60, &[]).is_err());
+    assert!(Series::from_timestamps(&[a], 60, &[f64::INFINITY]).is_err());
+    assert!(Series::from_timestamps(&[a], 0, &[1.]).is_err());
+}

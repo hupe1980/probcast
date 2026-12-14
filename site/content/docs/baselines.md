@@ -1,23 +1,23 @@
 +++
 title = "Baselines"
-description = "Naive baselines, issue times without look-ahead, backtests of vendor forecasts as they were issued, and conformal quantiles for any point forecast."
+description = "Choose a baseline for metered data or electricity prices. Replay vendor issues and delayed measurements at the decision cutoff."
 weight = 30
 
 [extra]
 seo_title = "Naive and conformal baselines for energy forecasts"
 +++
 
-Every comparison needs a reference that is always there. probcast's baselines need nothing but
-the series' own history.
+Choose a reference that can forecast at the actual issue time. The built-in baselines use only the series’ own history.
 
 | Baseline | Point forecast | Quantiles |
 |---|---|---|
 | `naive-day` | the value at the same local time one day earlier | point + quantiles of its own past errors |
-| `naive-week` | … one week earlier: the **reference** of every relative score | point + quantiles of its own past errors |
-| `blend` | the mean of the two | point + quantiles of its own past errors |
+| `naive-two-day` | the same local time two civil days earlier | point + quantiles of its own past errors |
+| `naive-week` | the same local time one week earlier (default reference) | point + quantiles of its own past errors |
+| `blend` | the mean of naive-day and naive-week | point + quantiles of its own past errors |
 | `climatology` | — | the empirical quantiles of the same local time over the previous 28 days |
 
-The naive benchmarks follow Lago, Marcjasz, De Schutter & Weron (2021), *Applied Energy* 293,
+The daily and weekly benchmarks follow Lago, Marcjasz, De Schutter & Weron (2021), *Applied Energy* 293,
 §5. Their quantiles are the point forecast plus the empirical quantiles (type 7, Hyndman & Fan
 1996) of the same baseline's errors over the previous 28 days, per local hour, pooled across
 hours where an hour has fewer than five: the split-conformal idea (Lei et al. 2018, *JASA*
@@ -44,15 +44,80 @@ time on the day before delivery, and the kind of series, which decides what was 
 11:30 is EnergyBench's issue time, half an hour before the day-ahead auction closes (arXiv
 2611.07784, §3.2). For any other instant, `Task::prices` and `Task::metered` take one.
 
-With metered data the afternoon of the day before is not yet known, so **naive-day and blend cannot
-forecast** and refuse; on a board they show up as failed days. naive-week and climatology work, which
-is why naive-week is the reference.
+For metered data at 11:30, yesterday afternoon is unavailable. Python boards and
+stress tests default to `pc.METERED_BASELINES` (two-day, weekly and climatology).
+Price runs use `pc.PRICE_BASELINES` (daily, weekly, blend and climatology).
+The matching Rust lists are `Baseline::METERED` and `Baseline::PRICES`.
+Explicitly requesting all five with `pc.BASELINES` includes the daily and blend
+refusals on metered data.
+
+The two-day lag adapts [seasonal naïve forecasting](https://otexts.com/fpp3/simple-methods.html)
+to the last full day available at this issue time. Across a clock change, the lag
+can be 47 or 49 hours. The weekly baseline remains the default reference.
+See the [annual replay](@/docs/season.md) for missing data and actual comparisons.
+
+## Observation publications
+
+Ordinary runs assume eligible history is available immediately. If readings arrive
+late or get corrected, give the models a separate stream of observation versions.
+The history argument then supplies the scoring truth and time grid only.
+
+{% <rust> %}
+```rust
+use probcast::{Baseline, Board, Cutoff, Day, Levels, Publications, Reading, Series};
+use probcast::jiff::{SignedDuration, civil::date, tz::TimeZone};
+
+let day = Day::new(date(2025, 2, 1), TimeZone::UTC, 60)?;
+let cutoff = Cutoff::Metered(11, 30);
+let issue = cutoff.issued_at(&day)?;
+let start = day.start() - SignedDuration::from_hours(31 * 24);
+let truth = Series::new(start, 60, &[20.0; 32 * 24])?;
+let releases = Publications::new((0..31 * 24).map(|i| Reading {
+    start: start + SignedDuration::from_hours(i),
+    published_at: issue,
+    value: 8.0,
+}).collect())?;
+
+let mut board = Board::new();
+board.run_as_of("load", &[&Baseline::Climatology], truth, &[day.clone()],
+                &Levels::deciles(), cutoff, &releases)?;
+let scores = board.get("load", "climatology", day.date()).unwrap();
+assert_eq!(scores.median.unwrap().mae, 12.0);
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+For each interval, the latest publication received by issue wins. The ordinary
+metered or price cutoff still applies. Unpublished inputs stay missing. A NaN
+withdraws a reading until another publication replaces it. With `Publications::new`, receipt is immediate
+and duplicate interval and publication keys fail validation.
+
+If you log arrivals, use `Publications::from_receipts(vec![(reading, received_at)])`.
+Use the first time the model could read the message. An older publication arriving
+late cannot undo a newer correction. For the same interval and publication,
+identical retries count at the earliest receipt. Conflicting values and arrivals
+before publication fail validation.
+All starts must lie on the supplied history grid, including later updates.
+
+Supply days in increasing issue order with a single zone and step. Construct the
+stream once and reuse it across boards. Sorting costs O(R log R) for R releases.
+Replay consumes each eligible release once and keeps one value per history slot,
+plus an issue instant per day. Missing-hour stress maintains a second masked buffer.
+`Stress::run_as_of` degrades the inputs visible at issue. A late-input stress
+truncates the visible history by elapsed hours. It does not change issue time.
+
+Use [Python publications](@/docs/python.md#delayed-and-revised-observations)
+or reproduce the [offshore wind example](@/docs/wind.md).
 
 ## Forecasts made elsewhere
 
 An [`Archive`](https://docs.rs/probcast/latest/probcast/struct.Archive.html) holds forecasts with the
 instants they were issued: a vendor's, or your own from production. It is a `Forecaster` that answers
-with the latest version issued by the cut-off, so a revision sent after the auction never counts.
+with the latest issue received by the cutoff. Use `add_received(&day, issued, received, grid)`
+for a complete forecast. Plain `add` assumes immediate receipt. Inspect
+`selected_version(&day, cutoff)` for the two timestamps without copying the grid.
+A version received exactly at the cutoff counts. A level mismatch on the selected
+version fails scoring even if an older version has matching levels.
 
 {% <rust> %}
 ```rust

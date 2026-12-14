@@ -90,6 +90,12 @@ Two proper scores can; lower is better:
 | **energy score** | `1/M · Σ‖x_m − y‖ − 1/(2M²) · ΣΣ‖x_m − x_k‖`, Gneiting & Raftery (2007), *JASA* 102(477), §4.3, eq. 22 | level and spread; in the forecast's unit |
 | **variogram score** | `ΣΣ (\|y_i − y_j\|^p − mean_m \|x_mi − x_mj\|^p)²`, Scheuerer & Hamill (2015), *Mon. Weather Rev.* 143(4) | the dependence between intervals; blind to a shift of all of them |
 
+The energy score uses scaled distances when squaring would overflow or underflow.
+If a score or intermediate value falls outside the supported numeric range, scoring
+raises an arithmetic error (`ValueError` in Python). For example, two paths
+`[0, 1e-200]` against `[0, 0]` have a positive variogram score at order one that
+rounds to zero. Use a common unit for all forecasts and observations before retrying.
+
 Read both, and compare models at the same number of paths. With one step the energy score is the
 CRPS of the ensemble, so `energy_score` of the daily totals scores the total. To test whether one
 way of making paths is better, pass the daily score differences to

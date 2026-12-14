@@ -4,8 +4,8 @@ use probcast::jiff::Timestamp;
 use probcast::jiff::civil::date;
 use probcast::jiff::tz::TimeZone;
 use probcast::{
-    Baseline, Board, Day, Ensemble, Forecaster, Levels, Metric, Quantiles, Series, Task, conformal,
-    diebold_mariano, interval_score, median_ensemble, pinball,
+    Baseline, Board, Cutoff, Day, Degradation, Ensemble, Forecaster, Levels, Metric, Quantiles, Series,
+    Stress, Task, conformal, diebold_mariano, interval_score, median_ensemble, pinball,
 };
 
 /// SplitMix64 for reproducible draws without a dependency.
@@ -72,7 +72,20 @@ fn random_forecasts_and_observations_never_panic() {
                 let _ = s.to_string();
                 if i % 50 == 0 {
                     let date = probcast::jiff::civil::date(2026, 1, 1 + i8::try_from(i / 50 % 28).unwrap());
-                    let _ = board.add("s", ["naive-week", "a", "b"][rng.below(3)], date, s);
+                    let day = Day::new(date, TimeZone::UTC, 60).unwrap();
+                    let forecast = Quantiles::from_rows(
+                        q.levels().clone(),
+                        (0..day.len()).map(|i| q.row(i % q.len()).unwrap()),
+                    )
+                    .unwrap();
+                    let y: Vec<_> = observed.iter().copied().cycle().take(day.len()).collect();
+                    let _ = board.add(
+                        &q.levels().to_string(),
+                        ["naive-week", "a", "b"][rng.below(3)],
+                        &day,
+                        &forecast,
+                        &y,
+                    );
                 }
             }
             let _ = median_ensemble(&[&q, &q]);
@@ -85,7 +98,7 @@ fn random_forecasts_and_observations_never_panic() {
         let _ = diebold_mariano(&raw, rng.below(4));
     }
     for metric in [Metric::Mae, Metric::Rmse, Metric::Wis, Metric::Pinball] {
-        let _ = board.rank(metric).to_string();
+        let _ = board.rank(metric).map(|r| r.to_string());
     }
 }
 
@@ -130,6 +143,45 @@ fn baselines_on_hostile_history_never_panic() {
         let centre: Vec<f64> = (0..92 + rng.below(3) - 1).map(|_| rng.value()).collect();
         if let Ok(q) = conformal(&centre, &day, history, &Levels::deciles()) {
             assert!(q.values().iter().all(|v| v.is_finite()));
+        }
+    }
+}
+
+#[test]
+fn hostile_degradations_never_panic() {
+    let mut rng = Rng(12);
+    let tz = TimeZone::get("Europe/Berlin").unwrap();
+    let days = Day::range(date(2026, 3, 27), date(2026, 3, 30), &tz, 15).unwrap();
+    let degradations = [
+        Degradation::late(0),
+        Degradation::late(1),
+        Degradation::late(u16::MAX),
+        Degradation::missing(0.0).unwrap(),
+        Degradation::missing(0.9999).unwrap(),
+        Degradation::without_covariates(),
+    ];
+    let starts = [
+        days[0].start() - probcast::jiff::SignedDuration::from_hours(24 * 35),
+        Timestamp::MIN,
+        "9999-12-01T00:00Z".parse().unwrap(),
+    ];
+    for round in 0..36 {
+        let len = [0, 1, 35 * 96, 40 * 96][round % 4];
+        let values: Vec<f64> =
+            (0..len).map(|_| rng.value()).map(|v| if v.is_infinite() { f64::NAN } else { v }).collect();
+        let Ok(history) = Series::new(starts[round % 3], [15, 60, 1][round % 3], &values) else { continue };
+        for degradation in degradations {
+            let models: [&dyn Forecaster; 2] = [&Baseline::NaiveWeek, &Baseline::Climatology];
+            let mut stress = Stress::new(degradation);
+            let _ = stress.run("s", &models, history, &days, &Levels::deciles(), Cutoff::Metered(11, 30));
+            for metric in [Metric::Mae, Metric::Wis] {
+                let _ = stress.report(metric).map(|r| r.to_string());
+            }
+            let levels = Levels::deciles();
+            let task = Task::metered(history, &days[0], &levels, Timestamp::MAX);
+            let mut buffer = Vec::new();
+            let degraded = degradation.apply(&task, &mut buffer);
+            assert!(degraded.history.len() <= task.history.len());
         }
     }
 }

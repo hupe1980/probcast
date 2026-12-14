@@ -1,8 +1,7 @@
 # probcast
 
-Probabilistic energy forecasting: quantile forecasts, sampled paths, baselines, proper scores and
-honest model comparison for load, PV, wind and prices. Computed by the Rust crate
-[`probcast`](https://crates.io/crates/probcast); numpy in, numpy out.
+Score and backtest probabilistic forecasts for electricity demand, solar, wind and prices.
+Pass NumPy arrays to the [Rust scoring engine](https://crates.io/crates/probcast).
 
 ```bash
 pip install probcast
@@ -19,38 +18,61 @@ print(scores)               # pinball and coverage per level, MAE/RMSE/bias, WIS
 scores.wis, scores.mae
 ```
 
-Rank your model against the naive-week reference, each day as it stood at the issue time:
+Compare eight complete days on an hourly UTC grid. The same observations must accompany
+each model, including any missing positions.
 
 ```python
 from datetime import date
 
-mine = pc.Archive("mine")                            # your forecasts, with their issue times
-mine.add(date(2026, 6, 1), issued_at, forecast)      # one per day; the latest in time counts
-
-board = pc.Board()                                   # reference: naive-week
-board.run("DE-LU price", prices, start=start, step_minutes=15,
-          first=date(2026, 5, 1), last=date(2026, 6, 30),
-          models=[*pc.BASELINES, mine], cutoff="prices@11:30")        # no look-ahead
-ranking = board.rank("wis")
-print(ranking)                                       # relative WIS with 95 % intervals, skill, Elo
-rows = ranking.rows                                  # list of dicts: pandas.DataFrame(rows)
+board = pc.Board(reference="reference")
+for i in range(1, 9):
+    day = date(2026, 6, i)
+    truth = np.arange(24, dtype=float)
+    for name, error in [("reference", 2.0), ("mine", 1.0)]:
+        board.add("load", name, day, truth + error, truth,
+                  levels=[0.5], tz="UTC", step_minutes=60)
+ranking = board.rank("mae")
+print(ranking)
+print(ranking.rows[0]["audit"])
+print(board.relative_intervals("mae", block_days=2)["rows"])
 ```
 
-- `score(forecast, observed, levels=DECILES, *, skip_missing=False)`: every score.
-- `forecast(baseline, history, *, start, step_minutes, day, tz="Europe/Berlin", known_until=None)`:
-  naive-day, naive-week, blend or climatology for a delivery day, with no look-ahead.
-- `conformal(centre, errors, *, start, step_minutes, day)`: quantiles for your own point
-  forecast from its past errors; `point`, `lag1` for a baseline's point forecast and error
-  persistence.
-- `lagged`, `by_local_time`: features by local time, right on clock-change days.
-- `Copula.fit`, `Copula.ar1`, `sample`: scenarios from a quantile forecast; `energy_score` and
-  `variogram_score` judge them.
-- `reliability`, `murphy`: why a forecast scores as it does; `recalibrate` repairs it and
-  `track` keeps it repaired when the errors drift.
-- `Archive`, `Board`, `diebold_mariano`, `giacomini_white`: the comparison; ranking rows carry the
-  model confidence set p-value (`mcs`).
+For real baselines use `Board.run` with history and an explicit cutoff. Import long-format
+vendor data with `pc.archives_from_columns`. The [Python guide](https://hupe1980.github.io/probcast/docs/python/)
+shows how to preserve issue versions, including on clock-change days. A missing interval
+bound is `None`. Check `valid_draws` and the per-series `audit` for details.
 
-Every refusal is a `ValueError` saying what, where and which value. Wheels: CPython ≥ 3.11 on
+## Replay timestamped data
+
+Use `h = pc.history_from_columns(start=timestamps, value=observations, step_minutes=60)`
+to check consecutive aware interval starts. Keep NaN rows for missing readings.
+Pass `h.values`, `start=h.start` and `step_minutes=h.step_minutes` into `Board.run`.
+Boards and stress tests choose `pc.METERED_BASELINES` or `pc.PRICE_BASELINES` by
+cutoff when models are omitted. See the [annual replay](https://hupe1980.github.io/probcast/docs/season/).
+
+For delayed measurements, create `pc.Publications(start=starts, published_at=times, value=values)`
+and pass `publications=releases` to `Board.run` or `Stress.run`. Keep your evaluation
+history fixed. Pass `received_at=` to `pc.Publications` or `pc.archives_from_columns`
+when you log arrivals. A forecast becomes usable when its last cell arrives.
+For a whole grid use `vendor.add(day, issued, forecast, received_at=arrival)`.
+Inspect `vendor.selected_version(day, cutoff)` for the chosen UTC timestamps.
+Omitting receipts assumes immediate availability. Use `board.get(series, model, day)` for the daily scores.
+See the [worked example](https://hupe1980.github.io/probcast/docs/python/#delayed-and-revised-observations).
+
+To see where a forecast loses, compare its Murphy diagram with a baseline on the same observations.
+
+```python
+import probcast as pc
+
+candidate = pc.murphy([3], [1], 0.5, levels=[0.5])
+baseline = pc.murphy([1], [1], 0.5, levels=[0.5])
+assert candidate.first_violation(baseline) == 1
+assert baseline.dominates(candidate)
+```
+
+For research, cite probcast using [CITATION.cff](https://github.com/hupe1980/probcast/blob/main/CITATION.cff) and include the version or commit.
+
+Wheels are available for CPython ≥ 3.11 on
 Linux, macOS and Windows.
 
 - Documentation: https://hupe1980.github.io/probcast/docs/python/

@@ -21,14 +21,14 @@ use crate::{Error, Levels, Quantiles, Result};
 ///
 /// # Errors
 /// [`Error::LevelOutOfRange`] unless `0 < level < 1`; [`Error::Argument`] for a non-finite
-/// outcome or quantile.
+/// outcome or quantile. [`Error::Arithmetic`] for a loss outside numeric range.
 pub fn pinball(observed: f64, quantile: f64, level: f64) -> Result<f64> {
     if !(level > 0.0 && level < 1.0) {
         return Err(Error::LevelOutOfRange { level });
     }
     finite("the outcome", observed)?;
     finite("the quantile", quantile)?;
-    Ok(pinball_unchecked(observed, quantile, level))
+    checked("pinball", pinball_unchecked(observed, quantile, level), observed - quantile != 0.)
 }
 
 fn pinball_unchecked(observed: f64, quantile: f64, level: f64) -> f64 {
@@ -50,6 +50,7 @@ fn pinball_unchecked(observed: f64, quantile: f64, level: f64) -> f64 {
 ///
 /// # Errors
 /// [`Error::Argument`] unless `0 < alpha < 1`, every value is finite and `lower <= upper`.
+/// [`Error::Arithmetic`] when the loss calculation exceeds numeric range.
 pub fn interval_score(observed: f64, lower: f64, upper: f64, alpha: f64) -> Result<f64> {
     if !(alpha > 0.0 && alpha < 1.0) {
         return Err(Error::Argument { what: "alpha", expected: "in (0, 1)", value: alpha });
@@ -64,11 +65,41 @@ pub fn interval_score(observed: f64, lower: f64, upper: f64, alpha: f64) -> Resu
             value: lower,
         });
     }
-    Ok(interval_score_unchecked(observed, lower, upper, alpha))
+    checked("interval score", interval_score_unchecked(observed, lower, upper, alpha), false)
 }
 
 fn interval_score_unchecked(observed: f64, lower: f64, upper: f64, alpha: f64) -> f64 {
     (upper - lower) + 2.0 / alpha * ((lower - observed).max(0.0) + (observed - upper).max(0.0))
+}
+
+fn checked(metric: &'static str, value: f64, nonzero: bool) -> Result<f64> {
+    if !value.is_finite() || (nonzero && value == 0.) {
+        return Err(Error::Arithmetic { metric, stage: "loss calculation", row: None });
+    }
+    Ok(value)
+}
+
+/// Scaled sum of squares, Anderson (2017), Algorithm 978, DLASSQ scaling invariant.
+/// Keep the largest magnitude outside the square so even a single extreme error is safe.
+#[derive(Default)]
+pub(crate) struct Norm {
+    scale: f64,
+    squares: f64,
+}
+
+impl Norm {
+    pub(crate) fn length(&self) -> f64 {
+        self.scale * self.squares.sqrt()
+    }
+
+    pub(crate) fn push(&mut self, magnitude: f64) {
+        if magnitude > self.scale {
+            self.squares = 1. + self.squares * (self.scale / magnitude).powi(2);
+            self.scale = magnitude;
+        } else if magnitude > 0. {
+            self.squares += (magnitude / self.scale).powi(2);
+        }
+    }
 }
 
 fn finite(what: &'static str, value: f64) -> Result<()> {
@@ -182,9 +213,10 @@ impl Quantiles {
     /// # Errors
     /// [`Error::Length`] when `observed` has a different length, [`Error::NotFinite`] for a NaN
     /// or infinite observation (use [`Quantiles::score_where_observed`] to skip missing ones).
+    /// [`Error::Arithmetic`] for an unrepresentable loss or reduction.
     pub fn score(&self, observed: &[f64]) -> Result<Scores> {
         self.check_strict(observed)?;
-        Ok(self.score_unchecked(observed))
+        self.accumulate(observed)
     }
 
     /// One finite observation per row.
@@ -202,6 +234,7 @@ impl Quantiles {
     /// # Errors
     /// [`Error::Length`] on a length mismatch, [`Error::NotFinite`] for an infinite observation,
     /// [`Error::Empty`] when every observation is missing.
+    /// [`Error::Arithmetic`] for an unrepresentable loss or reduction.
     pub fn score_where_observed(&self, observed: &[f64]) -> Result<Scores> {
         self.check_observed(observed)?;
         if let Some((row, &value)) = observed.iter().enumerate().find(|(_, y)| y.is_infinite()) {
@@ -210,7 +243,7 @@ impl Quantiles {
         if observed.iter().all(|y| y.is_nan()) {
             return Err(Error::Empty { what: "the observations (all missing)" });
         }
-        Ok(self.score_unchecked(observed))
+        self.accumulate(observed)
     }
 
     fn check_observed(&self, observed: &[f64]) -> Result<()> {
@@ -222,7 +255,8 @@ impl Quantiles {
     }
 
     /// One pass over the rows; NaN observations are skipped.
-    fn score_unchecked(&self, observed: &[f64]) -> Scores {
+    #[expect(clippy::too_many_lines, reason = "one scoring loop and its checked reductions")]
+    fn accumulate(&self, observed: &[f64]) -> Result<Scores> {
         let levels = self.levels();
         let m = levels.len();
         let taus: Vec<f64> = levels.iter().collect();
@@ -232,7 +266,7 @@ impl Quantiles {
 
         let mut pin = vec![0.0; m];
         let mut below = vec![0_usize; m];
-        let (mut abs, mut sq, mut err) = (0.0, 0.0, 0.0);
+        let (mut abs, mut sq, mut err) = (0.0, Norm::default(), 0.0);
         let mut width = vec![0.0; intervals.len()];
         let mut inside = vec![0_usize; intervals.len()];
         let mut is = vec![0.0; intervals.len()];
@@ -245,6 +279,20 @@ impl Quantiles {
                 continue;
             }
             cases += 1;
+            // The smallest level weight is 1e-4. Outside this tiny neighborhood,
+            // even one ulp of separation cannot round its weighted loss to zero.
+            if y.abs() < 1e-280
+                && q.iter().zip(&taus).any(|(&x, &t)| {
+                    let gap = y - x;
+                    gap != 0. && gap.abs() < f64::MIN_POSITIVE && pinball_unchecked(y, x, t) == 0.
+                })
+            {
+                return Err(Error::Arithmetic {
+                    metric: "pinball",
+                    stage: "multiplication",
+                    row: Some(cases + missing - 1),
+                });
+            }
             for j in 0..m {
                 pin[j] += pinball_unchecked(y, q[j], taus[j]);
                 below[j] += usize::from(y <= q[j]);
@@ -252,7 +300,7 @@ impl Quantiles {
             if let Some(k) = median {
                 let e = q[k] - y;
                 abs += e.abs();
-                sq += e * e;
+                sq.push(e.abs());
                 err += e;
                 if symmetric {
                     over += 0.5 * (q[k] - y).max(0.0);
@@ -281,13 +329,17 @@ impl Quantiles {
         };
         #[expect(clippy::cast_precision_loss, reason = "at most 4999 intervals")]
         let norm = (intervals.len() as f64 + 0.5) * n;
-        Scores {
+        let scores = Scores {
             cases,
             missing,
             levels: levels.clone(),
             pinball: pin.iter().map(|s| s / n).collect(),
             quantile_coverage: below.iter().map(|&k| share(k)).collect(),
-            median: median.map(|_| PointErrors { mae: abs / n, rmse: (sq / n).sqrt(), bias: err / n }),
+            median: median.map(|_| PointErrors {
+                mae: abs / n,
+                rmse: sq.scale * (sq.squares / n).sqrt(),
+                bias: err / n,
+            }),
             wis: symmetric.then(|| Wis {
                 score: (dispersion + over + under) / norm,
                 dispersion: dispersion / norm,
@@ -305,7 +357,27 @@ impl Quantiles {
                 })
                 .collect(),
             below,
+        };
+        checked("pinball", scores.mean_pinball(), pin.iter().any(|&v| v > 0.))?;
+        for (&sum, &mean) in pin.iter().zip(&scores.pinball) {
+            checked("pinball", mean, sum > 0.)?;
         }
+        if let Some(e) = scores.median {
+            checked("MAE", e.mae, abs > 0.)?;
+            checked("RMSE", e.rmse, sq.scale > 0.)?;
+            checked("bias", e.bias, err != 0.)?;
+        }
+        for (i, c) in scores.intervals.iter().enumerate() {
+            checked("interval width", c.width, width[i] > 0.)?;
+            checked("interval score", c.score, is[i] > 0.)?;
+        }
+        if let Some(w) = scores.wis {
+            checked("dispersion", w.dispersion, dispersion > 0.)?;
+            checked("overprediction", w.overprediction, over > 0.)?;
+            checked("underprediction", w.underprediction, under > 0.)?;
+            checked("WIS", w.score, scores.mean_pinball() > 0.)?;
+        }
+        Ok(scores)
     }
 }
 

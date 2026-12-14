@@ -136,7 +136,7 @@ fn unknown_baseline_name() {
     let e = "naive-month".parse::<probcast::Baseline>().unwrap_err();
     assert_eq!(
         msg(&e),
-        "unknown baseline \"naive-month\": expected one of naive-day, naive-week, blend, climatology"
+        "unknown baseline \"naive-month\": expected one of naive-day, naive-week, blend, climatology, naive-two-day"
     );
     let e = "crps".parse::<probcast::Metric>().unwrap_err();
     assert!(matches!(e, Error::UnknownName { what: "metric", .. }), "{e}");

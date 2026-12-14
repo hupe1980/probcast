@@ -1,10 +1,12 @@
-//! How long scoring, a baseline and sampled paths take: `cargo run --release --example speed`.
+//! How long scoring, a baseline, sampled paths and a stress test take: `cargo run --release --example speed`.
 
 use std::time::Instant;
 
 use probcast::jiff::SignedDuration;
 use probcast::jiff::civil::date;
-use probcast::{Baseline, Copula, Cutoff, Day, Forecaster, Levels, Quantiles, Series};
+use probcast::{
+    Baseline, Board, Copula, Cutoff, Day, Degradation, Forecaster, Levels, Metric, Quantiles, Series, Stress,
+};
 
 fn main() -> Result<(), probcast::Error> {
     // A year of quarter-hours, nine deciles each.
@@ -54,5 +56,23 @@ fn main() -> Result<(), probcast::Error> {
     let t = Instant::now();
     let (energy, variogram) = (paths.energy_score(&outcomes[0])?, paths.variogram_score(&outcomes[0], 0.5)?);
     println!("their energy ({energy:.2}) and variogram ({variogram:.0}) scores: {:?}", t.elapsed());
+
+    // A year of days, four baselines: a board run, then a stress test with a tenth of hours missing.
+    let tz = probcast::jiff::tz::TimeZone::get("Europe/Berlin")?;
+    let days = Day::range(date(2025, 1, 1), date(2025, 12, 31), &tz, 15)?;
+    let start = days[0].start() - SignedDuration::from_hours(24 * 35);
+    let history: Vec<f64> = (0..96 * 401)
+        .map(|i| 500.0 + 120.0 * (f64::from(i) / 15.3).sin() + 40.0 * (f64::from(i) * 0.37).sin())
+        .collect();
+    let series = Series::new(start, 15, &history)?;
+    let models: Vec<&dyn Forecaster> = Baseline::PRICES.iter().map(|b| b as &dyn Forecaster).collect();
+    let t = Instant::now();
+    Board::new().run("load", &models, series, &days, &levels, Cutoff::Prices(11, 30))?;
+    let board = t.elapsed();
+    let t = Instant::now();
+    let mut stress = Stress::new(Degradation::missing(0.1)?);
+    stress.run("load", &models, series, &days, &levels, Cutoff::Prices(11, 30))?;
+    let _ = stress.report(Metric::Wis)?;
+    println!("board, 4 models × 365 days: {board:?}; stress test with its report: {:?}", t.elapsed());
     Ok(())
 }

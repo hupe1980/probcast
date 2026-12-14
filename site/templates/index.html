@@ -23,8 +23,8 @@
 <div class="wrap">
   <section class="hero">
     <p class="eyebrow">Rust library · Python package · MIT or Apache-2.0</p>
-    <h1>Probabilistic energy forecasting, scored honestly</h1>
-    <p class="lede">Quantile forecasts for load, PV, wind and prices: proper scores, baselines without look-ahead, conformal calibration, sampled paths, and model rankings that say when models are equal.</p>
+    <h1>Evaluate probabilistic energy forecasts</h1>
+    <p class="lede">Score forecasts for electricity demand, solar, wind and prices. Compare your model with a baseline using only data available at decision time.</p>
     <p class="install"><code>cargo add probcast</code> · <code>pip install probcast</code></p>
     <div class="cta">
       <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
@@ -34,34 +34,41 @@
   </section>
 
   <section aria-labelledby="what">
-    <h2 id="what">What it does</h2>
+    <h2 id="what">Choose an evaluation</h2>
     <div class="grid">
-      <a class="card card-link" href="{{ get_url(path='@/docs/scores.md') }}"><h3>Proper scores</h3><p>Pinball loss, weighted interval score with its components, interval scores, coverage with Wilson bands, MAE/RMSE/bias. A year of quarter-hours in under a millisecond.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/diagnostics.md') }}"><h3>Diagnostics</h3><p>CORP reliability diagrams, the split of the score into miscalibration, discrimination and uncertainty, Murphy diagrams, and recalibration to repair it, even when errors drift.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/baselines.md') }}"><h3>Baselines and backtests</h3><p>Naive-day, naive-week, blend and climatology; vendor forecasts replayed as they stood at the issue time; conformal quantiles for any point forecast.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/paths.md') }}"><h3>Paths</h3><p>Scenarios from quantile forecasts with a Gaussian copula learned from past days, judged by the energy and variogram scores. Clock-change days included.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/comparison.md') }}"><h3>Comparison</h3><p>Relative scores on shared days with day-bootstrap intervals, pairwise skill, Bradley–Terry ratings, the model confidence set, and Diebold–Mariano and Giacomini–White tests.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/energybench.md') }}"><h3>EnergyBench results</h3><p>Public day-ahead forecasts of European prices, load, wind and solar, scored: relative WIS with intervals, coverage, recalibration and paths.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/scores.md') }}"><h3>Score quantiles</h3><p>Measure accuracy with pinball loss and weighted interval score (WIS).</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/diagnostics.md') }}"><h3>Check calibration</h3><p>Find coverage gaps with reliability diagrams and compare losses by threshold.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/wind.md') }}"><h3>Replay delayed data</h3><p>See how late readings affect a 36-day offshore wind backtest.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/paths.md') }}"><h3>Evaluate scenarios</h3><p>Sample correlated paths and compute energy and variogram scores.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/comparison.md') }}"><h3>Compare models</h3><p>Check shared observations, exclusions and uncertainty in relative scores.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/season.md') }}"><h3>Choose a baseline</h3><p>Compare a year of German load and electricity price forecasts across both clock changes.</p></a>
     </div>
   </section>
 
   <section aria-labelledby="example">
     <h2 id="example">Score a forecast</h2>
-<pre><code class="language-rust">let forecast = Quantiles::from_rows(Levels::new(&amp;[0.1, 0.5, 0.9])?, [[38.0, 42.0, 47.0], [40.0, 45.0, 52.0]])?;
-let scores = forecast.score(&amp;[43.5, 53.0])?;
-println!("{scores}"); // pinball, WIS = dispersion + over- + underprediction, intervals, MAE</code></pre>
-<pre><code class="language-python">scores = probcast.score(forecast, observed, levels=[0.1, 0.5, 0.9])
-scores.wis, scores.mae</code></pre>
+    <p>Each row represents one interval. The columns hold the 10th, 50th and 90th percentiles.</p>
+<pre><code class="language-rust">use probcast::{Levels, Quantiles};
+
+fn main() -> Result&lt;(), probcast::Error&gt; {
+    let levels = Levels::new(&amp;[0.1, 0.5, 0.9])?;
+    let forecast = Quantiles::from_rows(levels, [[38., 42., 47.], [40., 45., 52.]])?;
+    let scores = forecast.score(&amp;[43.5, 53.0])?;
+    println!("{}", scores.median.unwrap().mae); // 4.75
+    Ok(())
+}</code></pre>
+<pre><code class="language-python">import probcast as pc
+
+forecast = [[38, 42, 47], [40, 45, 52]]
+scores = pc.score(forecast, [43.5, 53], levels=[0.1, 0.5, 0.9])
+print(scores.mae)  # 4.75</code></pre>
   </section>
 
   <section aria-labelledby="backtest">
-    <h2 id="backtest">Backtest a vendor, as issued</h2>
-<pre><code class="language-python">vendor = probcast.Archive("vendor")
-vendor.add(day, issued_at, forecast)  # every version; the latest issued in time counts
-board = probcast.Board()
-board.run("DE-LU price", prices, start=start, step_minutes=15, first=first, last=last,
-          models=[*probcast.BASELINES, vendor], cutoff="prices@11:30")
-print(board.rank("wis"))</code></pre>
+    <h2 id="backtest">Backtest vendor forecasts</h2>
+    <p>Group each delivery day by issue time and record when the full forecast arrived.
+    <a href="{{ get_url(path='@/docs/python.md') }}#import-a-vendor-export">Import vendor data in Python</a>
+    or <a href="{{ get_url(path='@/docs/baselines.md') }}#forecasts-made-elsewhere">build a Rust archive</a>.</p>
   </section>
 
   <section aria-labelledby="faq">

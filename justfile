@@ -48,7 +48,15 @@ py python="3.13":
     cd python && VIRTUAL_ENV=.venv .venv/bin/maturin develop -q --locked --release
     cd python && .venv/bin/pytest -q tests
     cd python && .venv/bin/python -m doctest src/probcast/__init__.py
+    python/.venv/bin/python -m pytest -q tests/bench_report.py tests/season_replay.py tests/wind_replay.py
 
 # The documentation site (site/).
 site:
     zola --root site build
+
+# Build the Python extension with just py first. Emit only JSON lines on stdout.
+bench:
+    python/.venv/bin/python tools/bench.py
+
+bench-compare base head:
+    python/.venv/bin/python tools/bench.py --compare {{quote(base)}} {{quote(head)}}

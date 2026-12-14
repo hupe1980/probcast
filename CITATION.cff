@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use probcast in research, please cite the software and record the version or commit you used."
+type: software
+version: "0.5.0"
+date-released: 2026-12-14
+title: "probcast: probabilistic energy forecasting in Rust and Python"
+abstract: >-
+  Evaluate forecasts of electricity demand, solar and wind generation, and
+  prices using quantiles and sampled paths. Compare models against baselines
+  at historical issue times, measure calibration and score forecasts with
+  proper scoring rules.
+authors:
+  - family-names: Hübner
+    given-names: Frank
+    alias: hupe1980
+license:
+  - MIT
+  - Apache-2.0
+repository-code: "https://github.com/hupe1980/probcast"
+url: "https://hupe1980.github.io/probcast/"
+keywords:
+  - probabilistic forecasting
+  - energy forecasting
+  - quantile forecasts
+  - proper scoring rules
+  - forecast evaluation
+  - time series

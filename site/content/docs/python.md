@@ -27,9 +27,119 @@ print(scores)                     # the same table as in Rust
 scores.wis, scores.mae, scores.pinball, scores.intervals
 ```
 
-`levels` defaults to `pc.DECILES`. Anything numpy turns into float64 works: lists, integer
-arrays, column slices. `skip_missing=True` skips NaN observations and counts them in
+`levels` defaults to `pc.DECILES`. Supply real values in lists, arrays or column slices. Replace masked observations explicitly with NaN, for example `a.astype(float).filled(np.nan)` for a masked array. `skip_missing=True` skips NaN observations and counts them in
 `scores.missing`; without it they are refused.
+
+Each matrix must have exactly one column per level. NumPy converts to contiguous float64
+when needed. Rust takes an owned copy. Strided arrays and dtype changes can cost an extra copy.
+
+## Check timestamped observations
+
+An omitted reading shifts every subsequent value if you drop its timestamp first.
+Validate interval starts while they are still attached to the measurements.
+
+```python
+from datetime import datetime
+import probcast as pc
+
+starts = [datetime.fromisoformat(t) for t in (
+    "2019-10-27T02:00:00+02:00", "2019-10-27T02:00:00+01:00",
+    "2019-10-27T03:00:00+01:00",
+)]
+h = pc.history_from_columns(start=starts, value=[10, 12, float("nan")], step_minutes=60)
+assert h.start.isoformat() == "2019-10-27T00:00:00+00:00"
+```
+
+The two local 02:00 readings are one physical hour apart. Keep the missing third
+reading as NaN. Starts must be aware whole seconds in chronological order. The first
+start anchors the grid. Check the expected start and end separately for missing edge
+rows. The importer validates spacing in linear time without inserting rows.
+The returned values can share a contiguous float64 input. Pass `h.values`,
+`start=h.start` and `step_minutes=h.step_minutes` to a forecast or board.
+
+See the [annual walkthrough](@/docs/season.md) for a complete comparison.
+Omitting models selects `pc.METERED_BASELINES` or `pc.PRICE_BASELINES` by cutoff.
+
+## Delayed and revised observations
+
+Use `Publications` for model inputs and a fixed observation series for scoring.
+This example has readings of 8 at issue and corrections of 20 one second later.
+
+```python
+from datetime import UTC, date, datetime, timedelta
+import probcast as pc
+
+start = datetime(2025, 1, 1, tzinfo=UTC)
+issue = datetime(2025, 1, 31, 11, 30, tzinfo=UTC)
+day = date(2025, 2, 1)
+starts = [start + timedelta(hours=i) for i in range(31 * 24)]
+n = len(starts)
+releases = pc.Publications(
+    start=starts * 2,
+    published_at=[issue] * n + [issue + timedelta(seconds=1)] * n,
+    value=[8.0] * n + [20.0] * n,
+)
+board = pc.Board()
+board.run("load", [20.0] * (32 * 24), start=start, step_minutes=60, tz="UTC",
+          first=day, last=day, cutoff="metered@11:30", models=["climatology"],
+          publications=releases)
+assert board.get("load", "climatology", day).mae == 12.0
+```
+
+`board.get` returns daily scores or `None` if that key was never scored.
+Pass `received_at=arrivals` to `pc.Publications` for one aware timestamp per row.
+Among messages received by issue time, the latest publication wins. Identical retries
+count once at first arrival. Without receipts, release is immediate and duplicate
+keys fail. Inspect `board.failures` for refusals. An empty stream leaves all inputs missing.
+Omitting `publications` uses the ordinary history. Pass the same argument to
+`Stress.run` to test degradation after selecting the available readings.
+See the [wind replay](@/docs/wind.md) for a public dataset.
+
+## Import a vendor export
+
+Pass one cell per row. Every issue version must cover a full delivery day and all expected
+levels. Use aware whole-second datetimes. The importer groups by absolute instant so both
+occurrences of a repeated local hour survive. A naive wall time or nonexistent hour is refused.
+
+```python
+from datetime import UTC, date, datetime, timedelta
+import numpy as np
+import probcast as pc
+
+start = datetime(2026, 6, 1, tzinfo=UTC)
+batch = pc.archives_from_columns(
+    series=["load"] * 24, model=["vendor"] * 24,
+    issued_at=[start - timedelta(hours=14)] * 24,
+    received_at=[start - timedelta(hours=14) + timedelta(minutes=i) for i in range(24)],
+    delivery_start=[start + timedelta(hours=i) for i in range(24)],
+    level=[0.5] * 24, value=list(range(24)), levels=[0.5], tz="UTC", step_minutes=60,
+)
+print(batch.days, batch.versions, batch.rows)  # 1 1 24
+vendor = batch.archives["load", "vendor"]
+chosen = vendor.selected_version(start.date(), start - timedelta(hours=12, minutes=30))
+assert chosen.received_at - chosen.issued_at == timedelta(minutes=23)
+board = pc.Board()
+history = np.arange(24 * 36, dtype=float) % 25
+board.run("load", history, start=start - timedelta(days=35), step_minutes=60,
+          first=start.date(), last=start.date(), tz="UTC", day_step_minutes=60,
+          cutoff="metered@11:30", levels=[0.5],
+          models=["naive-week", batch.archives["load", "vendor"]])
+print(board.rank("mae"))
+```
+
+The last cell makes this issue available at 10:23 UTC. At 10:22 the lookup raises
+`ValueError` because no earlier version exists. Include the optional `received_at`
+column when you have receipt logs. For a complete grid use
+`vendor.add(day, issued, forecast, received_at=arrival)`. Receipt defaults to issue.
+Both clocks use aware whole seconds. A receipt before issue fails validation.
+Selection returns both instants in UTC.
+
+For pandas, extract `{k: frame[k].tolist() for k in names}`. For Polars use
+`{k: frame[k].to_list() for k in names}`. Set `names` to the six cell columns
+`series, model, issued_at, delivery_start, level, value` and unpack the dictionary into
+the function alongside the grid and levels. Check timestamp precision before conversion.
+No frame library is required. Errors identify the zero-based source row or missing key.
+A failed import returns no partial archives.
 
 ## Baselines
 
@@ -45,7 +155,7 @@ q = pc.forecast(
 q.shape                                          # (92, 9)
 ```
 
-Datetimes must be timezone-aware; `day` is a civil date in the IANA zone `tz`. `pc.BASELINES`
+Datetimes must be timezone-aware whole seconds; `day` is a civil date in the IANA zone `tz`. `pc.BASELINES`
 lists the names.
 
 Your own point forecast gets quantiles from its past errors the same way:
@@ -88,7 +198,7 @@ board = pc.Board()                               # reference: naive-week
 board.run(                                       # every model, every day, no look-ahead
     "load", history, start=start, step_minutes=15,
     first=date(2026, 9, 1), last=date(2026, 10, 30),
-    models=[*pc.BASELINES, mine], cutoff="metered@11:30",
+    models=[*pc.METERED_BASELINES, mine], cutoff="metered@11:30",
 )
 ranking = board.rank("wis")                      # "mae", "rmse", "wis", "pinball"
 print(ranking)
@@ -99,13 +209,30 @@ board.failures                                   # [{"series", "model", "day", "
 
 `cutoff` is `"prices@HH:MM"` for day-ahead prices or `"metered@HH:MM"` for load, wind and solar: when
 forecasts are issued the day before, and [what was known then](@/docs/baselines.md#issue-times-no-look-ahead).
-An archive answers with the latest version issued by the cut-off. Scores computed elsewhere join with
-`board.add(series, model, day, scores)`.
+An archive answers with the latest issue received by the cut-off. For an external forecast
+without versions use `board.add(series, model, day, forecast, observed, levels=levels, tz=tz, step_minutes=15)`.
+All models share the ordered truth, including NaN positions. Read `ranking.rows[0]["audit"]`
+for coverage and exclusions. On a complete consecutive panel,
+`board.relative_intervals("wis", block_days=7)` returns a dictionary with method, seed,
+days, draw count and rows. Each row has value, low, high, valid_draws and audit.
+`stress.relative_intervals` uses the same interface.
 
 Each row's `mcs` is its model confidence set p-value: the 90 % set of best models is the rows
 with `mcs >= 0.1`. `pc.diebold_mariano(differences, horizon=1)` and
 `pc.giacomini_white(differences)` test two models' daily loss differences. See
 [comparison](@/docs/comparison.md) for what every column means.
+
+The same backtest with degraded inputs shows which models hold up in deployment:
+
+```python
+stress = pc.Stress("late:24h")                   # or "missing:10%", "no-covariates"
+stress.run("load", history, start=start, step_minutes=15,
+           first=date(2026, 9, 1), last=date(2026, 10, 30), cutoff="metered@11:30")
+report = stress.report("wis")
+print(report)                                    # per model: change (95 %), calibration, width, refusals
+pd.DataFrame(report.rows)                        # model, days, refused, change, change_low, …
+stress.degraded.rank("wis")                      # the best model when the inputs are bad
+```
 
 ## Diagnostics
 
@@ -114,7 +241,8 @@ r = pc.reliability(forecast, observed, levels)   # score = MCB − DSC + UNC, pe
 print(r)
 r.levels[0]["forecast"], r.levels[0]["recalibrated"]   # the reliability diagram
 a, b = pc.murphy(f_a, observed, 0.9), pc.murphy(f_b, observed, 0.9)
-a.dominates(b)                                   # better under every consistent score
+a.dominates(b)                                   # no worse at any threshold
+a.first_violation(b)                             # first threshold where a loses, or None
 a.theta, a.value                                 # the Murphy curve, for plotting
 fixed = pc.recalibrate(forecast, past_forecasts, past_observed, levels)   # conformal repair
 fixed = pc.track(today, past_days, past_outcomes, levels)                 # repair that follows drift

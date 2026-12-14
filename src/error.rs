@@ -21,6 +21,20 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
+    /// An intermediate or final value would overflow or underflow.
+    Arithmetic {
+        /// Statistic being computed.
+        metric: &'static str,
+        /// Operation outside the numeric range.
+        stage: &'static str,
+        /// Input position for a row-local failure.
+        row: Option<usize>,
+    },
+    /// A comparison requires identical input grids and observations.
+    Comparison {
+        /// The conflicting inputs.
+        reason: String,
+    },
     /// No quantile levels were given.
     NoLevels,
     /// A level outside the open interval (0, 1).
@@ -192,6 +206,13 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Arithmetic { metric, stage, row } => {
+                if let Some(i) = row {
+                    write!(f, "row {i}: ")?;
+                }
+                write!(f, "{metric} outside the numeric range during {stage}")
+            }
+            Self::Comparison { reason } => f.write_str(reason),
             Self::NoLevels => f.write_str("no quantile levels given: pass at least one level in (0, 1)"),
             Self::LevelOutOfRange { level } => {
                 write!(

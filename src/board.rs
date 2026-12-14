@@ -1,4 +1,4 @@
-//! Backtests and honest comparisons: the board, its ranking, and the resampling behind it.
+//! Backtests, paired model comparisons and resampling.
 
 use core::fmt;
 use core::str::FromStr;
@@ -6,14 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::civil::Date;
 
+use crate::comparison::{Audit, Comparison, Panel};
 use crate::stats::SplitMix64;
-use crate::{Cutoff, Day, Error, Forecaster, Levels, Result, Scores, Series, diebold_mariano};
+use crate::{
+    Cutoff, Day, Error, Forecaster, Levels, Quantiles, Result, Scores, Series, Task, diebold_mariano,
+};
 
 /// The most models one board holds: rating cost grows with the square of the model count.
 pub const MAX_MODELS: usize = 100;
 /// Paired day resamples behind every interval (EnergyBench §3.7).
 pub const RESAMPLES: usize = 200;
-const SEED: u64 = 0x2611_0778_4000_0001;
+pub(crate) const SEED: u64 = 0x2611_0778_4000_0001;
 
 /// What a ranking compares.
 ///
@@ -60,7 +63,7 @@ impl Metric {
     }
 
     /// The sum over a day's cases (squared errors for RMSE), if the scores carry it.
-    fn total(self, s: &Scores) -> Option<f64> {
+    pub(crate) fn total(self, s: &Scores) -> Option<f64> {
         #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
         let n = s.cases as f64;
         match self {
@@ -72,7 +75,7 @@ impl Metric {
     }
 
     /// A ratio of totals as the metric's own ratio (RMSE takes the square root).
-    fn ratio(self, ratio: f64) -> f64 {
+    pub(crate) fn ratio(self, ratio: f64) -> f64 {
         if self == Self::Rmse { ratio.sqrt() } else { ratio }
     }
 }
@@ -116,7 +119,7 @@ pub struct Failure {
 /// Score sets keyed by series, model and day, ready to rank.
 ///
 /// Fill it with [`Board::run`] (forecast and score every day without look-ahead) or
-/// [`Board::add`] (scores of forecasts made elsewhere), then [`Board::rank`].
+/// [`Board::add`] (forecasts made elsewhere), then [`Board::rank`].
 ///
 /// ```
 /// use probcast::{Board, Levels, Metric, Quantiles};
@@ -125,12 +128,12 @@ pub struct Failure {
 /// let levels = Levels::new(&[0.1, 0.5, 0.9])?;
 /// let mut board = Board::new();
 /// for (d, ours, theirs) in [(1, 1.0, 2.0), (2, 1.5, 2.5), (3, 0.5, 2.0)] {
-///     let day = date(2026, 12, d);
-///     let q = |x: f64| Quantiles::from_rows(levels.clone(), [[x - 1.0, x, x + 1.0]]);
-///     board.add("DE-LU", "mine", day, q(10.0 + ours)?.score(&[10.0])?)?;
-///     board.add("DE-LU", "naive-week", day, q(10.0 + theirs)?.score(&[10.0])?)?;
+///     let day = probcast::Day::new(date(2026, 12, d),probcast::jiff::tz::TimeZone::UTC,60)?;
+///     let q = |x: f64| Quantiles::from_rows(levels.clone(), [[x - 1.0, x, x + 1.0];24]);
+///     board.add("DE-LU", "mine", &day, &q(10.0 + ours)?, &[10.0;24])?;
+///     board.add("DE-LU", "naive-week", &day, &q(10.0 + theirs)?, &[10.0;24])?;
 /// }
-/// let ranking = board.rank(Metric::Mae);
+/// let ranking = board.rank(Metric::Mae)?;
 /// assert_eq!(ranking.rows[0].model, "mine");
 /// assert!((ranking.rows[0].relative.unwrap().value - 3.0 / 6.5).abs() < 1e-12);
 /// println!("{ranking}");
@@ -138,10 +141,19 @@ pub struct Failure {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Board {
+    pub(crate) truth: BTreeMap<String, Truth>,
     reference: String,
     entries: BTreeMap<(String, String, Date), Scores>,
-    models: BTreeSet<String>,
+    pub(crate) models: BTreeSet<String>,
     failures: Vec<Failure>,
+    failed_keys: BTreeSet<(String, String, Date)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Truth {
+    grid: Day,
+    levels: Levels,
+    pub(crate) days: BTreeMap<Date, Vec<f64>>,
 }
 
 impl Default for Board {
@@ -150,15 +162,24 @@ impl Default for Board {
     }
 }
 
+fn check_levels(expected: &Levels, found: &Levels) -> Result<()> {
+    if expected != found {
+        return Err(Error::LevelsDiffer { expected: expected.to_string(), found: found.to_string() });
+    }
+    Ok(())
+}
+
 impl Board {
     /// An empty board whose reference is `naive-week`.
     #[must_use]
     pub fn new() -> Self {
         Self {
             reference: "naive-week".to_owned(),
+            truth: BTreeMap::new(),
             entries: BTreeMap::new(),
             models: BTreeSet::new(),
             failures: Vec::new(),
+            failed_keys: BTreeSet::new(),
         }
     }
 
@@ -169,18 +190,93 @@ impl Board {
         self
     }
 
-    /// Adds `model`'s scores for `day` in `series`.
+    /// Score and add one forecast. NaN marks a missing observation at a fixed position.
     ///
     /// # Errors
-    /// [`Error::Duplicate`] when that key is already scored; [`Error::TooLarge`] for a model
-    /// beyond [`MAX_MODELS`].
-    pub fn add(&mut self, series: &str, model: &str, day: Date, scores: Scores) -> Result<()> {
-        let key = (series.to_owned(), model.to_owned(), day);
-        if self.entries.contains_key(&key) {
-            return Err(Error::Duplicate { series: key.0, model: key.1, day: day.to_string() });
-        }
+    /// Refuses duplicate keys, incompatible grids, levels or truth, and scoring errors.
+    pub fn add(
+        &mut self,
+        series: &str,
+        model: &str,
+        day: &Day,
+        forecast: &Quantiles,
+        observed: &[f64],
+    ) -> Result<()> {
+        self.check_key(series, model, day.date())?;
+        self.check_truth(series, day, forecast.levels(), observed)?;
+        let scores = forecast.score_where_observed(observed)?;
         self.register(model)?;
-        self.entries.insert(key, scores);
+        self.remember(series, day, forecast.levels(), observed);
+        self.entries.insert((series.into(), model.into(), day.date()), scores);
+        Ok(())
+    }
+
+    fn check_key(&self, series: &str, model: &str, day: Date) -> Result<()> {
+        let key = (series.to_owned(), model.to_owned(), day);
+        if self.entries.contains_key(&key) || self.failed_keys.contains(&key) {
+            return Err(Error::Duplicate {
+                series: series.into(),
+                model: model.into(),
+                day: day.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    #[expect(clippy::float_cmp, reason = "truth must match exactly, including each observed slot")]
+    fn check_truth(&self, series: &str, day: &Day, levels: &Levels, y: &[f64]) -> Result<()> {
+        if y.len() != day.len() {
+            return Err(Error::Length {
+                what: "delivery day observations",
+                expected: day.len(),
+                found: y.len(),
+            });
+        }
+        if let Some(t) = self.truth.get(series) {
+            if t.grid.tz() != day.tz() || t.grid.step_minutes() != day.step_minutes() {
+                return Err(Error::Comparison {
+                    reason: format!("{series:?} {day}: delivery grid differs from {}", t.grid),
+                });
+            }
+            check_levels(&t.levels, levels)?;
+            if let Some(previous) = t.days.get(&day.date()) {
+                if let Some(row) =
+                    previous.iter().zip(y).position(|(a, b)| a != b && !(a.is_nan() && b.is_nan()))
+                {
+                    return Err(Error::Comparison {
+                        reason: format!(
+                            "{series:?} {day} row {row}: observations differ ({} versus {})",
+                            previous[row], y[row]
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remember(&mut self, series: &str, day: &Day, levels: &Levels, y: &[f64]) {
+        self.truth
+            .entry(series.into())
+            .or_insert_with(|| Truth { grid: day.clone(), levels: levels.clone(), days: BTreeMap::new() })
+            .days
+            .entry(day.date())
+            .or_insert_with(|| y.to_vec());
+    }
+
+    pub(crate) fn missing_day(
+        &mut self,
+        series: &str,
+        models: &[&dyn Forecaster],
+        day: &Day,
+        levels: &Levels,
+        y: &[f64],
+    ) -> Result<()> {
+        self.check_truth(series, day, levels, y)?;
+        for model in models {
+            self.register(model.name())?;
+        }
+        self.remember(series, day, levels, y);
         Ok(())
     }
 
@@ -196,7 +292,7 @@ impl Board {
 
     /// Forecasts every day with every model as of `cutoff`, scores it against the history's own
     /// values for the day, and adds the scores. A model that cannot forecast a day is recorded in
-    /// [`Board::failures`]; a day with no observation at all is skipped.
+    /// [`Board::failures`]; a day with no observations counts as missing truth.
     ///
     /// Forecasts made elsewhere join as an [`Archive`](crate::Archive).
     ///
@@ -214,26 +310,82 @@ impl Board {
         for day in days {
             let observed = history.on(day);
             if observed.iter().all(|y| y.is_nan()) {
+                self.missing_day(series, models, day, levels, &observed)?;
                 continue;
             }
             let task = cutoff.task(history, day, levels)?;
-            for model in models {
-                let result = model.forecast(&task).and_then(|q| q.score_where_observed(&observed));
-                match result {
-                    Ok(scores) => self.add(series, model.name(), day.date(), scores)?,
-                    Err(error) => {
-                        self.register(model.name())?;
-                        self.failures.push(Failure {
-                            series: series.to_owned(),
-                            model: model.name().to_owned(),
-                            day: day.date(),
-                            error,
-                        });
-                    }
+            self.score_task(series, models, &task, &observed)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::run`], using only [`crate::Publications`] as model inputs.
+    /// The history argument supplies the fixed evaluation truth and grid. The
+    /// cutoff still applies, even to readings published ahead of their intervals.
+    ///
+    /// # Errors
+    /// As [`Self::run`]. Rejects off-grid publications and non-increasing issue times.
+    #[expect(clippy::too_many_arguments, reason = "matches run plus the observation stream")]
+    pub fn run_as_of(
+        &mut self,
+        series: &str,
+        models: &[&dyn Forecaster],
+        truth: Series<'_>,
+        days: &[Day],
+        levels: &Levels,
+        cutoff: Cutoff,
+        publications: &crate::Publications,
+    ) -> Result<()> {
+        publications
+            .replay(truth, days, levels, cutoff, |task, y, _| self.score_task(series, models, task, y))
+    }
+
+    /// Forecasts `task` with every model and scores it against `observed`, recording failures.
+    pub(crate) fn score_task(
+        &mut self,
+        series: &str,
+        models: &[&dyn Forecaster],
+        task: &Task<'_>,
+        observed: &[f64],
+    ) -> Result<()> {
+        if observed.iter().all(|v| v.is_nan()) {
+            return self.missing_day(series, models, task.day, task.levels, observed);
+        }
+        self.check_truth(series, task.day, task.levels, observed)?;
+        self.remember(series, task.day, task.levels, observed);
+        for model in models {
+            self.check_key(series, model.name(), task.day.date())?;
+            self.register(model.name())?;
+            match model.forecast(task).and_then(|q| {
+                check_levels(task.levels, q.levels())?;
+                q.score_where_observed(observed)
+            }) {
+                Ok(scores) => {
+                    self.entries.insert((series.into(), model.name().into(), task.day.date()), scores);
+                }
+                Err(error) => {
+                    self.failed_keys.insert((series.to_owned(), model.name().to_owned(), task.day.date()));
+                    self.failures.push(Failure {
+                        series: series.to_owned(),
+                        model: model.name().to_owned(),
+                        day: task.day.date(),
+                        error,
+                    });
                 }
             }
         }
         Ok(())
+    }
+
+    /// The reference model.
+    #[must_use]
+    pub fn reference(&self) -> &str {
+        &self.reference
+    }
+
+    /// Every scored (series, model, day), in order.
+    pub(crate) const fn entries(&self) -> &BTreeMap<(String, String, Date), Scores> {
+        &self.entries
     }
 
     /// The scores of one (series, model, day).
@@ -249,9 +401,31 @@ impl Board {
     }
 
     /// Ranks every model by `metric` against the reference.
-    #[must_use]
-    pub fn rank(&self, metric: Metric) -> Ranking {
-        Table::new(self, metric).ranking(self)
+    ///
+    /// # Errors
+    /// Refuses arithmetic outside the representable range or an oversized comparison.
+    pub fn rank(&self, metric: Metric) -> Result<Ranking> {
+        let panel = Panel::new(self, None, metric)?;
+        let estimates = panel.estimates(None)?;
+        let ranking = Table::new(self, metric).ranking(self, &estimates)?;
+        for row in &ranking.rows {
+            if [row.mean, row.skill, row.p_value, row.mcs, row.calibration]
+                .into_iter()
+                .flatten()
+                .any(|x| !x.is_finite())
+            {
+                return Err(Error::Arithmetic { metric: metric.name(), stage: "ranking", row: None });
+            }
+        }
+        Ok(ranking)
+    }
+
+    /// Paired circular block intervals on complete consecutive dates (Politis & Romano 1992, §2).
+    ///
+    /// # Errors
+    /// Refuses gaps, unavailable losses, unsafe arithmetic or fewer than two full blocks.
+    pub fn relative_intervals(&self, metric: Metric, block_days: usize) -> Result<Comparison> {
+        Panel::new(self, None, metric)?.estimates(Some(block_days))
     }
 }
 
@@ -262,9 +436,11 @@ pub struct Estimate {
     /// The point estimate.
     pub value: f64,
     /// 2.5th percentile of the resamples.
-    pub low: f64,
+    pub low: Option<f64>,
     /// 97.5th percentile of the resamples.
-    pub high: f64,
+    pub high: Option<f64>,
+    /// Defined draws. Endpoints require all draws.
+    pub valid_draws: usize,
 }
 
 /// A Bradley–Terry rating on the Elo scale.
@@ -287,6 +463,8 @@ pub struct Rating {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Row {
+    /// Per-series overlap and reasons for exclusions.
+    pub audit: Vec<Audit>,
     /// The model.
     pub model: String,
     /// (series, day) cases scored.
@@ -317,13 +495,14 @@ pub struct Row {
 /// use probcast::{Board, Levels, Metric, Quantiles, jiff::civil::date};
 ///
 /// // A model whose median misses by `e` on a day.
-/// let scores = |e: f64| Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?, [[e - 1.0, e, e + 1.0]])?.score(&[0.0]);
+/// let scores = |e: f64| Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?, [[e - 1.0, e, e + 1.0];24]);
 /// let mut board = Board::new();
 /// for d in 1..=5 {
-///     board.add("load", "mine", date(2026, 1, d), scores(1.0)?)?;
-///     board.add("load", "naive-week", date(2026, 1, d), scores(2.0)?)?;
+///     let day=probcast::Day::new(date(2026,1,d),probcast::jiff::tz::TimeZone::UTC,60)?;
+///     board.add("load","mine",&day,&scores(1.0)?,&[0.;24])?;
+///     board.add("load", "naive-week", &day,&scores(2.0)?,&[0.;24])?;
 /// }
-/// let ranking = board.rank(Metric::Mae);
+/// let ranking = board.rank(Metric::Mae)?;
 /// let mine = ranking.row("mine").expect("scored");
 /// assert_eq!(mine.relative.map(|r| r.value), Some(0.5)); // half the reference's MAE
 /// assert_eq!(ranking.rows[0].model, "mine");
@@ -349,6 +528,16 @@ pub struct Ranking {
     pub failures: Vec<Failure>,
 }
 
+impl fmt::Display for Estimate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match (self.low, self.high) {
+            (Some(l), Some(h)) => format!("{:.3} ({l:.3}–{h:.3})", self.value),
+            _ => format!("{:.3} ({}/{RESAMPLES} valid)", self.value, self.valid_draws),
+        };
+        f.pad(&text)
+    }
+}
+
 impl Ranking {
     /// The row of `model`.
     #[must_use]
@@ -368,13 +557,23 @@ struct Table {
     reference: Option<usize>,
 }
 
+enum Overlap {
+    Missing,
+    Undefined,
+    LogRatio(f64),
+}
+
 impl Table {
     fn new(board: &Board, metric: Metric) -> Self {
         let models: Vec<String> = board.models.iter().cloned().collect();
-        let series: Vec<&String> =
-            board.entries.keys().map(|k| &k.0).collect::<BTreeSet<_>>().into_iter().collect();
-        let dates: Vec<Date> =
-            board.entries.keys().map(|k| k.2).collect::<BTreeSet<_>>().into_iter().collect();
+        let series: Vec<&String> = board.truth.keys().collect();
+        let dates: Vec<Date> = board
+            .truth
+            .values()
+            .flat_map(|t| t.days.keys().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let mut totals = vec![vec![None; series.len() * dates.len()]; models.len()];
         for ((s, m, d), scores) in &board.entries {
             let (Ok(i), Ok(si), Ok(di)) =
@@ -388,30 +587,52 @@ impl Table {
         Self { metric, models, series: series.len(), dates, totals, reference }
     }
 
-    /// Ratio of `a`'s to `b`'s totals per series on shared days weighted by `w`, combined by
-    /// geometric mean across series.
-    fn relative(&self, a: usize, b: usize, w: &[u32]) -> Option<f64> {
+    /// Pairwise log ratio on common dates (Cramer et al. 2022, relative skill).
+    fn log_ratio(&self, a: usize, b: usize) -> Result<Overlap> {
         let d = self.dates.len();
-        let (mut log_sum, mut k) = (0.0, 0_u32);
-        for s in 0..self.series {
-            let (mut num, mut den, mut shared) = (0.0, 0.0, false);
-            for (di, &weight) in w.iter().enumerate() {
-                if weight == 0 {
-                    continue;
-                }
-                if let (Some((x, _)), Some((y, _))) = (self.totals[a][s * d + di], self.totals[b][s * d + di])
-                {
-                    num += f64::from(weight) * x;
-                    den += f64::from(weight) * y;
+        if d == 0 || self.series == 0 {
+            return Ok(Overlap::Missing);
+        }
+        let mut logs = 0.;
+        let mut zero = false;
+        for (x, y) in self.totals[a].chunks_exact(d).zip(self.totals[b].chunks_exact(d)) {
+            let (mut num, mut den) = (0., 0.);
+            let mut shared = false;
+            for (u, v) in x.iter().zip(y) {
+                if let (Some((l, _)), Some((r, _))) = (u, v) {
+                    num += l;
+                    den += r;
                     shared = true;
                 }
             }
-            if shared && den > 0.0 {
-                log_sum += self.metric.ratio(num / den).ln();
-                k += 1;
+            if !num.is_finite() || !den.is_finite() {
+                return Err(Error::Arithmetic {
+                    metric: self.metric.name(),
+                    stage: "pairwise totals",
+                    row: None,
+                });
+            }
+            if !shared {
+                return Ok(Overlap::Missing);
+            }
+            if den == 0. {
+                return Ok(Overlap::Undefined);
+            }
+            if num == 0. {
+                zero = true;
+            } else {
+                logs += num.ln() - den.ln();
             }
         }
-        (k > 0).then(|| (log_sum / f64::from(k)).exp())
+        #[expect(clippy::cast_precision_loss, reason = "bounded series")]
+        let count = self.series as f64;
+        Ok(Overlap::LogRatio(if zero {
+            f64::NEG_INFINITY
+        } else if self.metric == Metric::Rmse {
+            logs / (2. * count)
+        } else {
+            logs / count
+        }))
     }
 
     /// The races, once: per (series, day) the wins of each model present (ties half), and which
@@ -484,34 +705,15 @@ impl Table {
         bradley_terry(&won, &games, start)
     }
 
-    fn ranking(&self, board: &Board) -> Ranking {
+    fn ranking(&self, board: &Board, estimates: &Comparison) -> Result<Ranking> {
         let k = self.models.len();
         let d = self.dates.len();
         let ones = vec![1_u32; d];
 
         // Paired day resamples: the same draws for every model and every statistic.
-        let mut rng = SplitMix64(SEED);
-        let draws: Vec<Vec<u32>> = (0..RESAMPLES)
-            .map(|_| {
-                let mut w = vec![0_u32; d];
-                for _ in 0..d {
-                    w[rng.below(d)] += 1;
-                }
-                w
-            })
-            .collect();
+        let draws = draws(d);
 
-        let relative: Vec<Option<Estimate>> = (0..k)
-            .map(|i| {
-                let r = self.reference?;
-                let value = self.relative(i, r, &ones)?;
-                let resampled: Vec<f64> = draws.iter().filter_map(|w| self.relative(i, r, w)).collect();
-                let (low, high) = percentiles(resampled);
-                Some(Estimate { value, low, high })
-            })
-            .collect();
-
-        let skill = self.skill();
+        let skill = self.skill()?;
         let races: Vec<usize> = (0..k)
             .map(|i| {
                 (0..self.series * d)
@@ -549,31 +751,32 @@ impl Table {
             vec![None; k]
         };
 
-        let mcs = self.mcs(&draws);
+        let mcs = self.mcs(&draws)?;
         let mut rows: Vec<Row> = (0..k)
             .map(|i| {
                 let model = &self.models[i];
                 let entries: Vec<&Scores> =
                     board.entries.iter().filter(|(key, _)| key.1 == *model).map(|(_, s)| s).collect();
-                Row {
+                Ok(Row {
                     model: model.clone(),
                     days: entries.len(),
                     failed: board.failures.iter().filter(|f| f.model == *model).count(),
                     mean: self.mean(i),
-                    relative: relative[i],
+                    relative: estimates.rows[i].estimate,
+                    audit: estimates.rows[i].audit.clone(),
                     skill: skill[i],
                     rating: ratings[i],
                     calibration: calibration(&entries),
-                    p_value: self.p_value(i),
+                    p_value: self.p_value(i)?,
                     mcs: mcs[i],
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         rows.sort_by(|a, b| {
             let key = |r: &Row| r.relative.map_or(f64::INFINITY, |e| e.value);
             key(a).total_cmp(&key(b)).then(a.model.cmp(&b.model))
         });
-        Ranking {
+        Ok(Ranking {
             metric: self.metric,
             reference: board.reference.clone(),
             series: self.series,
@@ -581,25 +784,46 @@ impl Table {
             resamples: RESAMPLES,
             rows,
             failures: board.failures.clone(),
-        }
+        })
     }
 
-    /// Pairwise relative skill (Cramer et al. 2022): `θ_i`, the geometric mean of `θ_ij` over
-    /// every model it shares cases with (`θ_ii = 1`), divided by the reference's.
-    fn skill(&self) -> Vec<Option<f64>> {
-        let k = self.models.len();
-        let ones = vec![1_u32; self.dates.len()];
-        let theta: Vec<Option<f64>> = (0..k)
-            .map(|i| {
-                let logs: Vec<f64> = (0..k).filter_map(|j| self.relative(i, j, &ones)).map(f64::ln).collect();
-                #[expect(clippy::cast_precision_loss, reason = "at most 100 models")]
-                let n = logs.len() as f64;
-                (!logs.is_empty() && self.totals[i].iter().any(Option::is_some))
-                    .then(|| (logs.iter().sum::<f64>() / n).exp())
-            })
-            .collect();
+    /// Geometric pairwise skill on shared cases (Cramer et al. 2022, relative skill).
+    fn skill(&self) -> Result<Vec<Option<f64>>> {
+        let mut theta = Vec::new();
+        for i in 0..self.models.len() {
+            let mut sum = 0.;
+            let mut count = 0.;
+            for j in 0..self.models.len() {
+                match self.log_ratio(i, j)? {
+                    Overlap::Missing => {}
+                    Overlap::Undefined => {
+                        count = 0.;
+                        break;
+                    }
+                    Overlap::LogRatio(log) => {
+                        sum += log;
+                        count += 1.;
+                    }
+                }
+            }
+            theta.push((count > 0. && sum.is_finite()).then(|| sum / count));
+        }
         let base = self.reference.and_then(|r| theta[r]);
-        theta.into_iter().map(|t| Some(t? / base?)).collect()
+        theta
+            .into_iter()
+            .map(|t| {
+                let Some((t, b)) = t.zip(base) else { return Ok(None) };
+                let value = (t - b).exp();
+                if !value.is_finite() || value == 0. {
+                    return Err(Error::Arithmetic {
+                        metric: self.metric.name(),
+                        stage: "pairwise skill",
+                        row: None,
+                    });
+                }
+                Ok(Some(value))
+            })
+            .collect()
     }
 
     fn mean(&self, i: usize) -> Option<f64> {
@@ -619,11 +843,11 @@ impl Table {
     /// resamples (iid days, as for Diebold–Mariano on daily losses), and a step's p-value the share
     /// of resamples whose centred `T*_R` reaches `T_R`. A model's MCS p-value is the largest step
     /// p-value up to its elimination; the last model's is 1.
-    fn mcs(&self, draws: &[Vec<u32>]) -> Vec<Option<f64>> {
+    fn mcs(&self, draws: &[Vec<u32>]) -> Result<Vec<Option<f64>>> {
         let k = self.models.len();
         let mut out = vec![None; k];
         if self.series != 1 || self.dates.len() < 2 {
-            return out;
+            return Ok(out);
         }
         // Candidates: the models scored on every day, with their daily mean losses.
         #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
@@ -640,7 +864,7 @@ impl Table {
             .collect();
         let m = candidates.len();
         if m < 2 {
-            return out;
+            return Ok(out);
         }
         #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
         let n = self.dates.len() as f64;
@@ -663,6 +887,13 @@ impl Table {
         for i in 0..m {
             for j in (i + 1)..m {
                 let v = boot.iter().map(|r| (r[i] - r[j]).powi(2)).sum::<f64>() / b;
+                if !v.is_finite() || (v == 0. && boot.iter().any(|r| r[i] - r[j] != 0.)) {
+                    return Err(Error::Arithmetic {
+                        metric: self.metric.name(),
+                        stage: "MCS variance",
+                        row: None,
+                    });
+                }
                 sd[i][j] = v.sqrt();
                 sd[j][i] = sd[i][j];
             }
@@ -704,13 +935,13 @@ impl Table {
         if let Some(&last) = alive.first() {
             out[candidates[last].0] = Some(1.0);
         }
-        out
+        Ok(out)
     }
 
-    fn p_value(&self, i: usize) -> Option<f64> {
-        let r = self.reference?;
+    fn p_value(&self, i: usize) -> Result<Option<f64>> {
+        let Some(r) = self.reference else { return Ok(None) };
         if self.series != 1 || r == i {
-            return None;
+            return Ok(None);
         }
         #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
         let differences: Vec<f64> = self.totals[i]
@@ -718,13 +949,17 @@ impl Table {
             .zip(&self.totals[r])
             .filter_map(|(a, b)| Some(a.map(|(t, n)| t / n as f64)? - b.map(|(t, n)| t / n as f64)?))
             .collect();
-        diebold_mariano(&differences, 1).ok().map(|t| t.p_value)
+        match diebold_mariano(&differences, 1) {
+            Ok(t) => Ok(Some(t.p_value)),
+            Err(Error::Length { .. } | Error::Argument { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
 /// Mean absolute gap between pooled quantile coverage and the level, when every entry shares
 /// one level set.
-fn calibration(entries: &[&Scores]) -> Option<f64> {
+pub(crate) fn calibration(entries: &[&Scores]) -> Option<f64> {
     let first = entries.first()?;
     if entries.iter().any(|s| s.levels != first.levels) {
         return None;
@@ -746,7 +981,40 @@ fn calibration(entries: &[&Scores]) -> Option<f64> {
 }
 
 /// The 2.5th and 97.5th percentiles (nearest rank) of `xs`; NaN when empty.
-fn percentiles(mut xs: Vec<f64>) -> (f64, f64) {
+/// [`RESAMPLES`] day weights for `d` days, drawn with replacement from the fixed seed: every
+/// statistic of a board, and of a stress test, uses the same draws.
+pub(crate) fn draws(d: usize) -> Vec<Vec<u32>> {
+    let mut rng = SplitMix64(SEED);
+    (0..RESAMPLES)
+        .map(|_| {
+            let mut w = vec![0_u32; d];
+            for _ in 0..d {
+                w[rng.below(d)] += 1;
+            }
+            w
+        })
+        .collect()
+}
+
+/// One line per series, model and reason, with the days it covers.
+pub(crate) fn write_failures(f: &mut fmt::Formatter<'_>, failures: &[Failure]) -> fmt::Result {
+    let mut groups: BTreeMap<(&str, &str, String), (usize, Date, Date)> = BTreeMap::new();
+    for x in failures {
+        let reason = match &x.error {
+            Error::NoForecast { reason, .. } => reason.clone(),
+            other => other.to_string(),
+        };
+        let g = groups.entry((&x.series, &x.model, reason)).or_insert((0, x.day, x.day));
+        *g = (g.0 + 1, g.1.min(x.day), g.2.max(x.day));
+    }
+    for ((series, model, reason), (n, first, last)) in &groups {
+        let days = if *n == 1 { format!("{first}") } else { format!("{n} days, {first} … {last}") };
+        writeln!(f, "    {} · {} · {days}: {}", clean(series), clean(model), clean(reason))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn percentiles(mut xs: Vec<f64>) -> (f64, f64) {
     if xs.is_empty() {
         return (f64::NAN, f64::NAN);
     }
@@ -816,13 +1084,13 @@ fn elo(p: f64) -> f64 {
 }
 
 /// `s` with every control character escaped, so a name cannot rewrite the terminal.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars()
         .flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] })
         .collect()
 }
 
-fn opt(x: Option<f64>, width: usize, precision: usize) -> String {
+pub(crate) fn opt(x: Option<f64>, width: usize, precision: usize) -> String {
     x.map_or_else(|| format!("{:>width$}", "—"), |v| format!("{v:>width$.precision$}"))
 }
 
@@ -840,14 +1108,11 @@ impl fmt::Display for Ranking {
         let width = self.rows.iter().map(|r| clean(&r.model).chars().count()).max().unwrap_or(5).max(5);
         writeln!(
             f,
-            "  {:<width$}  days failed  {:>10}  relative (95 %)      skill   rating (95 %)       calib.       p     MCS",
+            "  {:<width$}  days failed paired slots  {:>10}  relative (95 %)      skill   rating (95 %)       calib.       p     MCS",
             "model", "mean"
         )?;
         for r in &self.rows {
-            let relative = r.relative.map_or_else(
-                || format!("{:<20}", "—"),
-                |e| format!("{:<20}", format!("{:.3} ({:.3}–{:.3})", e.value, e.low, e.high)),
-            );
+            let relative = r.relative.map_or_else(|| format!("{:<20}", "—"), |e| format!("{e:<20}"));
             let rating = r.rating.map_or_else(
                 || format!("{:<19}", "—"),
                 |e| {
@@ -857,10 +1122,12 @@ impl fmt::Display for Ranking {
             );
             writeln!(
                 f,
-                "  {:<width$}  {:>4} {:>6}  {}  {}  {}  {}  {}  {}  {}",
+                "  {:<width$}  {:>4} {:>6} {:>6} {:>5}  {}  {}  {}  {}  {}  {}  {}",
                 clean(&r.model),
                 r.days,
                 r.failed,
+                r.audit.iter().map(|a| a.paired_days).sum::<usize>(),
+                r.audit.iter().map(|a| a.paired_slots).sum::<usize>(),
                 opt(r.mean, 10, 4),
                 relative,
                 opt(r.skill, 5, 3),
@@ -869,6 +1136,11 @@ impl fmt::Display for Ranking {
                 opt(r.p_value, 6, 3),
                 opt(r.mcs, 6, 3),
             )?;
+            for a in &r.audit {
+                if let Some(reason) = a.reason {
+                    writeln!(f, "    {}: {reason}", clean(&a.series))?;
+                }
+            }
         }
         let set: Vec<String> =
             self.rows.iter().filter(|r| r.mcs.is_some_and(|p| p >= 0.1)).map(|r| clean(&r.model)).collect();
@@ -885,20 +1157,7 @@ impl fmt::Display for Ranking {
         }
         if !self.failures.is_empty() {
             writeln!(f, "  {} failed forecasts (Ranking::failures has each):", self.failures.len())?;
-            // One line per series, model and reason, with the days it covers.
-            let mut groups: BTreeMap<(&str, &str, String), (usize, Date, Date)> = BTreeMap::new();
-            for x in &self.failures {
-                let reason = match &x.error {
-                    Error::NoForecast { reason, .. } => reason.clone(),
-                    other => other.to_string(),
-                };
-                let g = groups.entry((&x.series, &x.model, reason)).or_insert((0, x.day, x.day));
-                *g = (g.0 + 1, g.1.min(x.day), g.2.max(x.day));
-            }
-            for ((series, model, reason), (n, first, last)) in &groups {
-                let days = if *n == 1 { format!("{first}") } else { format!("{n} days, {first} … {last}") };
-                writeln!(f, "    {} · {} · {days}: {}", clean(series), clean(model), clean(reason))?;
-            }
+            write_failures(f, &self.failures)?;
         }
         Ok(())
     }
@@ -932,8 +1191,16 @@ mod tests {
                     continue; // missing: line-ups differ
                 }
                 let error = f64::from((day * 7 + m * 3) % 5); // many ties
-                let scores = Quantiles::from_rows(l.clone(), [[error]]).unwrap().score(&[0.0]).unwrap();
-                board.add("s", &format!("m{m}"), d, scores).unwrap();
+                let scores = Quantiles::from_rows(l.clone(), [[error]; 24]).unwrap();
+                board
+                    .add(
+                        "s",
+                        &format!("m{m}"),
+                        &Day::new(d, jiff::tz::TimeZone::UTC, 60).unwrap(),
+                        &scores,
+                        &[0.; 24],
+                    )
+                    .unwrap();
             }
             d = d.tomorrow().unwrap();
         }

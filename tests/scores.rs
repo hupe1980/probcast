@@ -152,3 +152,20 @@ fn the_coverage_band_flags_a_miscalibrated_level() {
     assert!(hi < 0.9 && lo < 1e-9);
     assert!(s.to_string().contains('←'));
 }
+
+#[test]
+fn scaled_rmse_and_range_refusals() {
+    for exponent in (-300..=300).step_by(10) {
+        let v = 10_f64.powi(exponent);
+        let q =
+            probcast::Quantiles::new(probcast::Levels::new(&[0.5]).unwrap(), vec![3. * v, 4. * v]).unwrap();
+        let r = q.score(&[0., 0.]).unwrap().median.unwrap().rmse;
+        assert!((r / v - 12.5_f64.sqrt()).abs() < 1e-14);
+        assert!(
+            (q.score_where_observed(&[0., f64::NAN]).unwrap().median.unwrap().rmse / v - 3.).abs() < 1e-14
+        );
+    }
+    assert!(probcast::interval_score(0., -f64::MAX, f64::MAX, 0.2).is_err());
+    assert!(probcast::pinball(f64::MAX, -f64::MAX, 0.5).is_err());
+    assert!(probcast::pinball(f64::from_bits(1), 0., 0.1).is_err());
+}

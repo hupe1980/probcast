@@ -60,7 +60,12 @@ pub fn diebold_mariano(differences: &[f64], horizon: usize) -> Result<DieboldMar
         differences[k..].iter().zip(differences).map(|(a, b)| (a - mean) * (b - mean)).sum::<f64>() / nf
     };
     let long_run = gamma(0) + 2.0 * (1..horizon).map(gamma).sum::<f64>();
-    if long_run.is_nan() || long_run <= 0.0 {
+    if !long_run.is_finite()
+        || (long_run == 0. && horizon == 1 && differences.iter().any(|d| d - differences[0] != 0.))
+    {
+        return Err(Error::Arithmetic { metric: "Diebold-Mariano", stage: "loss variance", row: None });
+    }
+    if long_run <= 0.0 {
         return Err(Error::Argument {
             what: "the long-run variance of the loss differences",
             expected: "positive",
@@ -71,6 +76,9 @@ pub fn diebold_mariano(differences: &[f64], horizon: usize) -> Result<DieboldMar
     let statistic = dm * ((nf + 1.0 - 2.0 * hf + hf * (hf - 1.0) / nf) / nf).sqrt();
     let nu = nf - 1.0;
     let p_value = beta_regularized(nu / (nu + statistic * statistic), nu / 2.0, 0.5);
+    if !statistic.is_finite() || !p_value.is_finite() {
+        return Err(Error::Arithmetic { metric: "Diebold-Mariano", stage: "test statistic", row: None });
+    }
     Ok(DieboldMariano { statistic, p_value, n, horizon })
 }
 
@@ -146,6 +154,9 @@ pub fn giacomini_white(differences: &[f64]) -> Result<GiacominiWhite> {
     let statistic = nf * (c * z0 * z0 - 2.0 * b * z0 * z1 + a * z1 * z1) / det;
     #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
     let mean = differences.iter().sum::<f64>() / len as f64;
+    if !statistic.is_finite() || !mean.is_finite() || statistic < 0. {
+        return Err(Error::Arithmetic { metric: "Giacomini-White", stage: "test statistic", row: None });
+    }
     Ok(GiacominiWhite { statistic, p_value: (-statistic / 2.0).exp(), n: len, mean })
 }
 

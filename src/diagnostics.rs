@@ -80,6 +80,8 @@ pub struct Reliability {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Murphy {
     level: f64,
+    observed: Vec<f64>,
+    area: f64,
     /// `(θ, value)`: the value from θ up to the next θ; 0 before the first and after the last.
     steps: Vec<(f64, f64)>,
 }
@@ -109,15 +111,55 @@ impl Murphy {
     /// The area under the curve: the mean pinball loss.
     #[must_use]
     pub fn area(&self) -> f64 {
-        self.steps.windows(2).map(|w| w[0].1 * (w[1].0 - w[0].0)).sum()
+        self.area
     }
 
-    /// Whether this curve lies nowhere above `other` (up to 1e-12): the forecast is at least as
-    /// good under every consistent scoring function for the level. Compare curves of the same
-    /// level on the same outcomes.
-    #[must_use]
-    pub fn dominates(&self, other: &Self) -> bool {
-        self.steps.iter().chain(&other.steps).all(|&(t, _)| self.at(t) <= other.at(t) + 1e-12)
+    /// Whether this curve lies nowhere above the other (Ehm et al. 2016, §3.1).
+    ///
+    /// # Errors
+    /// Returns [`Error::Comparison`] for different levels or ordered observations.
+    pub fn dominates(&self, other: &Self) -> Result<bool> {
+        Ok(self.first_violation(other)?.is_none())
+    }
+
+    /// The smallest threshold where this mean elementary score exceeds the other,
+    /// or `None` if it never does (Ehm et al. 2016, §3.1). Scan both curves once.
+    ///
+    /// # Errors
+    /// Returns [`Error::Comparison`] for different levels or ordered observations.
+    #[expect(clippy::float_cmp, reason = "exact level, outcome and event identity")]
+    pub fn first_violation(&self, other: &Self) -> Result<Option<f64>> {
+        if self.level != other.level {
+            return Err(Error::Comparison {
+                reason: "Murphy diagrams require the same quantile level".into(),
+            });
+        }
+        if self.observed != other.observed {
+            return Err(Error::Comparison {
+                reason: "Murphy diagrams require identical ordered observations".into(),
+            });
+        }
+        let mut a = self.steps.iter().peekable();
+        let mut b = other.steps.iter().peekable();
+        let (mut left, mut right) = (0., 0.);
+        while a.peek().is_some() || b.peek().is_some() {
+            let x = a.peek().map_or(f64::INFINITY, |s| s.0);
+            let y = b.peek().map_or(f64::INFINITY, |s| s.0);
+            if x <= y {
+                if let Some(step) = a.next() {
+                    left = step.1;
+                }
+            }
+            if y <= x {
+                if let Some(step) = b.next() {
+                    right = step.1;
+                }
+            }
+            if left > right {
+                return Ok(Some(x.min(y)));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -130,7 +172,7 @@ impl Quantiles {
     /// empirical quantile of its outcomes. O(n log² n) per level.
     ///
     /// # Errors
-    /// As [`Quantiles::score`]: a length mismatch or a non-finite outcome.
+    /// As [`Quantiles::score`], including [`Error::Arithmetic`] for an unrepresentable loss or mean.
     pub fn reliability(&self, observed: &[f64]) -> Result<Reliability> {
         self.check_strict(observed)?;
         let bp = self.levels().basis_points();
@@ -139,15 +181,13 @@ impl Quantiles {
             .iter()
             .enumerate()
             .map(|(j, level)| decompose(&self.forecasts(j), observed, level, bp[j]))
-            .collect();
-        #[expect(clippy::cast_precision_loss, reason = "at most 9999 levels")]
-        let k = levels.len() as f64;
-        let mean = |f: fn(&LevelReliability) -> f64| levels.iter().map(f).sum::<f64>() / k;
+            .collect::<Result<_>>()?;
+        let mean = |f: fn(&LevelReliability) -> f64| checked_mean(levels.iter().map(f).sum(), levels.len());
         Ok(Reliability {
-            score: mean(|l| l.score),
-            miscalibration: mean(|l| l.miscalibration),
-            discrimination: mean(|l| l.discrimination),
-            uncertainty: mean(|l| l.uncertainty),
+            score: mean(|l| l.score)?,
+            miscalibration: mean(|l| l.miscalibration)?,
+            discrimination: mean(|l| l.discrimination)?,
+            uncertainty: mean(|l| l.uncertainty)?,
             levels,
         })
     }
@@ -164,7 +204,7 @@ impl Quantiles {
             value: level,
         })?;
         let alpha = self.levels().iter().nth(j).unwrap_or(level);
-        Ok(murphy(&self.forecasts(j), observed, alpha))
+        murphy(&self.forecasts(j), observed, alpha, self.levels().basis_points()[j])
     }
 }
 
@@ -201,7 +241,7 @@ impl Quantiles {
     /// [`Error::LevelsDiffer`] when `past` has other levels; [`Error::Length`] when `observed`
     /// does not match `past`; [`Error::NotFinite`] for an infinite outcome; [`Error::TooFew`]
     /// when a level needs more observed cases than given (τ(n+1) > n, so at least 9 for 0.9 and
-    /// 99 for 0.99); [`Error::NotFinite`] when a shifted quantile overflows.
+    /// 99 for 0.99); [`Error::Arithmetic`] for residual overflow and [`Error::NotFinite`] when a shifted quantile overflows.
     pub fn recalibrated(&self, past: &Quantiles, observed: &[f64]) -> Result<Quantiles> {
         self.check_past(past, observed)?;
         let seen: Vec<usize> = (0..observed.len()).filter(|&i| !observed[i].is_nan()).collect();
@@ -227,8 +267,10 @@ impl Quantiles {
                         found: n,
                     });
                 }
-                let mut residuals: Vec<f64> =
-                    seen.iter().map(|&i| observed[i] - past.values()[i * past.levels().len() + j]).collect();
+                let mut residuals: Vec<f64> = seen
+                    .iter()
+                    .map(|&i| residual(observed[i], past.values()[i * past.levels().len() + j], i))
+                    .collect::<Result<_>>()?;
                 residuals.sort_by(f64::total_cmp);
                 Ok(residuals[k - 1])
             })
@@ -265,7 +307,7 @@ impl Quantiles {
     ///
     /// # Errors
     /// [`Error::Argument`] for a rate outside (0, 1]; [`Error::PastDay`] naming the day for other
-    /// levels, a length mismatch or an infinite outcome; [`Error::NotFinite`] when a shifted
+    /// levels, a length mismatch, an infinite outcome or a residual overflow; [`Error::NotFinite`] when a shifted
     /// quantile overflows.
     pub fn tracked<'a>(
         &self,
@@ -281,8 +323,14 @@ impl Quantiles {
         for (index, (forecast, observed)) in past.into_iter().enumerate() {
             self.check_past(forecast, observed).map_err(|e| Error::PastDay { index, source: Box::new(e) })?;
             let mut residuals = Vec::with_capacity(forecast.values().len());
-            for (row, &y) in forecast.rows().zip(observed).filter(|(_, y)| !y.is_nan()) {
-                residuals.extend(row.iter().map(|q| y - q));
+            for (i, (row, &y)) in forecast.rows().zip(observed).enumerate() {
+                if !y.is_nan() {
+                    for &q in row {
+                        residuals.push(
+                            residual(y, q, i).map_err(|e| Error::PastDay { index, source: Box::new(e) })?,
+                        );
+                    }
+                }
             }
             for row in residuals.chunks_exact(largest.len()) {
                 for (b, r) in largest.iter_mut().zip(row) {
@@ -337,32 +385,50 @@ impl Quantiles {
 }
 
 /// The decomposition of one level; `x` forecasts, `y` outcomes, both finite and non-empty.
-fn decompose(x: &[f64], y: &[f64], level: f64, bp: u16) -> LevelReliability {
+fn decompose(x: &[f64], y: &[f64], level: f64, bp: u16) -> Result<LevelReliability> {
     let mut order: Vec<usize> = (0..x.len()).collect();
     order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
     let (diagram, fitted) = isotonic(&order, x, y, bp);
     let mut all: Vec<f64> = y.to_vec();
     all.sort_by(f64::total_cmp);
     let climatology = all[rank(bp, all.len()) - 1];
-    #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
-    let n = x.len() as f64;
-    let mean = |f: &dyn Fn(usize) -> f64| (0..x.len()).map(f).sum::<f64>() / n;
-    let score = mean(&|i| loss(y[i], x[i], level));
-    let recalibrated = mean(&|i| loss(y[i], fitted[i], level));
-    let uncertainty = mean(&|i| loss(y[i], climatology, level));
-    LevelReliability {
+    let score = mean_loss(y, |i| x[i], level)?;
+    let recalibrated = mean_loss(y, |i| fitted[i], level)?;
+    let uncertainty = mean_loss(y, |_| climatology, level)?;
+    Ok(LevelReliability {
         level,
         score,
         miscalibration: score - recalibrated,
         discrimination: uncertainty - recalibrated,
         uncertainty,
         diagram,
+    })
+}
+
+fn residual(y: f64, q: f64, row: usize) -> Result<f64> {
+    let r = y - q;
+    if r.is_finite() {
+        Ok(r)
+    } else {
+        Err(Error::Arithmetic { metric: "recalibration", stage: "past residual", row: Some(row) })
     }
 }
 
-fn loss(y: f64, q: f64, level: f64) -> f64 {
-    let d = y - q;
-    if d >= 0.0 { level * d } else { (level - 1.0) * d }
+fn mean_loss(y: &[f64], forecast: impl Fn(usize) -> f64, level: f64) -> Result<f64> {
+    let mut sum = 0.;
+    for (i, &value) in y.iter().enumerate() {
+        sum += crate::pinball(value, forecast(i), level)?;
+    }
+    checked_mean(sum, y.len())
+}
+
+fn checked_mean(sum: f64, n: usize) -> Result<f64> {
+    #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+    let value = sum / n as f64;
+    if !value.is_finite() || (sum != 0. && value == 0.) {
+        return Err(Error::Arithmetic { metric: "pinball", stage: "diagnostic mean", row: None });
+    }
+    Ok(value)
 }
 
 /// The 1-based rank of the lower empirical `bp / 10 000` quantile of `n` values: ⌈α n⌉, ≥ 1.
@@ -447,7 +513,8 @@ impl Pool {
 fn isotonic(order: &[usize], x: &[f64], y: &[f64], bp: u16) -> (Vec<(f64, f64)>, Vec<f64>) {
     let mut groups: Vec<(f64, usize)> = Vec::new(); // (forecast, cases)
     let mut pools: Vec<Pool> = Vec::new();
-    for chunk in order.chunk_by(|&a, &b| x[a].total_cmp(&x[b]).is_eq()) {
+    #[expect(clippy::float_cmp, reason = "exact ties include both signed zeros")]
+    for chunk in order.chunk_by(|&a, &b| x[a] == x[b]) {
         groups.push((x[chunk[0]], chunk.len()));
         let mut pool = Pool { low: BinaryHeap::new(), high: BinaryHeap::new(), groups: 1 };
         for &i in chunk {
@@ -480,7 +547,8 @@ fn isotonic(order: &[usize], x: &[f64], y: &[f64], bp: u16) -> (Vec<(f64, f64)>,
 
 /// The exact Murphy curve: each case adds `1 − α` on `[y, x)` when `y < x`, `α` on `[x, y)`
 /// otherwise; a sweep keeps integer counts of both kinds.
-fn murphy(x: &[f64], y: &[f64], alpha: f64) -> Murphy {
+fn murphy(x: &[f64], y: &[f64], alpha: f64, bp: u16) -> Result<Murphy> {
+    let area = mean_loss(y, |i| x[i], alpha)?;
     let mut events: Vec<(f64, i8, bool)> = Vec::with_capacity(2 * x.len()); // (θ, ±1, over)
     for (&xi, &yi) in x.iter().zip(y) {
         if yi < xi {
@@ -494,7 +562,8 @@ fn murphy(x: &[f64], y: &[f64], alpha: f64) -> Murphy {
     let n = x.len() as f64;
     let (mut over, mut under) = (0_i64, 0_i64);
     let mut steps: Vec<(f64, f64)> = Vec::new();
-    for chunk in events.chunk_by(|a, b| a.0.total_cmp(&b.0).is_eq()) {
+    #[expect(clippy::float_cmp, reason = "combine simultaneous events at either signed zero")]
+    for chunk in events.chunk_by(|a, b| a.0 == b.0) {
         for &(_, d, is_over) in chunk {
             if is_over {
                 over += i64::from(d);
@@ -503,10 +572,10 @@ fn murphy(x: &[f64], y: &[f64], alpha: f64) -> Murphy {
             }
         }
         #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
-        let value = ((1.0 - alpha) * over as f64 + alpha * under as f64) / n;
+        let value = (f64::from(10_000 - bp) * over as f64 + f64::from(bp) * under as f64) / (10_000. * n);
         steps.push((chunk[0].0, value));
     }
-    Murphy { level: alpha, steps }
+    Ok(Murphy { level: alpha, steps, observed: y.to_vec(), area })
 }
 
 impl fmt::Display for Reliability {

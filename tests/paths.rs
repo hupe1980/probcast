@@ -235,7 +235,7 @@ fn paths_and_scores_refuse() {
     let one_step = Paths::new(1, vec![1.0, 2.0]).unwrap();
     assert!(matches!(one_step.variogram_score(&[1.0], 0.5), Err(Error::TooFew { needed: 2, .. })));
     let huge = Paths::new(2, vec![-1e200, 1e200, 1e200, -1e200]).unwrap();
-    assert!(huge.energy_score(&[0.0, 0.0]).is_err());
+    assert!((huge.energy_score(&[0.0, 0.0]).unwrap() / 1e200 - 0.5_f64.sqrt()).abs() < 1e-14);
     assert!(huge.variogram_score(&[0.0, 0.0], 1.0).is_err());
 
     assert_eq!(paths.clone().clamped(2.0, 3.0).unwrap().values(), &[2.0, 2.0, 3.0, 3.0]);
@@ -243,4 +243,35 @@ fn paths_and_scores_refuse() {
     assert!(paths.clone().clamped(f64::NAN, 2.0).is_err());
     assert!(paths.clone().clamped(0.0, f64::NAN).is_err());
     assert!(paths.clamped(f64::INFINITY, f64::INFINITY).is_err());
+}
+
+#[test]
+fn energy_across_units() {
+    for exponent in -300..=300 {
+        let s = 10_f64.powi(exponent);
+        let paths = Paths::new(2, [3. * s, 4. * s].repeat(2)).unwrap();
+        let es = paths.energy_score(&[0., 0.]).unwrap();
+        assert!((es / (5. * s) - 1.).abs() < 1e-12, "{exponent}: {es}");
+    }
+    let tiny = f64::from_bits(1);
+    let paths = Paths::new(1, vec![tiny, tiny]).unwrap();
+    assert_eq!(paths.energy_score(&[0.]).unwrap(), tiny);
+    let huge = Paths::new(1, vec![f64::MAX; 2]).unwrap();
+    assert!(matches!(huge.energy_score(&[-f64::MAX]), Err(Error::Arithmetic { .. })));
+}
+
+#[test]
+fn variogram_range() {
+    let repeated = Paths::new(2, [0., 1e200].repeat(10)).unwrap();
+    assert_eq!(repeated.variogram_score(&[0., 1e200], 0.5).unwrap(), 0.);
+    for n in 1..=13 {
+        let paths = Paths::new(n, vec![2.; 2 * n]).unwrap();
+        assert!((paths.energy_score(&vec![0.; n]).unwrap() - 2. * (n as f64).sqrt()).abs() < 1e-12);
+    }
+    let paths = Paths::new(2, [0., 1e-200].repeat(2)).unwrap();
+    for p in [1., 2., 1e300] {
+        assert!(matches!(paths.variogram_score(&[0., 0.], p), Err(Error::Arithmetic { .. })));
+    }
+    assert_eq!(paths.variogram_score(&[0., 1e-200], 1.).unwrap(), 0.);
+    assert!((paths.variogram_score(&[0., 0.], 0.5).unwrap() / 2e-200 - 1.).abs() < 1e-12);
 }

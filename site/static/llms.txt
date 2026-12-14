@@ -1,6 +1,8 @@
 # probcast
 
-> Probabilistic energy forecasting in Rust and Python (MIT OR Apache-2.0). Quantile forecasts for load, PV, wind and prices on a delivery day's grid in any time zone; proper scores (pinball loss, weighted interval score with dispersion/overprediction/underprediction, interval scores, coverage with Wilson bands, MAE/RMSE/bias); baselines (naive-day, naive-week, blend, climatology); backtests without look-ahead, with separate issue times for day-ahead prices and metered series, that replay archived vendor forecasts as they stood; conformal quantiles for any point forecast; median ensemble; sampled paths (scenarios) from quantile forecasts with a Gaussian copula, judged by the energy score and the variogram score; CORP reliability diagrams and the MCB/DSC/UNC decomposition; Murphy diagrams; conformal recalibration (CQR) with a finite-sample coverage guarantee; quantile tracking that follows drift; model comparison (relative scores on shared days with day-bootstrap intervals, pairwise relative skill, Bradley–Terry ratings, the model confidence set, Diebold–Mariano with HLN, Giacomini–White). Install: `cargo add probcast`, `pip install probcast`.
+> probcast evaluates probabilistic energy forecasts for demand, solar, wind and prices in Rust and Python. Score quantiles or sampled paths and compare models on shared observations.
+
+Install with `cargo add probcast` or `pip install probcast`. Use publication and receipt times to replay delayed inputs.
 
 ## Docs
 
@@ -9,9 +11,12 @@
 - [Diagnostics](https://hupe1980.github.io/probcast/docs/diagnostics/): reliability, decomposition, Murphy diagrams, conformal recalibration, quantile tracking
 - [Baselines](https://hupe1980.github.io/probcast/docs/baselines/): baselines, issue times, archived vendor forecasts, ensembles, conformal quantiles for your point forecast
 - [Paths](https://hupe1980.github.io/probcast/docs/paths/): scenarios from quantile forecasts, energy and variogram scores, clock-change days
-- [Comparison](https://hupe1980.github.io/probcast/docs/comparison/): boards and every ranking column, the model confidence set, DM and GW tests
+- [Comparison](https://hupe1980.github.io/probcast/docs/comparison/): boards and every ranking column, the model confidence set, DM and GW tests, stress tests with degraded inputs
 - [EnergyBench](https://hupe1980.github.io/probcast/docs/energybench/): public day-ahead forecasts scored: relative WIS, coverage, reliability, recalibration, paths
-- [Python](https://hupe1980.github.io/probcast/docs/python/): the Python API
+- [Python](https://hupe1980.github.io/probcast/docs/python/): the Python API and timestamped long-column import
+- [Performance](https://hupe1980.github.io/probcast/docs/performance/): release benchmarks and comparison protocol
+- [Annual comparison](https://hupe1980.github.io/probcast/docs/season/) with checked hourly history, metered and price baselines
+- [Offshore wind replay](https://hupe1980.github.io/probcast/docs/wind/) with publication times, revisions and simulated receipt delays
 
 ## Links
 
@@ -19,3 +24,4 @@
 - [crates.io](https://crates.io/crates/probcast)
 - [PyPI](https://pypi.org/project/probcast/)
 - [Source](https://github.com/hupe1980/probcast)
+- [Software citation](https://github.com/hupe1980/probcast/blob/main/CITATION.cff)

@@ -1,9 +1,9 @@
 [package]
 name = "probcast"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Probabilistic energy forecasting: quantile forecasts and sampled paths for load, PV, wind and prices, proper scores, baselines, conformal calibration and model comparison"
+description = "Evaluate probabilistic energy forecasts in Rust with quantile and scenario scores, calibration diagnostics and time-aware backtests"
 documentation = "https://docs.rs/probcast"
 homepage = "https://hupe1980.github.io/probcast/"
 repository = "https://github.com/hupe1980/probcast"
@@ -11,7 +11,7 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 keywords = ["forecasting", "energy", "probabilistic", "quantile", "time-series"]
 categories = ["science", "mathematics", "algorithms"]
-include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+include = ["/src", "/CITATION.cff", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [dependencies]
 jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }

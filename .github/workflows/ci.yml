@@ -111,6 +111,10 @@ jobs:
           VIRTUAL_ENV=.venv .venv/bin/maturin develop --locked --release
           .venv/bin/pytest -q tests
           .venv/bin/python -m doctest src/probcast/__init__.py
+      - name: Benchmark output checks
+        run: |
+          python/.venv/bin/python -m pytest -q tests/bench_report.py tests/season_replay.py tests/wind_replay.py
+          python/.venv/bin/python tools/bench.py --smoke
 
   # Licences, advisories, sources (deny.toml; python/deny.toml for the extension).
   deny:

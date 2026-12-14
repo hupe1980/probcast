@@ -12,7 +12,7 @@ outcome and score under CC BY 4.0. This script checks probcast's scores against 
 and adds what EnergyBench does not report: intervals on the relative WIS, reliability,
 recalibration and paths.
 
-    uv run tools/energybench.py [folder]     # the folder keeps the download (about 105 MB)
+    uv run --reinstall-package probcast tools/energybench.py [folder]     # the folder keeps the download (about 105 MB)
 """
 
 import hashlib
@@ -57,8 +57,12 @@ seo_title = "EnergyBench forecasts scored: WIS and coverage"
 forecast and outcome. This page scores them with probcast: delivery days {first} to {last}, six
 zones, {models} models.
 
-**The scores agree.** On all {agree} forecast days where both scored the same intervals, probcast's
-WIS and 80 % coverage equal EnergyBench's published values.
+**The scores agree.** On {agree} forecast days with matching counts, WIS agrees within a
+relative tolerance of 1e-9 and 80 % coverage within an absolute tolerance of 1e-9.
+
+Of {total:,} complete forecast days, {missing:,} lacked published WIS and {different:,} had
+a different observation count. We verify the delivery grid and refuse crossed quantiles.
+Matching counts alone cannot certify which slots the publisher used.
 
 ## Models
 
@@ -91,7 +95,7 @@ Below 1 is better. {paths}
 ## Reproduce it
 
 ```bash
-uv run tools/energybench.py
+uv run --reinstall-package probcast tools/energybench.py
 ```
 
 The [script](https://github.com/hupe1980/probcast/blob/main/tools/energybench.py) reads revision
@@ -123,14 +127,20 @@ def days(frames: dict[str, pd.DataFrame]) -> pd.DataFrame:
     scores = pd.concat([frames["scores/backtest"], frames["scores/live"]]).drop_duplicates(key, keep="last")
     merged = forecasts.merge(frames["actuals/actuals"], on=["zone", "target", "delivery_utc"], how="left")
     merged = merged.sort_values([*key, "delivery_utc"])
+    grids = {}
     rows = []
     for (issued, model, zone, target), g in merged.groupby(key):
         day = date.fromisoformat(issued) + timedelta(days=1)
         y = g["value"].to_numpy()
         if len(y) == len(pc.day_slots(day)) and np.isfinite(y).all():
+            if day not in grids:
+                start = pd.Timestamp(day, tz="Europe/Berlin").tz_convert("UTC").tz_localize(None)
+                grids[day] = pd.date_range(start, periods=len(y), freq="15min")
+            if not np.array_equal(g["delivery_utc"].to_numpy(), grids[day].to_numpy()):
+                raise ValueError(f"{day} {model} {zone} {target}: wrong delivery grid")
             q = g[QUANTILES].to_numpy()
-            rows.append((issued, model, zone, target, day, np.sort(q, axis=1), y, (np.diff(q) < 0).any()))
-    table = pd.DataFrame(rows, columns=[*key, "day", "q", "y", "crossed"])
+            rows.append((issued, model, zone, target, day, q, y))
+    table = pd.DataFrame(rows, columns=[*key, "day", "q", "y"])
     table["scores"] = [pc.score(q, y) for q, y in zip(table["q"], table["y"])]
     return table.merge(scores[[*key, "wis", "cover", "n"]], on=key, how="left")
 
@@ -141,10 +151,12 @@ def percent(x: float) -> str:
 
 def check(table: pd.DataFrame) -> str:
     """probcast's WIS and coverage against EnergyBench's, where both scored the same intervals."""
-    same = table[table["wis"].notna() & (table["n"] == table["y"].map(len)) & ~table["crossed"]]
+    same = table[table["wis"].notna() & (table["n"] == table["y"].map(len))]
     wis = np.array([s.wis for s in same["scores"]])
     cover = np.array([s.intervals[0]["coverage"] for s in same["scores"]])
-    apart = np.abs(wis / same["wis"] - 1) > 1e-9
+    if same.empty or not np.isfinite(same[["wis","cover"]].to_numpy()).all():
+        raise ValueError("missing or nonfinite published scores")
+    apart = ~np.isclose(wis, same["wis"], rtol=1e-9, atol=0.)
     apart |= np.abs(cover - same["cover"]) > 1e-9
     if apart.any():
         print(same[apart].assign(mine=wis[apart])[["issue_date", "model", "zone", "target", "wis", "mine"]])
@@ -158,7 +170,7 @@ def ranking(table: pd.DataFrame) -> str:
         rows = table[table["target"] == target]
         board = pc.Board(reference=REFERENCE)
         for r in rows.itertuples():
-            board.add(r.zone, r.model, r.day, r.scores)
+            board.add(r.zone, r.model, r.day, r.q, r.y)
         ranked = board.rank("wis")
         shown = [r for i, r in enumerate(ranked.rows) if i < TOP or r["model"] == REFERENCE]
         out.append(f"### {target.capitalize()}\n")
@@ -174,7 +186,11 @@ def ranking(table: pd.DataFrame) -> str:
                 rel = pc.reliability(np.vstack(zone["q"].tolist()), np.concatenate(zone["y"].tolist()))
                 parts.append((rel.miscalibration / rel.uncertainty, rel.discrimination / rel.uncertainty))
             mcb, dsc = np.mean(parts, axis=0)
-            interval = f"{r['relative']:.3f} ({r['relative_low']:.3f}–{r['relative_high']:.3f})"
+            interval = "unavailable" if r["relative"] is None else f"{r['relative']:.3f}"
+            if r["relative_low"] is not None:
+                interval += f" ({r['relative_low']:.3f}–{r['relative_high']:.3f})"
+            elif r["relative"] is not None:
+                interval += f" ({r['valid_draws']}/{ranked.resamples} valid draws)"
             out.append(f"| `{r['model']}` | {interval} | {percent(covered)} | {percent(mcb)} | {percent(dsc)} |")
         out.append("")
     return "\n".join(out)
@@ -271,6 +287,9 @@ def main() -> None:
     table = days(load(folder))
     page = PAGE.format(
         agree=check(table),
+        total=len(table),
+        missing=table["wis"].isna().sum(),
+        different=(table["wis"].notna() & (table["n"] != table["y"].map(len))).sum(),
         first=table["day"].min(),
         last=table["day"].max(),
         models=table["model"].nunique(),

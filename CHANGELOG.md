@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.5.0 (2026-12-14)
+
+### Breaking changes
+
+- Pass forecasts and observations to `Board.add` in Python and `Board::add` in Rust.
+  Boards check levels, grids, ordered values and missing positions. Precomputed summaries
+  cannot establish that two models faced the same observations.
+- In Rust use `board.rank(metric)?`, `stress.report(metric)?` and `a.dominates(&b)?`.
+  Estimate endpoints are optional when bootstrap draws are undefined.
+- Python timestamps require timezone-aware whole seconds. Use explicit NaN for
+  missing observations. Masked arrays and nonexistent local times are rejected.
+- Python backtests default to the baselines for their cutoff. Pass `pc.PRICE_BASELINES`
+  for the original four or `pc.BASELINES` for all five. Rust matches must handle
+  `Baseline::NaiveTwoDay`.
+
+### Added
+
+- Replay delayed readings, corrections and withdrawals with `Publications`.
+  Record vendor receipt times and inspect `selected_version`. Python adds
+  `archives_from_columns`, `history_from_columns` and `Board.get`.
+- Stress-test late data, missing hours and unavailable covariates with `Stress`.
+  Compare each model against itself on paired days.
+- Audit exclusions per series, estimate circular block intervals with `relative_intervals`
+  and locate Murphy diagram differences with `first_violation`.
+- Add checked load, price and offshore wind replays, performance benchmarks and citation metadata.
+
+### Fixed
+
+- Scale RMSE to avoid intermediate overflow and underflow. Report numerical range
+  errors in path scores, diagnostics and residuals. Treat both signs of zero alike.
+- Reject reversed calendars, oversized panels, incorrect forecast shapes and mismatched
+  levels. Handle subsecond lookups before the first reading and both repeated autumn hours.
+
 ## 0.4.0 (2026-12-11)
 
 Backtests that know when a forecast was issued.

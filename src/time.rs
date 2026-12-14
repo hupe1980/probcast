@@ -72,8 +72,11 @@ impl Day {
     /// Every day from `first` to `last`, inclusive.
     ///
     /// # Errors
-    /// As [`Day::new`]; [`Error::TooLarge`] beyond 100 000 days.
+    /// As [`Day::new`], [`Error::Time`] for reversed dates and [`Error::TooLarge`] beyond 100 000 days.
     pub fn range(first: Date, last: Date, tz: &TimeZone, step_minutes: u16) -> Result<Vec<Self>> {
+        if last < first {
+            return Err(Error::Time { reason: format!("last day {last} precedes first day {first}") });
+        }
         let span = last.since(first).map_err(Error::from)?.get_days();
         let n = usize::try_from(i64::from(span) + 1).unwrap_or(0);
         if n > MAX_DAYS {
@@ -275,6 +278,41 @@ impl<'a> Series<'a> {
         Ok(Self { start, step: step_minutes, values })
     }
 
+    /// Validate a timestamp column before borrowing the corresponding observations.
+    ///
+    /// The first instant anchors the grid. A skipped local hour or a repeated one is fine
+    /// when the elapsed time between starts is constant. Keep a missing reading as NaN.
+    /// No timestamps are retained and no rows are inserted.
+    ///
+    /// # Errors
+    /// As [`Series::new`], plus empty or unequal columns and any unexpected start.
+    pub fn from_timestamps(starts: &[Timestamp], step_minutes: u16, values: &'a [f64]) -> Result<Self> {
+        if starts.len() != values.len() {
+            return Err(Error::Length {
+                what: "history timestamps",
+                expected: values.len(),
+                found: starts.len(),
+            });
+        }
+        let &first = starts.first().ok_or(Error::Empty { what: "history timestamps" })?;
+        let series = Self::new(first, step_minutes, values)?;
+        let step = SignedDuration::from_secs(i64::from(step_minutes) * 60);
+        for (i, pair) in starts.windows(2).enumerate() {
+            let expected = pair[0].checked_add(step)?;
+            if pair[1] != expected {
+                return Err(Error::Time {
+                    reason: format!("history row {}: expected {expected}, found {}", i + 1, pair[1]),
+                });
+            }
+        }
+        Ok(series)
+    }
+
+    /// The same grid with other values, already checked by the caller (as long as `values`).
+    pub(crate) const fn with_values<'b>(&self, values: &'b [f64]) -> Series<'b> {
+        Series { start: self.start, step: self.step, values }
+    }
+
     /// The value of the interval containing `t`, if it is observed.
     #[must_use]
     pub fn at(&self, t: Timestamp) -> Option<f64> {
@@ -452,11 +490,11 @@ impl<'a> Series<'a> {
         self.values
     }
 
-    fn index(&self, t: Timestamp) -> Option<usize> {
-        let secs = t.duration_since(self.start).as_secs();
-        if secs < 0 {
+    pub(crate) fn index(&self, t: Timestamp) -> Option<usize> {
+        if t < self.start {
             return None;
         }
+        let secs = t.duration_since(self.start).as_secs();
         usize::try_from(secs / (i64::from(self.step) * 60)).ok()
     }
 }

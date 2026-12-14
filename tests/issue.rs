@@ -128,3 +128,61 @@ fn an_archive_refuses_what_does_not_fit() {
     let e = a.forecast(&Task::prices(history, &hourly, &levels, at(&spring, 11))).unwrap_err();
     assert!(matches!(e, Error::NoForecast { .. }), "{e}");
 }
+
+#[test]
+fn two_calendar_days() {
+    for d in [date(2019, 4, 1), date(2019, 10, 28)] {
+        let day = Day::berlin(d).unwrap();
+        let past = day.previous().unwrap().previous().unwrap();
+        let (start, mut values) = history(&day);
+        let i = usize::try_from(past.start().duration_since(start).as_mins() / 15).unwrap();
+        let h = Series::new(start, 15, &values).unwrap();
+        let b = Baseline::NaiveTwoDay;
+        assert_eq!(b.point(h, &day), values[i..i + 96]);
+        values[i] = f64::NAN;
+        let h = Series::new(start, 15, &values).unwrap();
+        let levels = Levels::deciles();
+        let task = Cutoff::Metered(11, 30).task(h, &day, &levels).unwrap();
+        assert!(matches!(b.forecast(&task), Err(Error::NoForecast { .. })));
+    }
+}
+
+#[test]
+fn received_version() {
+    let d = Day::berlin(date(2026, 10, 25)).unwrap();
+    let mut a = Archive::new("vendor");
+    let early = at(&d, 10);
+    let late = at(&d, 11);
+    let arrival = late + SignedDuration::from_secs(1860);
+    a.add_received(&d, late, arrival, flat(&d, 90.)).unwrap();
+    a.add_received(&d, early, early + SignedDuration::from_secs(120), flat(&d, 10.)).unwrap();
+    a.add_received(&d, at(&d, 9), arrival, flat(&d, 3.)).unwrap();
+    let levels = Levels::deciles();
+    let series = Series::new(d.start(), 15, &[1.; 100]).unwrap();
+    for (cut, issued, value) in [(arrival - SignedDuration::from_secs(1), early, 10.), (arrival, late, 90.)] {
+        let task = Task::prices(series, &d, &levels, cut);
+        assert_eq!(a.selected_version(&d, cut).unwrap().issued_at, issued);
+        assert_eq!(a.forecast(&task).unwrap(), flat(&d, value));
+        assert_eq!(Ensemble::new(vec![&a, &a]).forecast(&task).unwrap(), flat(&d, value));
+    }
+    assert_eq!(a.selected_version(&d, arrival).unwrap().received_at, arrival);
+    a.add(&d, at(&d, 12), Quantiles::new(Levels::new(&[0.5]).unwrap(), vec![1.; d.len()]).unwrap()).unwrap();
+    assert!(matches!(
+        a.forecast(&Task::prices(series, &d, &levels, Timestamp::MAX)),
+        Err(Error::LevelsDiffer { .. })
+    ));
+}
+
+#[test]
+fn receipt_refusals() {
+    let d = Day::berlin(date(2026, 6, 10)).unwrap();
+    let mut a = Archive::new("vendor");
+    let issue = at(&d, 10);
+    a.add_received(&d, issue, Timestamp::MAX, flat(&d, 1.)).unwrap();
+    let before = a.clone();
+    assert!(a.add_received(&d, at(&d, 11), issue, flat(&d, 2.)).is_err());
+    assert!(a.add(&d, issue, flat(&d, 2.)).is_err());
+    assert_eq!(a, before);
+    assert!(a.selected_version(&d, issue).unwrap_err().to_string().contains("no version received"));
+    assert!(a.selected_version(&d, Timestamp::MIN).unwrap_err().to_string().contains("no version issued"));
+}

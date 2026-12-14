@@ -151,8 +151,7 @@ impl Paths {
     ///
     /// # Errors
     /// [`Error::Length`] unless `observed` has one value per step, [`Error::NotFinite`] for a
-    /// missing or infinite one, [`Error::Argument`] when the values are so large that the score
-    /// overflows.
+    /// missing or infinite one, [`Error::Arithmetic`] for a numeric range failure.
     pub fn energy_score(&self, observed: &[f64]) -> Result<f64> {
         self.check_observed(observed)?;
         #[expect(clippy::cast_precision_loss, reason = "at most MAX_PATHS")]
@@ -164,7 +163,11 @@ impl Paths {
             .enumerate()
             .map(|(i, a)| self.iter().skip(i + 1).map(|b| distance(a, b)).sum::<f64>())
             .sum();
-        finite_score("the energy score", error / m - spread / (m * m))
+        let score = error / m - spread / (m * m);
+        if !score.is_finite() || (error > 0. && score <= 0.) || (spread > 0. && spread / (m * m) == 0.) {
+            return Err(Error::Arithmetic { metric: "energy score", stage: "distance reduction", row: None });
+        }
+        Ok(score)
     }
 
     /// The variogram score of order `p` against `observed`, one value per step; lower is better.
@@ -200,35 +203,51 @@ impl Paths {
                 found: self.steps,
             });
         }
-        // `powf` is correct for every p; √ is exact and several times faster for the usual one.
+        // The usual square root cannot underflow for a positive input.
         #[expect(clippy::float_cmp, reason = "0.5 is exact")]
-        let score = if p == 0.5 {
+        if p == 0.5 {
             self.variogram(observed, f64::sqrt)
         } else {
-            self.variogram(observed, |d| d.powf(p))
-        };
-        finite_score("the variogram score", score)
+            self.variogram(observed, |d| {
+                let v = d.powf(p);
+                if (d > 0. && v == 0.) || !d.is_finite() { f64::NAN } else { v }
+            })
+        }
     }
 
-    fn variogram(&self, observed: &[f64], power: impl Fn(f64) -> f64) -> f64 {
+    fn variogram(&self, observed: &[f64], power: impl Fn(f64) -> f64) -> Result<f64> {
         #[expect(clippy::cast_precision_loss, reason = "at most MAX_PATHS")]
         let m = self.len() as f64;
         let mut total = 0.0;
-        let mut expected = vec![0.0; self.steps];
+        let mut target = vec![0.0; self.steps];
+        let mut deviations = vec![0.0; self.steps];
         for i in 0..self.steps {
-            let expected = &mut expected[i + 1..];
-            expected.fill(0.0);
+            // Centre before summation so identical increments cancel exactly.
+            let target = &mut target[i + 1..];
+            let deviations = &mut deviations[i + 1..];
+            deviations.fill(0.0);
+            for (t, y) in target.iter_mut().zip(&observed[i + 1..]) {
+                *t = power((observed[i] - y).abs());
+            }
             for path in self {
-                for (sum, x) in expected.iter_mut().zip(&path[i + 1..]) {
-                    *sum += power((path[i] - x).abs());
+                for ((sum, t), x) in deviations.iter_mut().zip(target.iter()).zip(&path[i + 1..]) {
+                    *sum += power((path[i] - x).abs()) - t;
                 }
             }
-            for (sum, y) in expected.iter().zip(&observed[i + 1..]) {
-                let d = power((observed[i] - y).abs()) - sum / m;
-                total += 2.0 * d * d;
+            for &sum in deviations.iter() {
+                let d = sum / m;
+                let term = 2.0 * d * d;
+                total += term;
+                if !total.is_finite() || (term == 0. && sum != 0.) {
+                    return Err(Error::Arithmetic {
+                        metric: "variogram score",
+                        stage: "powered increments",
+                        row: Some(i),
+                    });
+                }
             }
         }
-        total
+        Ok(total)
     }
 
     fn check_observed(&self, observed: &[f64]) -> Result<()> {
@@ -267,14 +286,28 @@ pub(crate) fn check_paths(paths: usize) -> Result<()> {
     }
 }
 
+/// Euclidean distance with a scaled fallback (Anderson 2017, Algorithm 978, DLASSQ).
 fn distance(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt()
-}
-
-fn finite_score(what: &'static str, value: f64) -> Result<f64> {
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(Error::Argument { what, expected: "finite: the values are too large to score", value })
+    // Independent partial sums let the compiler vectorize the common case.
+    let mut lanes = [0.; 4];
+    let mut xs = a.chunks_exact(4);
+    let mut ys = b.chunks_exact(4);
+    for (x, y) in xs.by_ref().zip(ys.by_ref()) {
+        for j in 0..4 {
+            lanes[j] += (x[j] - y[j]).powi(2);
+        }
     }
+    let squared = xs
+        .remainder()
+        .iter()
+        .zip(ys.remainder())
+        .fold(lanes.iter().sum::<f64>(), |s, (x, y)| s + (x - y).powi(2));
+    if squared.is_normal() {
+        return squared.sqrt();
+    }
+    let mut norm = crate::score::Norm::default();
+    for (x, y) in a.iter().zip(b) {
+        norm.push((x - y).abs());
+    }
+    norm.length()
 }

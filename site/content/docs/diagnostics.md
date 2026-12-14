@@ -75,14 +75,22 @@ let levels = Levels::new(&[0.9])?;
 let observed = [3.0, 7.0, 5.0, 9.0];
 let sharp = Quantiles::from_rows(levels.clone(), [[3.5], [7.5], [5.5], [9.5]])?.murphy(&observed, 0.9)?;
 let flat = Quantiles::from_rows(levels, [[10.0]; 4])?.murphy(&observed, 0.9)?;
-assert!(sharp.dominates(&flat) && !flat.dominates(&sharp)); // better under every consistent score
+assert!(sharp.dominates(&flat)?);
+assert_eq!(flat.first_violation(&sharp)?, Some(3.5));
 # Ok::<(), probcast::Error>(())
 ```
 {% </rust> %}
 
-If one model's curve lies nowhere above the other's, it **dominates**: every user, whatever
-their costs, prefers it. Curves that cross mean the ranking depends on the scoring function, and
-the plot shows for which thresholds each model is better.
+At 3.5 the first sharp forecast stops incurring loss. The flat forecast still incurs
+loss, so this is the first threshold where it does worse. A result of `None` means the
+first curve is nowhere above the second. It can tie the second everywhere. If both
+directions have a violation, the preferred model depends on the scoring function.
+
+Each diagram retains one copy of the observations. Comparisons require equal quantile
+levels and identical outcomes in order. Align timestamps before construction, since
+equal values alone cannot establish time alignment. The comparison scans both curves
+once with constant extra space. The area uses the checked mean pinball loss. A range
+error in a loss or its reduction stops the calculation.
 
 ## Repairing miscalibration
 

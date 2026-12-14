@@ -83,7 +83,7 @@ when the forecast is issued, so no model sees more. `Cutoff::Prices` is for day-
 ## Rank models
 
 A [`Board`](https://docs.rs/probcast/latest/probcast/struct.Board.html) runs models over many
-days, or takes scores computed elsewhere, and ranks them against naive-week:
+days, or scores forecasts made elsewhere, and ranks them against naive-week:
 
 {% <rust> %}
 ```rust
@@ -92,14 +92,14 @@ use probcast::{Baseline, Board, Cutoff, Day, Ensemble, Forecaster, Levels, Metri
 
 let days = Day::range(date(2026, 9, 1), date(2026, 10, 30), &TimeZone::get("Europe/Berlin")?, 15)?;
 # let start = days[0].start() - SignedDuration::from_hours(24 * 30);
-# let prices: Vec<f64> = (0..96 * 90).map(|i| 80.0 + f64::from(i % 96) * 0.4 + 9.0 * (f64::from(i) * 0.37).sin()).collect();
+# let prices: Vec<f64> = (0..96 * 90 + 4).map(|i| 80.0 + f64::from(i % 96) * 0.4 + 9.0 * (f64::from(i) * 0.37).sin()).collect();
 # let history = Series::new(start, 15, &prices)?;
 let ensemble = Ensemble::new(vec![&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Climatology]);
 let models: [&dyn Forecaster; 5] =
     [&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Blend, &Baseline::Climatology, &ensemble];
 let mut board = Board::new();
 board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::Prices(11, 30))?;
-println!("{}", board.rank(Metric::Wis));
+println!("{}", board.rank(Metric::Wis)?);
 # Ok::<(), probcast::Error>(())
 ```
 {% </rust> %}
@@ -109,18 +109,18 @@ On the synthetic prices of
 
 ```text
 Ranking by WIS against naive-week · 1 series · 60 days · 200 day resamples
-  model        days failed        mean  relative (95 %)      skill   rating (95 %)       calib.       p     MCS
-  naive-week     60      0      6.6349  1.000 (1.000–1.000)   1.000  956 (890–1018)        0.007       —   1.000
-  blend          60      0      6.9632  1.049 (0.979–1.123)   1.049  1261 (1193–1345)      0.008   0.236   0.220
-  ensemble       60      0      7.2359  1.091 (1.001–1.202)   1.091  1114 (1085–1146)      0.019   0.096   0.165
-  climatology    60      0      8.5304  1.286 (1.141–1.436)   1.286  962 (890–1022)        0.014   0.000   0.000
-  naive-day      60      0     10.3093  1.554 (1.350–1.788)   1.554  707 (645–753)         0.007   0.000   0.000
+  model        days failed paired slots        mean  relative (95 %)      skill   rating (95 %)       calib.       p     MCS
+  naive-week     60      0     60  5764      6.6345  1.000 (1.000–1.000)   1.000  956 (890–1018)        0.007       —   1.000
+  blend          60      0     60  5764      6.9616  1.049 (0.979–1.123)   1.049  1261 (1193–1345)      0.008   0.239   0.220
+  ensemble       60      0     60  5764      7.2351  1.091 (1.001–1.202)   1.091  1114 (1085–1146)      0.019   0.097   0.165
+  climatology    60      0     60  5764      8.5340  1.286 (1.142–1.437)   1.286  962 (890–1022)        0.014   0.000   0.000
+  naive-day      60      0     60  5764     10.3065  1.553 (1.350–1.787)   1.553  707 (645–753)         0.007   0.000   0.000
   90 % model confidence set (MCS p ≥ 0.10): naive-week, blend, ensemble
 ```
 
-A model beats the reference when its relative score and the whole interval are below 1. Here
-none does: blend wins the most days (highest rating) but loses more on its bad ones, and the
-model confidence set keeps naive-week, blend and the ensemble: 60 days cannot tell them apart. The
+The 60 days include the autumn clock change, so the comparison uses 5,764 quarter-hours.
+Blend wins more often but loses more on bad days. Its interval includes 1, and the
+90% model confidence set retains naive-week, blend and the ensemble. The
 [comparison guide](@/docs/comparison.md) explains every column.
 
 ## Your own model

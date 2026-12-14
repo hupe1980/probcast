@@ -67,8 +67,7 @@ pub trait Forecaster {
     fn forecast(&self, task: &Task<'_>) -> Result<Quantiles>;
 }
 
-/// A built-in baseline. Each needs nothing but the series' own history, so one is always there to
-/// compare against.
+/// A built-in baseline using only the series' own history.
 ///
 /// The naive baselines' quantiles are the point forecast plus the empirical quantiles (type 7,
 /// Hyndman & Fan 1996) of its own errors over the previous [`WINDOW_DAYS`] days, per local hour,
@@ -88,23 +87,34 @@ pub trait Forecaster {
 pub enum Baseline {
     /// The value at the same local time one day earlier.
     NaiveDay,
-    /// … one week earlier: the reference of every relative score.
+    /// The same local time one week earlier. The default reference for comparisons.
     NaiveWeek,
-    /// The mean of the two.
+    /// The mean of the one-day and one-week forecasts.
     Blend,
     /// The empirical quantiles of the same local time over the previous 28 days.
     Climatology,
+    /// Same local time two civil days earlier. Seasonal naive (Hyndman & Athanasopoulos
+    /// 2021, §5.2) with a two-day period chosen for day-ahead metered data.
+    NaiveTwoDay,
 }
 
 impl Baseline {
-    /// Every baseline.
-    pub const ALL: [Self; 4] = [Self::NaiveDay, Self::NaiveWeek, Self::Blend, Self::Climatology];
+    /// Models for prices known through the end of the issue day.
+    pub const PRICES: [Self; 4] = [Self::NaiveDay, Self::NaiveWeek, Self::Blend, Self::Climatology];
+
+    /// Models that can forecast a full delivery day without the issue day's afternoon.
+    pub const METERED: [Self; 3] = [Self::NaiveTwoDay, Self::NaiveWeek, Self::Climatology];
+
+    /// Every baseline, including those that require the full previous day.
+    pub const ALL: [Self; 5] =
+        [Self::NaiveDay, Self::NaiveWeek, Self::Blend, Self::Climatology, Self::NaiveTwoDay];
 
     /// Its name.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::NaiveDay => "naive-day",
+            Self::NaiveTwoDay => "naive-two-day",
             Self::NaiveWeek => "naive-week",
             Self::Blend => "blend",
             Self::Climatology => "climatology",
@@ -133,6 +143,7 @@ impl Baseline {
         let lagged = |days| history.lagged(day, days);
         match self {
             Self::NaiveDay => lagged(1),
+            Self::NaiveTwoDay => lagged(2),
             Self::NaiveWeek => lagged(7),
             Self::Blend => lagged(1).into_iter().zip(lagged(7)).map(|(a, b)| f64::midpoint(a, b)).collect(),
             Self::Climatology => recent(&history, day)
@@ -228,7 +239,7 @@ impl FromStr for Baseline {
         Self::ALL.into_iter().find(|b| b.name() == s).ok_or_else(|| Error::UnknownName {
             what: "baseline",
             name: s.to_owned(),
-            known: "naive-day, naive-week, blend, climatology",
+            known: "naive-day, naive-week, blend, climatology, naive-two-day",
         })
     }
 }

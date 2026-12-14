@@ -7,9 +7,11 @@ weight = 20
 seo_title = "Pinball loss, WIS and coverage explained"
 +++
 
-`Quantiles::score(&observed)` computes every score in one pass. Each is the average over cases
-(rows) of the definition below, computed exactly as its paper states, or the input is refused
-with the reason.
+`Quantiles::score(&observed)` computes every score in one pass. Rows must align with observations. RMSE uses scaled sums of squares so a single
+error of 1e200 or 1e-200 retains its magnitude. An unsafe arithmetic operation returns
+`Error::Arithmetic` in Rust and `ValueError` in Python. A daily RMSE can be representable
+even when the squared total required by a ranking is outside range. Use consistent units
+across a series.
 
 ## Pinball loss, per level
 
@@ -26,10 +28,9 @@ scoring rule for a single quantile: Gneiting & Raftery (2007), *JASA* 102(477), 
 
 ## Quantile coverage
 
-The share of outcomes at or below each quantile; a calibrated 0.9 quantile covers 90 %. The
+The share of outcomes at or below each quantile. With continuous outcomes, a calibrated 0.9 quantile covers 90 %. The
 table shows a 95 % Wilson score interval (Wilson 1927) around each share and marks a level
-whose nominal value falls outside it with `←`: with this many cases, the forecast is
-miscalibrated at that level. `quantile_coverage_band(i)` returns the band.
+whose nominal value falls outside it with `←`. This is a diagnostic under a binomial model. Serial dependence and ties, such as solar output at night, affect its interpretation. `quantile_coverage_band(i)` returns the band.
 
 ## Weighted interval score (WIS)
 

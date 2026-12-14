@@ -129,3 +129,12 @@ fn giacomini_white_refusals() {
     assert!(matches!(giacomini_white(&[1.0, f64::NAN, 2.0, 3.0]), Err(Error::NotFinite { row: 1, .. })));
     assert!(matches!(giacomini_white(&[0.0; 10]), Err(Error::Argument { .. })));
 }
+
+#[test]
+fn extreme_differences_never_publish_nonfinite_statistics() {
+    for scale in [1e-200, 1e200, f64::MAX] {
+        let d = [scale, -scale, scale, 0.];
+        assert!(diebold_mariano(&d, 1).is_err());
+        assert!(giacomini_white(&d).is_err());
+    }
+}

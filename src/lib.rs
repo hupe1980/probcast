@@ -3,6 +3,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod board;
+mod comparison;
+pub use comparison::{Audit, Comparison, ComparisonRow};
 mod copula;
 mod diagnostics;
 mod dm;
@@ -10,9 +12,11 @@ mod error;
 mod forecaster;
 mod levels;
 mod paths;
+mod publications;
 mod quantiles;
 mod score;
 mod stats;
+mod stress;
 mod task;
 mod time;
 
@@ -24,9 +28,11 @@ pub use error::{Error, Result};
 pub use forecaster::{Baseline, Ensemble, Forecaster, WINDOW_DAYS, conformal, median_ensemble};
 pub use levels::{CentralInterval, Levels};
 pub use paths::{MAX_PATHS, MAX_STEPS, Paths};
+pub use publications::{Publications, Reading};
 pub use quantiles::Quantiles;
 pub use score::{IntervalScores, PointErrors, Scores, Wis, interval_score, pinball};
-pub use task::{Archive, Cutoff, Task};
+pub use stress::{Degradation, Stress, StressReport, StressRow};
+pub use task::{Archive, Cutoff, ForecastVersion, Task};
 pub use time::{Day, Series};
 
 /// The guides' Rust examples, compiled and run as doctests so they cannot drift.
@@ -40,6 +46,8 @@ mod guides {
     struct Baselines;
     #[doc = include_str!("../site/content/docs/paths.md")]
     struct Paths;
+    #[doc = include_str!("../site/content/docs/comparison.md")]
+    struct Comparison;
 }
 
 /// The date-time library probcast's days and series are built on, re-exported so callers use
