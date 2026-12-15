@@ -9,7 +9,14 @@ pub(crate) fn quantile_sorted(xs: &[f64], level: f64) -> f64 {
     let lo = pos.floor() as usize;
     let hi = (lo + 1).min(xs.len() - 1);
     let (a, b) = (xs[lo], xs[hi]);
-    a + (b - a) * (pos - pos.floor())
+    let fraction = pos.fract();
+    let delta = b - a;
+    if delta.is_finite() {
+        a + delta * fraction
+    } else {
+        // Opposite finite extremes can have an unrepresentable separation.
+        a * (1.0 - fraction) + b * fraction
+    }
 }
 
 /// The 95 % Wilson score interval for `k` successes in `n` trials (Wilson 1927, JASA 22(158),

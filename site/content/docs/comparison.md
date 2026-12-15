@@ -32,11 +32,19 @@ scores per (series, model, day) and ranks the models against a reference, naive-
 
 `board.rank(Metric::Wis)?` (or `Mae`, `Rmse`, `Pinball` or a daily peak metric) returns a
 [`Ranking`](https://docs.rs/probcast/latest/probcast/struct.Ranking.html); printing it gives
-the table, best first.
+the table in ascending order of relative loss. Undefined ratios come last.
+For multiple metrics on one board, use `summary()` for all but the last ranking
+to list failures once.
+
+`summary()` keeps failure counts and reasons for missing comparisons.
+`ranking.failures` holds each failed forecast. Peak tables show incomplete
+days once per series. They omit quantile calibration, which describes all
+scored observations and remains available in `row.calibration`.
+Multi-series tables omit the single-series columns `mean`, `p` and `MCS`.
 
 | Column | Meaning |
 |---|---|
-| `days`, `failed` | series-days with the requested metric, days the model could not forecast (the reasons are listed below the table) |
+| `days`, `failed` | series-days with the requested metric, days the model could not forecast (reasons in the full report) |
 | `paired`, `slots` | shared series-days and observed positions underlying the relative score |
 | `mean` | the metric's mean over the model's cases; shown only for one series, since raw scores in different units do not add |
 | `relative (95 %)` | the model's total of the metric divided by the reference's, on the days both were scored, per series; combined across series by geometric mean (EnergyBench §3.6; Lago et al. 2021 §5). Below 1 is better. RMSE takes the square root of the ratio of squared errors |
@@ -87,7 +95,9 @@ let q = Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?,
     median.map(|m| [m - 10., m, m + 10.]))?;
 let mut board = Board::new().with_reference("profile");
 board.add("feeder", "profile", &day, &q, &load)?;
+let wis = board.rank(Metric::Wis)?;
 let rank = board.rank(Metric::PeakTiming)?;
+print!("{}{rank}", wis.summary());
 let row = rank.row("profile").unwrap();
 assert_eq!(row.mean, Some(30.));
 let interval = row.coverage[0];
@@ -192,7 +202,7 @@ This sensitivity calculation leaves ratings, MCS and the hypothesis tests unchan
 
 ## Which models are the best?
 
-A ranking always has a first row, even when the data cannot separate the top models. The
+A first row alone cannot establish that the data separate the top models. The
 **model confidence set** is the set of models that could be the best: starting from all of
 them, it tests whether they perform equally and, while the test rejects, drops the model that
 is worst against another. probcast uses the range statistic over pairwise t-statistics of mean
@@ -276,7 +286,7 @@ let report = stress.report(Metric::Wis)?;
 println!("{report}");
 assert!((report.row("ridge").unwrap().width.unwrap() - 3.0).abs() < 1e-9); // three times as wide
 assert_eq!(report.row("naive-week").unwrap().change.unwrap().value, 1.0); // uses no weather
-println!("{}", stress.degraded().rank(Metric::Wis)?); // the best model without weather
+println!("{}", stress.degraded().rank(Metric::Wis)?); // rank models without weather
 # Ok::<(), probcast::Error>(())
 ```
 {% </rust> %}

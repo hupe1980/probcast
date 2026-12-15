@@ -1,9 +1,9 @@
 cff-version: 1.2.0
 message: "If you use probcast in research, please cite the software and record the version or commit you used."
 type: software
-version: "0.6.0"
+version: "0.7.0"
 date-released: 2026-12-15
-title: "probcast: probabilistic energy forecasting in Rust and Python"
+title: "probcast: probabilistic energy forecast evaluation in Rust and Python"
 abstract: >-
   Evaluate forecasts of electricity demand, solar and wind generation, and
   prices using quantiles and sampled paths. Compare models against baselines

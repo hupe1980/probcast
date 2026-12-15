@@ -14,8 +14,8 @@ cargo add probcast          # Rust 1.85 or newer
 pip install probcast        # Python 3.11 or newer: see the Python guide
 ```
 
-The only dependency is [jiff](https://docs.rs/jiff), re-exported as `probcast::jiff`, for
-dates, time zones and instants; the time-zone database is bundled.
+The Rust crate depends only on [jiff](https://docs.rs/jiff), re-exported as
+`probcast::jiff` with a bundled time-zone database.
 
 ## Score a forecast
 

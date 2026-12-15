@@ -184,7 +184,7 @@ impl Baseline {
 
     fn climatology(history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
         let recent = recent(&history, day, 1..=WINDOW_DAYS);
-        empirical(&recent, levels, |_, _| {
+        empirical(&recent, levels, MIN_DAYS, |_, _| {
             Self::Climatology.no_forecast(day, "an interval has fewer than 7 values in the previous 28 days")
         })
     }
@@ -194,22 +194,47 @@ impl Baseline {
     }
 }
 
-/// Empirical quantiles by local time and caller-defined day kind. Uses the last
+/// Empirical quantiles by local time and caller-defined day kind. Defaults to the last
 /// eight weeks so even one weekday can supply seven samples per slot after the
-/// cutoff. Type 7 quantiles (Hyndman & Fan 1996, §2, definition 7).
+/// cutoff. Type 7 quantiles (Hyndman & Fan 1996, §3, definition 7).
 ///
 /// ```
 /// use probcast::{CalendarClimatology, Forecaster};
 /// let calendar = CalendarClimatology::new(|d| u8::from(d.weekday().to_monday_zero_offset() >= 5));
+/// let calendar = calendar.with_window(35, 5)?;
 /// assert_eq!(calendar.name(), "calendar-climatology");
+/// # Ok::<(), probcast::Error>(())
 /// ```
 #[derive(Debug, Clone)]
-pub struct CalendarClimatology<F>(F);
+pub struct CalendarClimatology<F> {
+    kind: F,
+    window_days: i32,
+    min_samples: usize,
+}
 
 impl<F: Fn(Date) -> u8> CalendarClimatology<F> {
     /// Dates with equal return values share observations. Use local civil dates.
     pub fn new(kind: F) -> Self {
-        Self(kind)
+        Self { kind, window_days: 56, min_samples: MIN_DAYS }
+    }
+
+    /// Set the number of preceding civil days and required observations per slot
+    /// together. See [`CalendarClimatology`] for an example. The window is bounded
+    /// to one leap year and must contain at least `min_samples` days (at least one).
+    /// With a single observation all quantiles equal that value.
+    ///
+    /// # Errors
+    /// Returns [`Error::CalendarWindow`] unless `1 <= min_samples <= window_days <= 366`.
+    pub fn with_window(mut self, window_days: i32, min_samples: usize) -> Result<Self> {
+        if !(1..=366).contains(&window_days)
+            || min_samples == 0
+            || min_samples > usize::try_from(window_days).unwrap_or_default()
+        {
+            return Err(Error::CalendarWindow { window_days, min_samples });
+        }
+        self.window_days = window_days;
+        self.min_samples = min_samples;
+        Ok(self)
     }
 }
 
@@ -219,16 +244,19 @@ impl<F: Fn(Date) -> u8> Forecaster for CalendarClimatology<F> {
     }
     fn forecast(&self, task: &Task<'_>) -> Result<Quantiles> {
         let target = task.day.date();
-        let kind = (self.0)(target);
-        let lags = (1..=56)
-            .filter(|&n| target.checked_sub(jiff::Span::new().days(n)).is_ok_and(|d| (self.0)(d) == kind));
+        let kind = (self.kind)(target);
+        let Self { window_days, min_samples, .. } = *self;
+        let lags = (1..=window_days)
+            .filter(|&n| target.checked_sub(jiff::Span::new().days(n)).is_ok_and(|d| (self.kind)(d) == kind));
         let seen = recent(&task.history, task.day, lags);
-        empirical(&seen, task.levels, |slot, count| {
+        empirical(&seen, task.levels, min_samples, |slot, count| {
             Error::no_forecast(
                 self.name(),
                 task.day,
                 format!(
-                    "slot {slot} has {count} values, fewer than 7 for day kind {kind} in the previous 56 days"
+                    "slot {slot} has {count} {}, fewer than {min_samples} for day kind {kind} in the previous {window_days} {}",
+                    if count == 1 { "value" } else { "values" },
+                    if window_days == 1 { "day" } else { "days" }
                 ),
             )
         })
@@ -238,9 +266,10 @@ impl<F: Fn(Date) -> u8> Forecaster for CalendarClimatology<F> {
 fn empirical(
     recent: &[Vec<f64>],
     levels: &Levels,
+    min_samples: usize,
     insufficient: impl FnOnce(usize, usize) -> Error,
 ) -> Result<Quantiles> {
-    if let Some((slot, seen)) = recent.iter().enumerate().find(|(_, seen)| seen.len() < MIN_DAYS) {
+    if let Some((slot, seen)) = recent.iter().enumerate().find(|(_, seen)| seen.len() < min_samples) {
         return Err(insufficient(slot, seen.len()));
     }
     let values = recent.iter().flat_map(|seen| levels.iter().map(|l| quantile_sorted(seen, l))).collect();
@@ -250,7 +279,9 @@ fn empirical(
 /// For each interval of `day`, the values at its local time on the selected prior days,
 /// ascending.
 fn recent(history: &Series<'_>, day: &Day, lags: impl Iterator<Item = i32>) -> Vec<Vec<f64>> {
-    let mut seen = vec![Vec::with_capacity(WINDOW_DAYS as usize); day.len()];
+    // Reserve once per slot for fixed lags. A filtered calendar can match very few dates.
+    let capacity = lags.size_hint().0;
+    let mut seen: Vec<_> = (0..day.len()).map(|_| Vec::with_capacity(capacity)).collect();
     for days in lags {
         for (seen, v) in seen.iter_mut().zip(history.lagged(day, days)) {
             if !v.is_nan() {

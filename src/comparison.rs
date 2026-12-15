@@ -183,7 +183,7 @@ impl Board {
             for (&(i, a, b), scores) in pair.totals.iter().zip(&candidate) {
                 x.add(a * f64::from(w[i]));
                 y.add(b * f64::from(w[i]));
-                n += w[i] as usize * if metric.daily() { 1 } else { scores.cases };
+                n += w[i] as usize * if metric.is_peak() { 1 } else { scores.cases };
             }
             if n == 0 {
                 return Ok(None);
@@ -265,7 +265,8 @@ impl<'a> Panel<'a> {
             let Some(y) = truth.days.get(&day) else { continue };
             let a = left.next_if(|(d, _)| *d == day).map(|(_, s)| s);
             let b = right.next_if(|(d, _)| *d == day).map(|(_, s)| s);
-            if self.metric.daily() && a.or(b).map_or_else(|| y.iter().any(|v| v.is_nan()), |s| s.missing > 0)
+            if self.metric.is_peak()
+                && a.or(b).map_or_else(|| y.iter().any(|v| v.is_nan()), |s| s.missing > 0)
             {
                 if y.iter().all(|v| v.is_nan()) {
                     audit.missing_truth += 1;

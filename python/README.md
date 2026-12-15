@@ -1,7 +1,7 @@
 # probcast
 
-Score and backtest probabilistic forecasts for electricity demand, solar, wind and prices.
-Pass NumPy arrays to the [Rust scoring engine](https://crates.io/crates/probcast).
+Score and backtest probabilistic energy forecasts with NumPy and [Rust](https://crates.io/crates/probcast).
+Compare electricity demand, solar, wind and price models on shared observations.
 
 ```bash
 pip install probcast
@@ -32,7 +32,8 @@ for i in range(1, 9):
         board.add("load", name, day, truth + error, truth,
                   levels=[0.5], tz="UTC", step_minutes=60)
 ranking = board.rank("mae")
-print(ranking)
+print(ranking.summary(), end="")
+print(board.rank("peak-at-observed"), end="")  # grouped failures once
 print(ranking.rows[0]["audit"])
 print(ranking.mcs_reason)  # a constant gap has zero variance
 pair = board.paired("load", "mine", "peak-magnitude")
@@ -55,6 +56,9 @@ are missing.
 
 - Choose load baselines with `pc.baselines("metered@10:00")`. Add
   `pc.CalendarClimatology(lambda d: int(d.weekday() >= 5))` to separate weekends.
+  Each slot needs seven matching observations in 56 preceding days by default.
+  With five weeks of history, try `pc.CalendarClimatology(date.weekday, window_days=35, min_samples=5)`.
+  Check the paired counts and coverage when changing the minimum.
 - Validate timestamped readings with `pc.history_from_columns`. Use
   [publications and receipts](https://hupe1980.github.io/probcast/docs/python/#delayed-and-revised-observations)
   to replay what was known at issue time.

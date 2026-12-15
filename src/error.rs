@@ -35,6 +35,13 @@ pub enum Error {
         /// The conflicting inputs.
         reason: String,
     },
+    /// A calendar window cannot supply the requested samples or exceeds one leap year.
+    CalendarWindow {
+        /// Preceding local dates.
+        window_days: i32,
+        /// Required matching observations per slot.
+        min_samples: usize,
+    },
     /// No quantile levels were given.
     NoLevels,
     /// A level outside the open interval (0, 1).
@@ -212,6 +219,10 @@ impl fmt::Display for Error {
                 }
                 write!(f, "{metric} outside the numeric range during {stage}")
             }
+            Self::CalendarWindow { window_days, min_samples } => write!(
+                f,
+                "calendar requires 1 <= min_samples <= window_days <= 366, got min_samples={min_samples}, window_days={window_days}"
+            ),
             Self::Comparison { reason } => f.write_str(reason),
             Self::NoLevels => f.write_str("no quantile levels given: pass at least one level in (0, 1)"),
             Self::LevelOutOfRange { level } => {

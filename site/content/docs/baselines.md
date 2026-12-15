@@ -1,6 +1,6 @@
 +++
 title = "Baselines"
-description = "Choose load and price baselines by cutoff, group holidays with similar days and replay vendor forecasts without look-ahead."
+description = "Choose day-ahead baselines for load and price forecasts. Set a calendar window, group holidays and replay forecasts at the issue cutoff."
 weight = 30
 
 [extra]
@@ -62,9 +62,9 @@ See the [annual replay](@/docs/season.md) for missing data and actual comparison
 
 Use `CalendarClimatology` to compare like days. Supply a function of the delivery
 zone's civil date. Equal integers from 0 to 255 group dates together. Each slot
-uses empirical type 7 quantiles from matching dates in the previous 56 days.
-Seven observed values per slot are required. If a holiday class is too rare,
-group it with Sundays or expect a recorded failure. The caller supplies holidays.
+uses empirical type 7 quantiles (Hyndman & Fan 1996, §3, definition 7).
+By default each slot needs seven observations from matching dates in the previous
+56 civil days. Supply your own holidays and group them with similar days.
 
 {% <rust> %}
 ```rust
@@ -83,7 +83,18 @@ assert_eq!(model.name(), "calendar-climatology");
 
 Pass `&model` alongside the ordinary climatology to measure the effect on the
 same days. In Python the classifier runs once per local date per model per run,
-including the 56 preceding dates.
+including the preceding window.
+
+### Short histories
+
+Five weeks can supply five Saturdays. To accept five observations per slot,
+use `model.with_window(56, 5)?` in Rust or `pc.CalendarClimatology(kind, min_samples=5)`
+in Python. Choose `1 <= min_samples <= window_days <= 366` before the backtest.
+
+The window ends the day before delivery. Only readings available at the cutoff
+count. If any slot falls short, the error gives its index and sample count.
+With one sample all quantiles coincide. Check coverage and paired days when
+lowering the minimum, since more dates may enter the comparison.
 
 ## Observation publications
 

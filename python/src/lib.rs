@@ -918,13 +918,15 @@ impl Publications {
 struct Calendar {
     start: Date,
     kinds: Vec<u8>,
+    window_days: u16,
+    min_samples: usize,
 }
 
 #[pymethods]
 impl Calendar {
     #[new]
-    fn new(start: &str, kinds: Vec<u8>) -> PyResult<Self> {
-        Ok(Self { start: date(start)?, kinds })
+    fn new(start: &str, kinds: Vec<u8>, window_days: u16, min_samples: usize) -> PyResult<Self> {
+        Ok(Self { start: date(start)?, kinds, window_days, min_samples })
     }
 }
 
@@ -933,17 +935,19 @@ impl Forecaster for Calendar {
         "calendar-climatology"
     }
     fn forecast(&self, task: &Task<'_>) -> probcast::Result<probcast::Quantiles> {
+        let days = usize::from(self.window_days);
         let offset = task.day.date().since(self.start)?.get_days();
         let index =
-            usize::try_from(offset).ok().filter(|&i| i >= 56 && i < self.kinds.len()).ok_or_else(|| {
+            usize::try_from(offset).ok().filter(|&i| i >= days && i < self.kinds.len()).ok_or_else(|| {
                 probcast::Error::no_forecast(self.name(), task.day, "calendar does not span the lookback")
             })?;
-        let window = &self.kinds[index - 56..=index];
+        let window = &self.kinds[index - days..=index];
         let target = task.day.date();
         probcast::CalendarClimatology::new(|d| {
-            let lag = target.since(d).expect("within eight weeks").get_days().unsigned_abs();
-            window[56 - usize::try_from(lag).expect("at most 56 days")]
+            let lag = target.since(d).expect("within calendar window").get_days().unsigned_abs();
+            window[days - usize::try_from(lag).expect("at most 366 days")]
         })
+        .with_window(i32::from(self.window_days), self.min_samples)?
         .forecast(task)
     }
 }
@@ -1323,6 +1327,11 @@ struct Ranking(probcast::Ranking);
 
 #[pymethods]
 impl Ranking {
+    /// Table and metric diagnostics without the board's failure appendix.
+    fn summary(&self) -> String {
+        self.0.summary().to_string()
+    }
+
     /// The metric's identifier.
     #[getter]
     fn metric(&self) -> &'static str {
@@ -1402,8 +1411,9 @@ impl Ranking {
     }
 
     fn __repr__(&self) -> String {
-        let best = self.0.rows.first().map_or("none", |r| r.model.as_str());
-        format!("Ranking(metric={:?}, models={}, best={best:?})", self.0.metric.id(), self.0.rows.len())
+        let first = self.0.rows.first().filter(|row| row.relative.is_some());
+        let label = first.map_or_else(String::new, |row| format!(", first={:?}", row.model));
+        format!("Ranking(metric={:?}, models={}{label})", self.0.metric.id(), self.0.rows.len())
     }
 }
 

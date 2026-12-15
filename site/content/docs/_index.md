@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "Guides for probcast: quantile forecasts, baselines, proper scores, diagnostics, sampled paths and model comparison in Rust and Python."
+description = "Learn to score quantile forecasts, choose energy baselines and compare models on shared observations in Rust and Python."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"
@@ -9,6 +9,7 @@ page_template = "page.html"
 Start with a working example in [Rust](@/docs/getting-started.md) or [Python](@/docs/python.md).
 
 - [Score quantiles](@/docs/scores.md) and [check calibration](@/docs/diagnostics.md).
+- [Choose a calendar baseline](@/docs/baselines.md#calendar-climatology) or [run a year of load and price backtests](@/docs/season.md).
 - [Backtest a vendor forecast](@/docs/baselines.md#forecasts-made-elsewhere) and [compare models](@/docs/comparison.md).
 - [Measure daily load peaks](@/docs/comparison.md#daily-peaks-and-coverage) and [compare models on shared dates](@/docs/comparison.md#compare-one-feeder-on-shared-dates).
 - [Evaluate scenarios](@/docs/paths.md) across multiple intervals.

@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/probcast"
 title = "probcast"
-description = "Score probabilistic energy forecasts in Rust and Python. Backtest electricity demand, solar, wind and prices. Compare daily peaks, coverage and forecast errors."
+description = "Score probabilistic energy forecasts in Rust and Python. Compare load, solar, wind and price models using WIS, peak errors and interval coverage."
 default_language = "en"
 author = "hupe1980"
 
@@ -25,7 +25,7 @@ dark_theme = "ayu-dark"
 [extra]
 repository = "https://github.com/hupe1980/probcast"
 crate_name = "probcast"
-version = "0.6.0"
+version = "0.7.0"
 crates_io = "https://crates.io/crates/probcast"
 docs_rs = "https://docs.rs/probcast"
 license = "MIT OR Apache-2.0"

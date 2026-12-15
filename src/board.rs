@@ -74,7 +74,12 @@ impl Metric {
         }
     }
 
-    pub(crate) const fn daily(self) -> bool {
+    /// Whether this metric scores one peak per fully observed day.
+    ///
+    /// ```
+    /// assert!(probcast::Metric::PeakTiming.is_peak());
+    /// ```
+    pub const fn is_peak(self) -> bool {
         matches!(self, Self::PeakMagnitude | Self::PeakAtObserved | Self::PeakTiming)
     }
 
@@ -175,7 +180,8 @@ pub struct Failure {
 /// let ranking = board.rank(Metric::Mae)?;
 /// assert_eq!(ranking.rows[0].model, "mine");
 /// assert!((ranking.rows[0].relative.unwrap().value - 3.0 / 6.5).abs() < 1e-12);
-/// println!("{ranking}");
+/// let peaks = board.rank(Metric::PeakAtObserved)?;
+/// print!("{}{peaks}", ranking.summary());
 /// # Ok::<(), probcast::Error>(())
 /// ```
 #[derive(Debug, Clone)]
@@ -531,7 +537,7 @@ pub struct Row {
     pub mcs: Option<f64>,
 }
 
-/// The comparison of every model on a board, best first. Print it for the table.
+/// Models ordered by relative loss, lowest first. Undefined ratios come last.
 ///
 /// ```
 /// use probcast::{Board, Levels, Metric, Quantiles, jiff::civil::date};
@@ -548,7 +554,8 @@ pub struct Row {
 /// let mine = ranking.row("mine").expect("scored");
 /// assert_eq!(mine.relative.map(|r| r.value), Some(0.5)); // half the reference's MAE
 /// assert_eq!(ranking.rows[0].model, "mine");
-/// println!("{ranking}");
+/// let peaks = board.rank(Metric::PeakAtObserved)?;
+/// print!("{}{peaks}", ranking.summary());
 /// # Ok::<(), probcast::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq)]
@@ -584,6 +591,13 @@ impl fmt::Display for Estimate {
 }
 
 impl Ranking {
+    /// Display the table and metric diagnostics without the failure appendix.
+    /// For several metrics on the same board, print the last [`Ranking`] in full
+    /// to include the grouped failures once. See the [`Ranking`] example.
+    pub fn summary(&self) -> impl fmt::Display + '_ {
+        Summary(self)
+    }
+
     /// The row of `model`.
     #[must_use]
     pub fn row(&self, model: &str) -> Option<&Row> {
@@ -636,7 +650,7 @@ impl<'a> Table<'a> {
             entries[i].push(scores);
             totals[i][si * dates.len() + di] = metric
                 .total(scores, board.truth[s].grid.step_minutes())
-                .map(|t| (t, if metric.daily() { 1 } else { scores.cases }));
+                .map(|t| (t, if metric.is_peak() { 1 } else { scores.cases }));
         }
         let reference = models.iter().position(|m| *m == board.reference);
         Self { entries, metric, models, series: series.len(), dates, totals, reference }
@@ -1202,68 +1216,79 @@ fn elo(p: f64) -> f64 {
 
 /// `s` with every control character escaped, so a name cannot rewrite the terminal.
 pub(crate) fn clean(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] })
-        .collect()
+    let mut text = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            text.extend(c.escape_default());
+        } else {
+            text.push(c);
+        }
+    }
+    text
 }
 
 pub(crate) fn opt(x: Option<f64>, width: usize, precision: usize) -> String {
     x.map_or_else(|| format!("{:>width$}", "—"), |v| format!("{v:>width$.precision$}"))
 }
 
-impl fmt::Display for Ranking {
+struct Summary<'a>(&'a Ranking);
+
+impl fmt::Display for Summary<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ranking = self.0;
+        let peak = ranking.metric.is_peak();
+        let single = ranking.series == 1;
+        let mean = if single { "        mean" } else { "" };
+        let calibration = if peak { "" } else { "       calib." };
+        let tests = if single { "       p     MCS" } else { "" };
         writeln!(
             f,
             "Ranking by {} against {} · {} series · {} days · {} day resamples",
-            self.metric,
-            clean(&self.reference),
-            self.series,
-            self.days,
-            self.resamples
+            ranking.metric,
+            clean(&ranking.reference),
+            ranking.series,
+            ranking.days,
+            ranking.resamples
         )?;
-        let width = self.rows.iter().map(|r| clean(&r.model).chars().count()).max().unwrap_or(5).max(5);
+        let width = ranking.rows.iter().map(|r| clean(&r.model).chars().count()).max().unwrap_or(5).max(5);
         writeln!(
             f,
-            "  {:<width$}  days failed paired slots  {:>10}  relative (95 %)      skill   rating (95 %)       calib.       p     MCS",
-            "model", "mean"
+            "  {:<width$}  days failed paired slots{mean}  relative (95 %)      skill   rating (95 %){calibration}{tests}",
+            "model"
         )?;
-        for r in &self.rows {
+        for r in &ranking.rows {
             let relative = r.relative.map_or_else(|| format!("{:<20}", "—"), |e| format!("{e:<20}"));
             let rating = r.rating.map_or_else(
-                || format!("{:<19}", "—"),
+                || "—".to_owned(),
                 |e| {
                     let flag = if e.provisional { "?" } else { "" };
-                    format!("{:<19}", format!("{:.0}{flag} ({:.0}–{:.0})", e.elo, e.low, e.high))
+                    format!("{:.0}{flag} ({:.0}–{:.0})", e.elo, e.low, e.high)
                 },
             );
-            writeln!(
+            let rating_width = if peak && !single { 0 } else { 19 };
+            write!(
                 f,
-                "  {:<width$}  {:>4} {:>6} {:>6} {:>5}  {}  {}  {}  {}  {}  {}  {}",
+                "  {:<width$}  {:>4} {:>6} {:>6} {:>5}",
                 clean(&r.model),
                 r.days,
                 r.failed,
                 r.audit.iter().map(|a| a.paired_days).sum::<usize>(),
                 r.audit.iter().map(|a| a.paired_slots).sum::<usize>(),
-                opt(r.mean, 10, 4),
-                relative,
-                opt(r.skill, 5, 3),
-                rating,
-                opt(r.calibration, 6, 3),
-                opt(r.p_value, 6, 3),
-                opt(r.mcs, 6, 3),
             )?;
+            if single {
+                write!(f, "  {}", opt(r.mean, 10, 4))?;
+            }
+            write!(f, "  {relative}  {}  {rating:<rating_width$}", opt(r.skill, 5, 3))?;
+            if !peak {
+                write!(f, "  {}", opt(r.calibration, 6, 3))?;
+            }
+            if single {
+                write!(f, "  {}  {}", opt(r.p_value, 6, 3), opt(r.mcs, 6, 3))?;
+            }
+            writeln!(f)?;
             for audit in &r.audit {
-                if audit.incomplete_truth > 0 {
-                    writeln!(
-                        f,
-                        "    {}: partially observed days excluded from peak scores = {}",
-                        clean(&audit.series),
-                        audit.incomplete_truth
-                    )?;
-                }
                 let Some(reason) = audit.reason else { continue };
-                let why = match (reason, self.metric) {
+                let why = match (reason, ranking.metric) {
                     ("metric unavailable for these levels", Metric::Wis) => {
                         "WIS needs the median plus symmetric levels"
                     }
@@ -1275,20 +1300,47 @@ impl fmt::Display for Ranking {
                     "  — {} on {} against {}: {} (paired days = {})",
                     clean(&r.model),
                     clean(&audit.series),
-                    clean(&self.reference),
+                    clean(&ranking.reference),
                     why,
                     audit.paired_days
                 )?;
             }
         }
-        let set: Vec<String> =
-            self.rows.iter().filter(|r| r.mcs.is_some_and(|p| p >= 0.1)).map(|r| clean(&r.model)).collect();
+        // Each model is audited against the same truth on every series.
+        if let Some(first) = ranking.rows.first() {
+            for audit in &first.audit {
+                if audit.incomplete_truth > 0 {
+                    writeln!(
+                        f,
+                        "  {}: partially observed days excluded from peak scores = {}",
+                        clean(&audit.series),
+                        audit.incomplete_truth
+                    )?;
+                }
+            }
+        }
+        if !single {
+            return Ok(());
+        }
+        let set: Vec<String> = ranking
+            .rows
+            .iter()
+            .filter(|r| r.mcs.is_some_and(|p| p >= 0.1))
+            .map(|r| clean(&r.model))
+            .collect();
         if !set.is_empty() {
             writeln!(f, "  90 % model confidence set (MCS p ≥ 0.10): {}", set.join(", "))?;
         }
-        if let Some(reason) = &self.mcs_reason {
+        if let Some(reason) = &ranking.mcs_reason {
             writeln!(f, "  MCS unavailable: {reason}")?;
         }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Ranking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Summary(self).fmt(f)?;
         if !self.failures.is_empty() {
             writeln!(f, "  {} failed forecasts (Ranking::failures has each):", self.failures.len())?;
             write_failures(f, &self.failures)?;

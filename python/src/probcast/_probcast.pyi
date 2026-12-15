@@ -7,7 +7,7 @@ METERED_BASELINES: list[str]
 
 @final
 class Calendar:
-    def __init__(self, start: str, kinds: bytes) -> None: ...
+    def __init__(self, start: str, kinds: bytes, window_days: int, min_samples: int) -> None: ...
 
 def baselines(cutoff: str) -> list[str]: ...
 
@@ -68,6 +68,7 @@ class GiacominiWhite:
 
 @final
 class Ranking:
+    def summary(self) -> str: ...
     @property
     def mcs_reason(self) -> str | None: ...
     @property

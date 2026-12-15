@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.0 (2026-12-15)
+
+### Breaking changes
+
+- Peak tables report partial days once per series and omit quantile calibration.
+  Multi-series tables omit mean, p and MCS. Read `rows` and `mcs_reason` for details.
+- Python ranking repr replaces `best` with `first` and omits it when no ratio is defined.
+
+### Added
+
+- Print `ranking.summary()` in Rust or Python to skip the failure appendix.
+  Identify daily peak metrics with `Metric::is_peak()`.
+- Configure calendar climatology with `.with_window(days, min_samples)?` in
+  Rust or `window_days=` and `min_samples=` in Python. Defaults remain 56 and 7.
+
+### Fixed
+
+- Interpolate empirical quantiles across opposite finite extremes even when
+  subtracting the endpoints would overflow.
+
 ## 0.6.0 (2026-12-15)
 
 ### Breaking changes

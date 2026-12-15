@@ -24,7 +24,7 @@
   <section class="hero">
     <p class="eyebrow">Rust library · Python package · MIT or Apache-2.0</p>
     <h1>Evaluate probabilistic energy forecasts</h1>
-    <p class="lede">Compare electricity demand, solar, wind and price forecasts on the same observations. Replay each forecast using the data available at its cutoff.</p>
+    <p class="lede">Backtest electricity demand, solar, wind and price forecasts on shared observations. Compare weighted interval scores, peak errors and coverage.</p>
     <p class="install"><code>cargo add probcast</code> · <code>pip install probcast</code></p>
     <div class="cta">
       <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
@@ -41,7 +41,7 @@
       <a class="card card-link" href="{{ get_url(path='@/docs/wind.md') }}"><h3>Replay delayed data</h3><p>See how late readings affect a 36-day offshore wind backtest.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/paths.md') }}"><h3>Evaluate scenarios</h3><p>Sample correlated paths and compute energy and variogram scores.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/comparison.md') }}#daily-peaks-and-coverage"><h3>Compare peak load forecasts</h3><p>Measure peak size and timing errors on shared days, with paired intervals.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/season.md') }}"><h3>Choose a baseline</h3><p>Compare a year of German load and electricity price forecasts across both clock changes.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/baselines.md') }}#calendar-climatology"><h3>Choose a forecast baseline</h3><p>Compare recent days, matching weekdays or holidays using data available at the cutoff.</p></a>
     </div>
   </section>
 

@@ -1,6 +1,6 @@
 +++
 title = "probcast"
-description = "Score probabilistic energy forecasts in Rust and Python. Backtest electricity demand, solar, wind and prices. Compare daily peaks, coverage and forecast errors."
+description = "Score probabilistic energy forecasts in Rust and Python. Compare load, solar, wind and price models using WIS, peak errors and interval coverage."
 template = "index.html"
 
 [[extra.faq]]
@@ -13,7 +13,7 @@ a = "Use pinball loss for individual quantiles. Use the weighted interval score 
 
 [[extra.faq]]
 q = "How do I measure peak load forecast error?"
-a = "Compare the predicted and observed daily maxima for magnitude error. Compare their times for timing error in minutes. For error at peak demand, compare the median forecast with the observation at that time."
+a = "On complete days, compare the median forecast with observed load. Measure the gap between maxima, the minutes between peaks or the error at the observed peak."
 
 [[extra.faq]]
 q = "How do I check an 80% prediction interval?"
@@ -26,6 +26,10 @@ a = "The model has 6% lower loss than the reference on shared observations. Chec
 [[extra.faq]]
 q = "How do I compare forecasts against a perfect reference?"
 a = "Use Board.paired in Python or Board::paired in Rust. Subtracting the reference loss works even when dividing by it would be undefined."
+
+[[extra.faq]]
+q = "How much history does calendar climatology need?"
+a = "By default, each time slot needs seven observations from matching days in the previous 56 days. You can set a different minimum and a window of up to 366 days."
 
 [[extra.faq]]
 q = "Which forecast counts at the cutoff?"

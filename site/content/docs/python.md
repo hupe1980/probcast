@@ -64,9 +64,15 @@ with `cutoff="metered@10:00"`. Define `calendar` with your own local dates.
 from datetime import date
 holidays = {date(2026, 1, 6)}
 calendar = pc.CalendarClimatology(
-    lambda d: 2 if d in holidays or d.weekday() == 6 else int(d.weekday() == 5)
+    lambda d: 2 if d in holidays or d.weekday() == 6 else int(d.weekday() == 5),
+    window_days=56,
+    min_samples=5,
 )
 ```
+
+This example accepts five observations per slot. The default is seven in 56
+civil days. See [short histories](@/docs/baselines.md#short-histories) for
+limits and the effect on coverage.
 
 Omitting models selects `pc.METERED_BASELINES` or `pc.PRICE_BASELINES` by cutoff.
 
@@ -211,7 +217,8 @@ board.run(                                       # every model, every day, no lo
     models=[*pc.METERED_BASELINES, mine], cutoff="metered@11:30",
 )
 ranking = board.rank("wis")
-print(ranking)
+print(ranking.summary(), end="")
+print(board.rank("peak-at-observed"), end="")  # list failures once
 import pandas as pd
 pd.DataFrame(ranking.rows)                       # model, days, relative, relative_low, …
 board.failures                                   # [{"series", "model", "day", "reason"}, …]
@@ -222,7 +229,9 @@ forecasts are issued the day before, and [what was known then](@/docs/baselines.
 An archive answers with the latest issue received by the cut-off. For an external forecast
 without versions use `board.add(series, model, day, forecast, observed, levels=levels, tz=tz, step_minutes=15)`.
 All models share the ordered truth, including NaN positions. Read `ranking.rows[0]["audit"]`
-for exclusions and paired counts.
+for exclusions and paired counts. `ranking.summary()` returns a string with
+the table and metric diagnostics. The full report adds the grouped failures.
+Peak tables omit quantile calibration. Each row still includes `"calibration"`.
 
 ### Peak errors and coverage
 
@@ -275,7 +284,7 @@ stress.run("load", history, start=start, step_minutes=15,
 report = stress.report("wis")
 print(report)                                    # per model: change (95 %), calibration, width, refusals
 pd.DataFrame(report.rows)                        # model, days, refused, change, change_low, …
-stress.degraded.rank("wis")                      # the best model when the inputs are bad
+stress.degraded.rank("wis")                      # rank models on degraded inputs
 ```
 
 ## Diagnostics

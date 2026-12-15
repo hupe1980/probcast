@@ -380,7 +380,7 @@ impl Stress {
                         ..=(series.clone(), row.model.clone(), jiff::civil::Date::MAX),
                 ) {
                     if let Some(degraded) = self.degraded.entries().get(key) {
-                        if metric.daily() && full.peaks.is_none() {
+                        if metric.is_peak() && full.peaks.is_none() {
                             continue;
                         }
                         c.push(full);

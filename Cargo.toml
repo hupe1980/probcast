@@ -1,9 +1,9 @@
 [package]
 name = "probcast"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Score probabilistic energy forecasts and backtest load, price, solar and wind models on shared observations"
+description = "Score and backtest probabilistic energy forecasts for electricity demand, solar, wind and prices"
 documentation = "https://docs.rs/probcast"
 homepage = "https://hupe1980.github.io/probcast/"
 repository = "https://github.com/hupe1980/probcast"

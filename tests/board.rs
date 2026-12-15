@@ -55,6 +55,13 @@ fn series_in_different_units_combine_by_geometric_mean() {
     assert!((rel - 0.5).abs() < 1e-12, "{rel}");
     assert!(r.row("mine").unwrap().mean.is_none(), "no mean across units");
     assert_eq!(r.series, 2);
+    let text = r.to_string();
+    let header = text.lines().nth(1).unwrap();
+    assert!(header.contains("calib."));
+    for column in ["mean", "p", "MCS"] {
+        assert!(!header.split_whitespace().any(|c| c == column));
+    }
+    assert_eq!(r.mcs_reason.as_deref(), Some("requires exactly one series"));
 }
 
 #[test]
@@ -184,6 +191,10 @@ fn a_backtest_ranks_the_better_model_first_with_an_interval_below_one() {
     assert!(r.failures.iter().all(|f| f.model == "naive-day" || f.model == "blend"));
     assert_eq!(r.days, 60);
     let table = r.to_string();
+    let summary = r.summary().to_string();
+    assert!(table.starts_with(&summary));
+    assert!(!summary.contains("failed forecasts"));
+    assert!(summary.lines().any(|l| l.contains("naive-day") && l.contains("60")));
     assert!(table.contains("120 failed forecasts"), "{table}");
     assert!(
         table.contains(
@@ -204,7 +215,9 @@ fn names_cannot_rewrite_the_terminal() {
         board.add("s\u{7}", evil, &grid(day(i)), &point(1.0), &[0.; 24]).unwrap();
         board.add("s\u{7}", "naive-week", &grid(day(i)), &point(2.0), &[0.; 24]).unwrap();
     }
-    let table = board.rank(Metric::Mae).unwrap().to_string();
+    let rank = board.rank(Metric::Mae).unwrap();
+    let table = rank.to_string();
+    assert_eq!(rank.summary().to_string(), table);
     assert!(!table.contains('\u{1b}') && !table.contains('\u{7}'), "{table}");
     assert_eq!(table.lines().count(), 5, "{table}"); // title, header, two rows, the MCS
     assert!(table.lines().last().unwrap().contains("evil\\u{1b}"), "{table}");

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from collections.abc import Callable, Sequence
 from importlib.metadata import version as _version
 
@@ -246,13 +246,31 @@ def baselines(cutoff: str) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class CalendarClimatology:
-    """Empirical quantiles by local time and day kind over eight weeks.
+    """Empirical quantiles by local time and day kind.
 
     Pass a function from datetime.date to an integer in 0..255. Each local
-    interval needs seven observations from dates of the target kind.
+    interval needs min_samples matching observations within the previous
+    window_days civil dates (up to 366). Defaults to seven in eight weeks.
+
+    >>> model = CalendarClimatology(_dt.date.weekday, window_days=35, min_samples=5)
     """
 
     kind: Callable[[_dt.date], int]
+    _: KW_ONLY
+    window_days: int = 56
+    min_samples: int = 7
+
+    def __post_init__(self) -> None:
+        for name in ("window_days", "min_samples"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+                raise ValueError("window_days and min_samples must be integers")
+            object.__setattr__(self, name, int(value))
+        if not 1 <= self.min_samples <= self.window_days <= 366:
+            raise ValueError(
+                "calendar requires 1 <= min_samples <= window_days <= 366, "
+                f"got min_samples={self.min_samples}, window_days={self.window_days}"
+            )
 
     def _calendar(self, first: _dt.date, last: _dt.date) -> _probcast.Calendar:
         _day(first)
@@ -260,17 +278,17 @@ class CalendarClimatology:
         count = (last - first).days + 1
         if not 1 <= count <= 100_000:
             raise ValueError("calendar needs 1 to 100000 delivery dates")
-        if first.toordinal() <= 56:
-            raise ValueError("calendar needs 56 representable prior dates")
-        start = first - _dt.timedelta(days=56)
+        if first.toordinal() <= self.window_days:
+            raise ValueError(f"calendar needs {self.window_days} representable prior dates")
+        start = first - _dt.timedelta(days=self.window_days)
         kinds = bytearray()
-        for i in range(count + 56):
+        for i in range(count + self.window_days):
             date = start + _dt.timedelta(days=i)
             kind = self.kind(date)
             if not isinstance(kind, (int, np.integer)) or not 0 <= kind <= 255:
                 raise ValueError(f"day kind for {date} must be an integer in 0..255")
             kinds.append(int(kind))
-        return _probcast.Calendar(start.isoformat(), bytes(kinds))
+        return _probcast.Calendar(start.isoformat(), bytes(kinds), self.window_days, self.min_samples)
 
 
 def forecast(
@@ -847,7 +865,8 @@ class Board:
     def rank(self, metric: str = "wis") -> Ranking:
         """Rank by mae, rmse, wis, pinball, peak-magnitude, peak-at-observed
         or peak-timing (elapsed minutes). Peak metrics require complete days.
-        Each row includes central interval coverage over all scored observations.
+        Rows include interval coverage over all scored observations.
+        Use summary() to omit the failure list.
         """
         return self._board.rank(metric)
 

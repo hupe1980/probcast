@@ -32,6 +32,10 @@ fn displaced_peaks() {
         assert_eq!(metric.id().parse::<Metric>().unwrap(), metric);
         let r = b.rank(metric).unwrap();
         let row = r.row("mine").unwrap();
+        assert!(metric.is_peak());
+        assert!(!r.to_string().contains("calib."));
+        assert!(!r.summary().to_string().contains("calib."));
+        assert_eq!(row.calibration, b.rank(Metric::Wis).unwrap().row("mine").unwrap().calibration);
         assert_eq!(row.mean, Some(mean));
         assert_eq!(row.relative.unwrap().value, 0.5);
         assert_eq!(row.audit[0].paired_slots, 196);
@@ -53,12 +57,20 @@ fn incomplete_and_perfect() {
             y[1] = 3.;
         }
         for (m, v) in [("open", 1.), ("mine", 0.)] {
-            b.add("feeder", m, &day, &curve(&[v; 96]), &y).unwrap();
+            b.add("feeder\n\x1b", m, &day, &curve(&[v; 96]), &y).unwrap();
         }
     }
     let rank = b.rank(Metric::PeakMagnitude).unwrap();
     let row = rank.row("mine").unwrap();
     assert!(row.relative.is_none());
+    for text in [rank.to_string(), rank.summary().to_string()] {
+        assert_eq!(
+            text.matches(r"feeder\n\u{1b}: partially observed days excluded from peak scores = 1").count(),
+            1
+        );
+        assert!(text.contains("zero reference loss"));
+    }
+    assert!(b.rank(Metric::Wis).unwrap().summary().to_string().contains("calib."));
     assert_eq!(row.days, 1);
     assert_eq!(row.audit[0].incomplete_truth, 1);
     assert_eq!(row.audit[0].paired_days, 1);
@@ -127,4 +139,27 @@ fn one_perfect_day_affects_draws_only() {
     assert!(e.valid_draws > 0 && e.valid_draws < r.resamples);
     assert_eq!((e.low, e.high), (None, None));
     assert!(!r.to_string().contains("zero reference loss"));
+}
+
+#[test]
+fn calendar_window_and_cutoff() {
+    let model = CalendarClimatology::new(|_| 0);
+    for (days, minimum) in [(0, 1), (56, 0), (3, 4), (367, 1), (i32::MAX, usize::MAX)] {
+        assert!(model.clone().with_window(days, minimum).is_err());
+    }
+    assert!(model.clone().with_window(366, 366).is_ok());
+    let day = Day::berlin(date(2026, 10, 25)).unwrap();
+    let start = day.previous().unwrap().previous().unwrap().start();
+    let mut history = [-f64::MAX; 192];
+    history[96..].fill(f64::MAX);
+    let s = Series::new(start, 15, &history).unwrap();
+    let levels = Levels::new(&[0.5]).unwrap();
+    let task = Cutoff::Prices(10, 0).task(s, &day, &levels).unwrap();
+    let two = model.clone().with_window(2, 2).unwrap();
+    assert_eq!(two.forecast(&task).unwrap().values(), &[0.; 100]);
+    let one = model.with_window(1, 1).unwrap();
+    assert_eq!(one.forecast(&task).unwrap().values(), &[f64::MAX; 100]);
+    let metered = Cutoff::Metered(10, 0).task(s, &day, &levels).unwrap();
+    let reason = one.forecast(&metered).unwrap_err().to_string();
+    assert!(reason.contains("slot 44 has 0 values, fewer than 1"), "{reason}");
 }
