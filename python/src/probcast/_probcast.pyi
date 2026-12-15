@@ -145,7 +145,7 @@ class PeakClassification:
     def __init__(self, minutes: int, share: float, tails: tuple[float, float] | None) -> None: ...
     def score(self, forecast: Any, observed: Any, step: int, levels: list[float] | None) -> dict[str, Any]: ...
 
-_ModelSpec = tuple[str | Archive | Calendar, tuple[int, int, float | None] | None]
+_ModelSpec = tuple[str | Archive | Calendar, tuple[int, int, float | None, float] | None]
 
 @final
 class Board:

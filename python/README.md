@@ -41,6 +41,10 @@ assert pair["difference"] == -1.0  # one unit less error than the reference
 print(board.relative_intervals("mae", block_days=2)["rows"])
 ```
 
+A relative score requires a shared day and positive total reference loss on
+every series. If `row["relative"]` is `None`, check `row["audit"]` for the
+[affected series and reason](https://hupe1980.github.io/probcast/docs/comparison/#when-a-ratio-or-interval-is-unavailable).
+
 ## Compare peak load forecasts
 
 Use `"peak-magnitude"` for the size of the daily maximum, `"peak-at-observed"`
@@ -66,7 +70,9 @@ with `report["skipped_windows"]`. Outages during peaks can bias the scores.
   and `models=["vanilla", pc.Conformal("vanilla", 14)]`. Set `rate=.05` on the wrapper
   for daily tracking. Vanilla fits only rows with both load and temperature available
   at issue. Every delivery slot still needs temperature. Use `lookback=21` to find
-  14 complete days within three weeks.
+  14 complete days within three weeks. For small gaps, use
+  `pc.Conformal("vanilla", 14, lookback=21, min_observed=.95)`. Each selected day
+  needs at least 95% of its slots observed. Only observed slots contribute.
 - For short histories, choose `"pooled-vanilla"` to share temperature effects
   across months. Compare both models using `pc.Board(reference="vanilla")`,
   `models=["vanilla", "pooled-vanilla"]` and `board.paired("load", "pooled-vanilla")`.

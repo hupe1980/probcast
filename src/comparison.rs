@@ -317,10 +317,15 @@ impl<'a> Panel<'a> {
             Some("reference absent")
         } else if unsupported {
             Some("metric unavailable for these levels")
-        } else if totals.is_empty() && audit.incomplete_truth > 0 {
-            Some("no overlap on complete days")
         } else if totals.is_empty() {
-            Some("no overlap")
+            Some(match (audit.candidate_unavailable, audit.reference_unavailable) {
+                (0, 0) if audit.both_unavailable > 0 => "neither model scored on eligible days",
+                (0, 0) if audit.incomplete_truth > 0 => "no complete days for peak scoring",
+                (0, 0) => "no observed outcomes",
+                (_, 0) => "no candidate scores on eligible days",
+                (0, _) => "no reference scores on eligible days",
+                _ => "no overlap",
+            })
         } else if totals.iter().all(|t| t.2 == 0.) {
             Some("zero reference loss")
         } else {

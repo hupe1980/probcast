@@ -1,7 +1,8 @@
-//! Strict walk-forward recalibration.
+//! Walk-forward recalibration at historical issue times.
 
 use crate::{Cutoff, Day, Error, Forecaster, Quantiles, Reading, Result, Task};
 use jiff::SignedDuration;
+use std::fmt::Write;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub(crate) struct Replay<'a> {
@@ -14,12 +15,13 @@ pub(crate) struct Replay<'a> {
 const MAX_DAYS: usize = 366;
 const MAX_VALUES: usize = 10_000_000;
 
-/// Reforecast the last complete local days at their original issue times.
+/// Reforecast recent local days at their original issue times.
 ///
 /// The window ends at the last midnight known under the task's cutoff and any
 /// simulated delay. A metered forecast issued yesterday at 10:00 therefore
 /// calibrates through two days ago. The same issue for prices includes yesterday.
-/// Each selected day needs complete outcomes. [`Self::within`] allows gaps between days.
+/// Outcomes must be complete by default. [`Self::with_min_observed`] allows
+/// gaps within days and [`Self::within`] extends the search across days.
 /// With [publication replay](crate::Board::run_as_of), each historical input
 /// sees only releases received by its own issue. Outcomes use today's versions.
 ///
@@ -38,7 +40,7 @@ const MAX_VALUES: usize = 10_000_000;
 /// let history = Series::new(start, 15, &values)?;
 /// let levels = Levels::deciles();
 /// let task = Cutoff::Metered(10, 0).task(history, &day, &levels)?;
-/// let model = Conformal::new(&Baseline::NaiveWeek, 14)?;
+/// let model = Conformal::new(&Baseline::NaiveWeek, 14)?.within(21)?.with_min_observed(0.95)?;
 /// assert_eq!(model.forecast(&task)?.len(), day.len());
 /// assert_eq!(model.tracked(0.05)?.forecast(&task)?.len(), day.len());
 /// # Ok::<(), probcast::Error>(())
@@ -47,12 +49,13 @@ pub struct Conformal<'a> {
     model: &'a dyn Forecaster,
     days: usize,
     lookback: usize,
+    min_observed: f64,
     rate: Option<f64>,
     name: String,
 }
 
 impl<'a> Conformal<'a> {
-    /// Pool all calibration intervals for [recalibration](Quantiles::recalibrated).
+    /// Pool observed calibration intervals for [recalibration](Quantiles::recalibrated).
     /// Use [`Cutoff::task`] or a board to supply the schedule. Forecasting refuses
     /// missing days, malformed forecasts and windows above ten million quantile values.
     ///
@@ -69,14 +72,15 @@ impl<'a> Conformal<'a> {
             model,
             days,
             lookback: days,
+            min_observed: 1.,
             rate: None,
             name: format!("conformal({},{days})", model.name()),
         })
     }
 
-    /// Select the latest requested number of fully observed days within this
+    /// Select the latest requested number of qualifying days within this
     /// many local dates. For example, `Conformal::new(&model, 14)?.within(21)?`
-    /// can bridge seven incomplete days. Only observation gaps can be skipped.
+    /// can skip up to seven days below the minimum. Only observation gaps can be skipped.
     /// A failed forecast always fails the target. Selection uses information
     /// available at the target issue and can bias results if gaps depend on load.
     ///
@@ -98,12 +102,36 @@ impl<'a> Conformal<'a> {
         Ok(self)
     }
 
+    /// Require at least this fraction of each local day's slots to have outcomes.
+    /// The default is 1. At 0.95 a 96-slot day needs 92 readings. Keep missing
+    /// slots as NaN on the full grid. Pooled calibration uses observed slots and
+    /// tracking updates once per selected day using its observed slots.
+    /// Selection can bias calibration when gaps depend on the outcome.
+    ///
+    /// # Errors
+    /// Rejects a fraction outside (0, 1].
+    pub fn with_min_observed(mut self, share: f64) -> Result<Self> {
+        if !(share > 0. && share <= 1.) {
+            return Err(Error::Argument {
+                what: "minimum observed fraction",
+                expected: "in (0, 1]",
+                value: share,
+            });
+        }
+        self.min_observed = share;
+        self.rename();
+        Ok(self)
+    }
+
     fn rename(&mut self) {
-        let days = if self.days == self.lookback {
+        let mut days = if self.days == self.lookback {
             self.days.to_string()
         } else {
             format!("{}of{}", self.days, self.lookback)
         };
+        if self.min_observed < 1. {
+            let _ = write!(days, ",min={}", self.min_observed);
+        }
         self.name = match self.rate {
             Some(rate) => format!("tracked({},{days},{rate})", self.model.name()),
             None => format!("conformal({},{days})", self.model.name()),
@@ -142,6 +170,34 @@ impl<'a> Conformal<'a> {
         Ok(q)
     }
 
+    fn qualifies(&self, day: &Day, y: &[f64]) -> Result<bool> {
+        let Some(first) = y.iter().position(|v| v.is_nan()) else {
+            return Ok(true);
+        };
+        let reason = if self.min_observed < 1. {
+            let observed = first + y[first + 1..].iter().filter(|v| !v.is_nan()).count();
+            #[expect(clippy::cast_precision_loss, reason = "at most one local day of minute slots")]
+            let share = observed as f64 / y.len() as f64;
+            if share >= self.min_observed {
+                return Ok(true);
+            }
+            if self.lookback > self.days {
+                return Ok(false);
+            }
+            format!(
+                "observed {observed}/{} calibration slots, need a fraction of at least {}",
+                y.len(),
+                self.min_observed
+            )
+        } else {
+            if self.lookback > self.days {
+                return Ok(false);
+            }
+            format!("missing calibration outcome at row {first}")
+        };
+        Err(Error::no_forecast(self.name(), day, reason))
+    }
+
     fn window<'b>(&self, task: &Task<'b>, cutoff: Cutoff) -> Result<Vec<(Day, &'b [f64])>> {
         let history = task.history;
         let step = task.day.step_minutes();
@@ -175,15 +231,8 @@ impl<'a> Conformal<'a> {
                 }
                 continue;
             };
-            if let Some(i) = y.iter().position(|v| v.is_nan()) {
-                if self.lookback > self.days {
-                    continue;
-                }
-                return Err(Error::no_forecast(
-                    self.name(),
-                    &day,
-                    format!("missing calibration outcome at row {i}"),
-                ));
+            if !self.qualifies(&day, y)? {
+                continue;
             }
             count = count.saturating_add(day.len().saturating_mul(task.levels.len()));
             if count > MAX_VALUES {
@@ -195,11 +244,16 @@ impl<'a> Conformal<'a> {
             }
         }
         if window.len() < self.days {
+            let requirement = if self.min_observed < 1. {
+                format!("calibration days with observed fraction >= {}", self.min_observed)
+            } else {
+                "complete calibration days".to_owned()
+            };
             return Err(Error::no_forecast(
                 self.name(),
                 task.day,
                 format!(
-                    "need {} complete calibration days in the last {}, found {}",
+                    "need {} {requirement} in the last {}, found {}",
                     self.days,
                     self.lookback,
                     window.len()

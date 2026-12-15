@@ -437,3 +437,74 @@ fn task_levels_and_missing_truth_are_audited() {
     assert_eq!(row.audit[0].reason, Some("reference absent"));
     assert!(board.relative_intervals(Metric::Wis, 1).is_err());
 }
+
+#[test]
+fn missing_feeder_explains_the_whole_ratio() -> Result<()> {
+    let mut b = Board::new();
+    for i in 0..10 {
+        for d in 1..=10 {
+            let feeder = format!("F{}", 170 + i);
+            for (model, error) in [("naive-week", 2.), ("spread", 1.), ("absent", 1.)] {
+                if (model == "spread" && d == 1) || (model == "absent" && i == 0) {
+                    continue;
+                }
+                b.add(&feeder, model, &grid(day(d)), &point(error), &[0.; 24])?;
+            }
+        }
+    }
+    let r = b.rank(Metric::Mae)?;
+    let a = r.row("absent").unwrap();
+    let s = r.row("spread").unwrap();
+    assert_eq!((a.days, s.days), (90, 90));
+    assert!(a.relative.is_none() && a.skill.is_none());
+    let audit = &a.audit[0];
+    assert_eq!(audit.series, "F170");
+    assert_eq!((audit.paired_days, audit.candidate_unavailable), (0, 10));
+    assert_eq!(audit.reason, Some("no candidate scores on eligible days"));
+    assert!(r.summary().to_string().contains("absent on F170 against naive-week: no candidate scores"));
+    assert!((s.relative.unwrap().value - 0.5).abs() < 1e-10 && s.skill.is_some());
+    Ok(())
+}
+
+#[test]
+fn skill_skips_unpaired_opponents_regardless_of_series_order() -> Result<()> {
+    for missing in ["a", "z"] {
+        let mut b = Board::new();
+        for series in ["m", missing] {
+            b.add(series, "naive-week", &grid(day(1)), &point(2.), &[0.; 24])?;
+        }
+        b.add("m", "partial", &grid(day(1)), &point(0.), &[0.; 24])?;
+        let r = b.rank(Metric::Mae)?;
+        assert_eq!(r.row("naive-week").unwrap().skill, Some(1.));
+        assert_eq!(r.row("partial").unwrap().skill, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn unavailable_scores_distinguish_truth_from_model_failures() -> Result<()> {
+    let mut board = Board::new();
+    let date = grid(day(1));
+    let models: &[&dyn Forecaster] = &[&Baseline::NaiveWeek, &Baseline::NaiveDay];
+    for (series, values) in [("missing", [f64::NAN; 24]), ("short", [1.; 24])] {
+        board.run(
+            series,
+            models,
+            Series::new(date.start(), 60, &values)?,
+            std::slice::from_ref(&date),
+            &Levels::deciles(),
+            Cutoff::Metered(10, 0),
+        )?;
+    }
+    let mut partial = [1.; 24];
+    partial[12] = f64::NAN;
+    for model in models {
+        board.add("partial", model.name(), &date, &point(2.), &partial)?;
+    }
+    let r = board.rank(Metric::PeakMagnitude)?;
+    let a = &r.row("naive-day").unwrap().audit;
+    assert_eq!(a[0].reason, Some("no observed outcomes"));
+    assert_eq!(a[1].reason, Some("no complete days for peak scoring"));
+    assert_eq!(a[2].reason, Some("neither model scored on eligible days"));
+    Ok(())
+}

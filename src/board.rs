@@ -530,8 +530,12 @@ pub struct Row {
     /// Loss over all eligible cases of this model, available for single-series boards.
     pub mean: Option<f64>,
     /// Ratio of sums against the reference on shared days, geometric mean across series.
+    /// Every series needs a paired day and positive total reference loss.
+    /// If absent, inspect [`Self::audit`] for each series with an [`Audit::reason`].
     pub relative: Option<Estimate>,
     /// Pairwise relative skill (Cramer et al. 2022), scaled so the reference is 1.
+    /// Each pair must overlap on every series to contribute. Undefined if the
+    /// model or reference lacks a finite mean log ratio.
     pub skill: Option<f64>,
     /// The rating; `None` without a race.
     pub rating: Option<Rating>,
@@ -674,6 +678,7 @@ impl<'a> Table<'a> {
         }
         let mut logs = 0.;
         let mut zero = false;
+        let mut undefined = false;
         for (x, y) in self.totals[a].chunks_exact(d).zip(self.totals[b].chunks_exact(d)) {
             let (mut num, mut den) = (0., 0.);
             let mut shared = false;
@@ -695,9 +700,9 @@ impl<'a> Table<'a> {
                 return Ok(Overlap::Missing);
             }
             if den == 0. {
-                return Ok(Overlap::Undefined);
-            }
-            if num == 0. {
+                // A later series without overlap excludes this pair entirely.
+                undefined = true;
+            } else if num == 0. {
                 zero = true;
             } else {
                 logs += num.ln() - den.ln();
@@ -705,6 +710,9 @@ impl<'a> Table<'a> {
         }
         #[expect(clippy::cast_precision_loss, reason = "bounded series")]
         let count = self.series as f64;
+        if undefined {
+            return Ok(Overlap::Undefined);
+        }
         Ok(Overlap::LogRatio(if zero {
             f64::NEG_INFINITY
         } else if self.metric == Metric::Rmse {

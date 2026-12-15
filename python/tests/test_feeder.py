@@ -164,3 +164,41 @@ def test_month_boundary_paired_support():
         assert board.paired("load", model)["audit"]["paired_days"] == 3
     with pytest.raises(ValueError, match="unknown baseline.*pooled-vanilla"):
         pc.forecast("pool-vanilla", load, day=DAY, **GRID)
+
+
+@pytest.mark.parametrize("rate", [None, .1])
+def test_sparse_replay_uses_aligned_observations(rate):
+    model = pc.Archive("external", tz="UTC", step_minutes=60, levels=GRID["levels"])
+    load = np.tile(np.arange(24, dtype=float), 59)
+    for lag in (3, 2, 0):
+        day = DAY - dt.timedelta(days=lag)
+        issue = dt.datetime.combine(day, dt.time(10), tzinfo=dt.timezone.utc) - dt.timedelta(days=1)
+        model.add(day, issue, np.repeat(np.arange(24)[:, None], 3, axis=1))
+    load[-96 + 4] = load[-72 + 9] = np.nan
+    with pytest.raises(ValueError, match="complete calibration days"):
+        pc.forecast(pc.Conformal(model, 2, lookback=3), load, day=DAY, **GRID)
+    sparse = pc.Conformal(model, 2, rate=rate, lookback=3, min_observed=.95)
+    forecast = pc.forecast(sparse, load, day=DAY, **GRID)
+    np.testing.assert_array_equal(forecast, np.repeat(np.arange(24)[:, None], 3, axis=1))
+    board = pc.Board(reference="external")
+    board.run("load", load, first=DAY, last=DAY, models=[model, sparse], **GRID)
+    assert not board.failures
+    assert any("min=0.95" in r["model"] for r in board.rank().rows)
+
+
+@pytest.mark.parametrize("share", [True, np.bool_(False), None, "0.95", 0, -.1, 1.01, np.inf, np.nan])
+def test_invalid_observed_fraction(share):
+    with pytest.raises(ValueError, match="min_observed"):
+        pc.Conformal("vanilla", 14, min_observed=share)
+
+
+def test_absent_feeder_audit():
+    board = pc.Board(reference="open")
+    for series, model in [("A", "open"), ("A", "mine"), ("B", "open"), ("C", "mine")]:
+        board.add(series, model, DAY, np.ones((24, 3)), np.zeros(24),
+                  step_minutes=60, tz="UTC", levels=GRID["levels"])
+    row = next(r for r in board.rank().rows if r["model"] == "mine")
+    assert row["relative"] is row["skill"] is None
+    assert {a["series"]: a["reason"] for a in row["audit"]} == {
+        "A": None, "B": "no candidate scores on eligible days", "C": "no reference scores on eligible days"
+    }

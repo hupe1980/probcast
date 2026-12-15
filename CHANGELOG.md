@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.10.0 (2026-12-15)
+
+### Added
+
+- `Conformal::with_min_observed` and Python’s `min_observed` accept gaps
+  within calibration days. The default requires complete observations.
+
+### Changed
+
+- Per-series audit reasons distinguish missing candidate or reference scores,
+  missing truth and disjoint dates. Callers matching “no overlap” should
+  use the audit counts to identify which side scored.
+
+### Fixed
+
+- Pairwise skill is independent of series order when an opponent has
+  zero loss on one series and no shared days on another.
+
 ## 0.9.0 (2026-12-15)
 
 ### Breaking changes

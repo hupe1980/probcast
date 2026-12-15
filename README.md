@@ -1,6 +1,6 @@
 # probcast
 
-Score and backtest probabilistic forecasts of electricity demand, solar and wind generation, and prices in Rust and Python.
+Score, calibrate and backtest probabilistic forecasts of electricity demand, solar and wind generation, and prices in Rust and Python.
 
 [![CI](https://github.com/hupe1980/probcast/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/probcast/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/probcast.svg)](https://crates.io/crates/probcast)
@@ -54,7 +54,10 @@ fn main() -> Result<(), probcast::Error> {
 ## Reading a comparison
 
 A relative weighted interval score (WIS) of 0.94 means 6% lower loss than the
-reference. Check `row.audit` for paired days, missing data and excluded forecasts.
+reference. Every series needs at least one paired day and positive total
+reference loss on shared days. If `row.relative` is `None`, check each
+`row.audit` entry for the series and reason. Missing bounds leave the
+comparison inconclusive.
 
 For one feeder, `board.paired("load", "mine", Metric::PeakMagnitude)?` compares
 peak errors and interval coverage on shared days. A negative difference favours
@@ -62,7 +65,9 @@ the candidate. A perfect reference allows a difference but makes the ratio undef
 
 Keep missing readings on the grid as `f64::NAN`. WIS uses observed slots,
 daily peak scores require complete days and alarms skip affected windows.
-Outages during peaks can bias the comparison.
+For calibration, `Conformal::new(&raw, 14)?.within(21)?.with_min_observed(0.95)?`
+selects the latest 14 days with at least 95% of slots observed in three weeks.
+The default requires complete days. Gaps during peaks can bias results.
 
 ## Choose a workflow
 

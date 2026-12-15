@@ -1,6 +1,6 @@
 +++
 title = "Feeder forecasts"
-description = "Compare weather baselines for short load histories, recalibrate forecasts and score peak alarm F1 with missing meter readings in Rust and Python."
+description = "Calibrate load forecasts with missing meter readings in Rust and Python. Compare weather baselines and score peak alarms on complete windows."
 weight = 42
 
 [extra]
@@ -124,15 +124,41 @@ meters. A direct Rust call needs a task from `Cutoff::task`.
 |---|---|---|
 | Pool 14 consecutive complete days | `Conformal::new(&raw, 14)?` | `pc.Conformal("vanilla", 14)` |
 | Find 14 complete days in 21 | `.within(21)?` | `lookback=21` |
+| Accept days with at least 95% of slots observed | `.with_min_observed(0.95)?` | `min_observed=.95` |
 | Track coverage day by day | `.tracked(0.05)?` | `rate=.05` |
 
 Each delivery needs one model call per selected day plus one for delivery.
 The limit is 366 days and ten million past quantile values. Tracking restarts
 each window. See [calibration assumptions](@/docs/diagnostics.md#repairing-miscalibration).
 
-A longer search skips incomplete outcomes only. Too few complete days or any
-failed forecast causes refusal. Check whether gaps coincide with peaks.
-A calibration day needs complete outcomes even when Vanilla can fit its history.
+### How do I calibrate with missing meter readings?
+
+Keep gaps as NaN. To use the latest 14 days with at least 95% of readings
+in a 21-day window, combine the two settings.
+
+{% <rust> %}
+```rust
+use probcast::{Conformal, Vanilla};
+
+let raw = Vanilla;
+let calibrated = Conformal::new(&raw, 14)?.within(21)?.with_min_observed(0.95)?;
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+```python
+calibrated = pc.Conformal("vanilla", 14, lookback=21, min_observed=.95)
+```
+
+The minimum is in (0, 1] and defaults to 1. At 95%, a quarter-hour day
+needs 92 of 96 readings. Berlin clock changes require 88 of 92 in spring
+and 95 of 100 in autumn. Each day needs a full time grid.
+
+Pooling weights observed slots equally. Tracking updates once per day.
+Too few qualifying days or a failed forecast for a selected day stops
+calibration. Gaps during peaks can bias coverage.
+
+### Delayed weather
 
 For delayed weather use `Publications::from_receipts` or Python’s `received_at`.
 Rust models read `task.covariate("temperature", start)`. The latest eligible

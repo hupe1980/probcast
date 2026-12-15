@@ -240,3 +240,63 @@ fn bounded_search_requires_exactly_the_requested_number_of_complete_days() -> Re
     assert!(Conformal::new(&Broken, 1)?.within(3)?.forecast(&task).is_err());
     Ok(())
 }
+
+#[test]
+fn sparse_days_use_observed_residuals_and_original_issues() -> Result<()> {
+    let model = Probe::default();
+    let target = Day::berlin(date(2026, 6, 10))?;
+    let start = target.start() - SignedDuration::from_hours(24 * 6);
+    let levels = Levels::new(&[0.25, 0.5])?;
+    let mut y = [0.; 6 * 96];
+    // The latest qualifying days have 92 positive and 93 negative residuals.
+    for (i, gaps, value) in [(1, 0, 100.), (2, 4, 2.), (3, 5, 50.), (4, 3, -1.)] {
+        y[i * 96..i * 96 + gaps].fill(f64::NAN);
+        y[i * 96 + gaps..(i + 1) * 96].fill(value);
+    }
+    let task = Cutoff::Metered(10, 0).task(Series::new(start, 15, &y)?, &target, &levels)?;
+    let sparse = Conformal::new(&model, 2)?.with_min_observed(0.95)?.within(4)?;
+    assert_eq!(sparse.name(), "conformal(probe,2of4,min=0.95)");
+    assert_eq!(sparse.forecast(&task)?.values(), &[-1.; 192]);
+    let calls = model.seen.take();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].0, task.issued_at - SignedDuration::from_hours(96));
+    assert_eq!(calls[1].0, task.issued_at - SignedDuration::from_hours(48));
+    let tracked = sparse.tracked(0.25)?;
+    assert_eq!(
+        tracked.name(),
+        Conformal::new(&model, 2)?.tracked(0.25)?.within(4)?.with_min_observed(0.95)?.name()
+    );
+    // With step 0.25 and maximum absolute residual 2, the daily updates
+    // at level 0.25 are +0.125 and -0.375. The median updates cancel.
+    assert!(tracked.forecast(&task)?.rows().all(|row| row == [-0.25, 0.]));
+    assert_eq!(model.seen.take(), calls);
+    let err = Conformal::new(&model, 2)?.within(3)?.with_min_observed(0.97)?.forecast(&task).unwrap_err();
+    assert!(err.to_string().contains("0.97") && err.to_string().contains("found 0"));
+    assert!(model.seen.borrow().is_empty());
+    let broken = Conformal::new(&Broken, 1)?.within(4)?.with_min_observed(0.95)?;
+    assert!(broken.forecast(&task).unwrap_err().to_string().contains("missing weather"));
+    Ok(())
+}
+
+#[test]
+fn observed_fraction_uses_the_physical_day() -> Result<()> {
+    let model = Probe::default();
+    for share in [0., -0.5, 1.01, f64::NAN, f64::INFINITY] {
+        assert!(Conformal::new(&model, 1)?.with_min_observed(share).is_err());
+    }
+    let levels = Levels::deciles();
+    for (date, slots) in [(date(2026, 3, 31), 92), (date(2026, 10, 27), 100)] {
+        let target = Day::berlin(date)?;
+        let past = target.previous()?.previous()?;
+        let start = past.start() - SignedDuration::from_hours(48);
+        let mut y = vec![1.; 96 * 3 + slots];
+        y[192..197].fill(f64::NAN);
+        let task = Cutoff::Metered(10, 0).task(Series::new(start, 15, &y)?, &target, &levels)?;
+        let wrapper = Conformal::new(&model, 1)?.with_min_observed(0.95)?;
+        assert_eq!(wrapper.forecast(&task).is_ok(), slots == 100);
+        y[192..192 + slots].fill(f64::NAN);
+        let task = Cutoff::Metered(10, 0).task(Series::new(start, 15, &y)?, &target, &levels)?;
+        assert!(wrapper.with_min_observed(f64::MIN_POSITIVE)?.forecast(&task).is_err());
+    }
+    Ok(())
+}

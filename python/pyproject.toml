@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "probcast"
 dynamic = ["version"]
-description = "Backtest probabilistic energy forecasts with NumPy and Rust. Compare weighted interval scores, coverage and peak load alarms."
+description = "Score, calibrate and backtest probabilistic energy forecasts with NumPy and Rust. Compare WIS, coverage and peak load alarms."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"

@@ -788,11 +788,13 @@ class Covariates:
 
 @dataclass(frozen=True)
 class Conformal:
-    """Reforecast the last complete local days at their original cutoffs.
+    """Reforecast recent local days at their original cutoffs.
 
     Supply rate in (0, 1] for chronological tracking. Requires a cutoff schedule
-    and complete observations. Set lookback to search a longer span for the
-    requested number of complete days. A failed historical forecast fails the target day.
+    and a full grid. Set min_observed=.95 to accept days with at least 95% of
+    slots observed. NaN slots are skipped. The default requires complete days.
+    Set lookback to search a longer span for the requested number of qualifying
+    days. A failed historical forecast fails the target day.
     """
 
     model: str | Archive | CalendarClimatology
@@ -800,6 +802,7 @@ class Conformal:
     rate: float | None = None
     _: KW_ONLY
     lookback: int | None = None
+    min_observed: float = 1.0
 
     def __post_init__(self) -> None:
         if isinstance(self.days, bool) or not isinstance(self.days, (int, np.integer)) or not 1 <= self.days <= 366:
@@ -809,7 +812,14 @@ class Conformal:
             or not self.days <= self.lookback <= 366
         ):
             raise ValueError("calibration lookback must be an integer from days through 366")
-        if self.rate is not None and not 0 < self.rate <= 1:
+
+        def fraction(value: object) -> bool:
+            return (not isinstance(value, bool) and isinstance(value, (int, float, np.integer, np.floating))
+                    and 0 < value <= 1 and float(value) > 0)
+
+        if not fraction(self.min_observed):
+            raise ValueError("min_observed must be in (0, 1]")
+        if self.rate is not None and not fraction(self.rate):
             raise ValueError("tracking rate must be in (0, 1]")
         if not isinstance(self.model, (str, Archive, CalendarClimatology)):
             raise ValueError("expected a baseline name, CalendarClimatology or Archive")
@@ -848,7 +858,7 @@ class PeakClassification:
 
 
 _Model = str | Archive | CalendarClimatology | Conformal
-_Spec = tuple[str | _Archive | _probcast.Calendar, tuple[int, int, float | None] | None]
+_Spec = tuple[str | _Archive | _probcast.Calendar, tuple[int, int, float | None, float] | None]
 
 
 def _model(model: _Model, cutoff: str | None, first: _dt.date, last: _dt.date, delay: int = 0) -> _Spec:
@@ -857,7 +867,7 @@ def _model(model: _Model, cutoff: str | None, first: _dt.date, last: _dt.date, d
         if cutoff is None:
             raise ValueError("Conformal requires a cutoff schedule")
         span = int(model.lookback or model.days)
-        settings = (int(model.days), span, model.rate)
+        settings = (int(model.days), span, model.rate, model.min_observed)
         if isinstance(model.model, CalendarClimatology):
             lookback = span + int(cutoff.startswith("metered@")) + delay
             if first.toordinal() <= lookback:
@@ -974,6 +984,8 @@ class Board:
         """Rank by mae, rmse, wis, pinball, peak-magnitude, peak-at-observed
         or peak-timing (elapsed minutes). Peak metrics require complete days.
         Rows include interval coverage over all scored observations.
+        Relative loss requires paired scores and positive reference loss on every
+        series. Check each entry in row["audit"] for its series and reason.
         Use summary() to omit the failure list.
         """
         return self._board.rank(metric)

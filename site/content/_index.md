@@ -1,6 +1,6 @@
 +++
 title = "probcast"
-description = "Backtest probabilistic load, solar, wind and electricity price forecasts in Rust and Python. Compare weighted interval scores, coverage and peak alarms."
+description = "Score and calibrate probabilistic energy forecasts in Rust and Python. Backtest load, solar, wind and electricity prices with WIS, coverage and peak alarms."
 template = "index.html"
 
 [[extra.faq]]
@@ -36,8 +36,12 @@ q = "Which weather baseline works with short load histories?"
 a = "Use PooledVanilla when the delivery month is absent from history. It shares temperature effects across months. Both Vanilla models require temperature for every delivery slot."
 
 [[extra.faq]]
-q = "How do I recalibrate a forecast without look-ahead?"
-a = "Use Conformal to replay completed days at their original cutoffs. Supply publication and receipt times so earlier forecasts cannot use later revisions."
+q = "How do I calibrate load forecasts with missing meter readings?"
+a = "Set min_observed to 0.95 in Python or call with_min_observed(0.95) in Rust. Conformal then uses days with at least 92 of 96 readings and skips missing slots."
+
+[[extra.faq]]
+q = "Why is my relative score missing?"
+a = "Every series needs a shared scoring day and positive total reference loss on shared days. Check the row’s audit for the affected series and reason."
 
 [[extra.faq]]
 q = "Which forecast counts at the cutoff?"

@@ -985,7 +985,7 @@ impl Covariates {
     }
 }
 
-type ModelSpec<'a> = (Model<'a>, Option<(usize, usize, Option<f64>)>);
+type ModelSpec<'a> = (Model<'a>, Option<(usize, usize, Option<f64>, f64)>);
 
 // Keep borrowed archives and calendars alive for the entire run. Construct each
 // wrapper once, including when both stress boards share a model.
@@ -1012,9 +1012,10 @@ fn with_models<T>(
     let mut wrappers = Vec::new();
     for (base, (_, settings)) in bases.iter().zip(specs) {
         wrappers.push(match settings {
-            Some((days, lookback, rate)) => {
+            Some((days, lookback, rate, min_observed)) => {
                 let model = probcast::Conformal::new(*base, *days)
                     .and_then(|m| m.within(*lookback))
+                    .and_then(|m| m.with_min_observed(*min_observed))
                     .map_err(refused)?;
                 Some(if let Some(rate) = rate { model.tracked(*rate).map_err(refused)? } else { model })
             }

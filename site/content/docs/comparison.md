@@ -1,6 +1,6 @@
 +++
 title = "Comparison"
-description = "Compare models on shared days. Measure peak load errors, interval coverage and relative forecast accuracy with paired bootstrap intervals."
+description = "Compare energy forecasts on shared days. Interpret relative WIS, peak load errors and bootstrap intervals, and find out why a score is missing."
 weight = 40
 
 [extra]
@@ -151,20 +151,27 @@ The bounds are the 2.5th and 97.5th percentiles of the differences.
 
 ## When a ratio or interval is unavailable
 
-Check `row.audit` for shared days and exclusions by series. Manual input
-covers only the dates submitted.
+Every series needs **at least one paired day** and **positive total reference
+loss** on shared days. Dates can differ across series. One feeder with no
+paired days rules out the entire ranking row’s relative score.
+
+Check `row.audit` in Rust or `row["audit"]` in Python for the affected series,
+reason and paired counts. See `ranking.failures` for forecast errors.
+
+Skill includes only pairs with overlap on every series. It requires finite
+mean log ratios for both the candidate and reference.
 
 | Condition | Result |
 |---|---|
-| No shared observations | No comparison for that series |
+| No paired day on any one series | No aggregate relative score |
 | Zero total reference loss on shared days | The difference is available. The ratio is undefined. |
 | Zero candidate loss and positive reference loss | The ratio is zero. |
 | Only one paired day in a contributing series | Point estimate only |
 | A draw has no shared days | No bounds for that estimate |
 | A draw has zero reference loss | No ratio bounds. Difference bounds can still be available. |
 
-Compare `estimate.valid_draws` with `ranking.resamples`. Missing bounds give
-no evidence of a tie.
+Compare `estimate.valid_draws` with `ranking.resamples`. Missing scores or
+bounds give no evidence of a tie.
 
 ## When nearby days move together
 

@@ -230,8 +230,8 @@ board.failures                                   # [{"series", "model", "day", "
 forecasts are issued the day before, and [what was known then](@/docs/baselines.md#issue-times-no-look-ahead).
 An archive answers with the latest issue received by the cut-off. For an external forecast
 without versions use `board.add(series, model, day, forecast, observed, levels=levels, tz=tz, step_minutes=15)`.
-All models share the ordered truth, including NaN positions. Read `ranking.rows[0]["audit"]`
-for exclusions and paired counts. `ranking.summary()` returns a string with
+All models share the ordered truth, including NaN positions. If `row["relative"]` is `None`,
+check `row["audit"]` for [excluded series and reasons](@/docs/comparison.md#when-a-ratio-or-interval-is-unavailable). `ranking.summary()` returns a string with
 the table and metric diagnostics. The full report adds the grouped failures.
 Peak tables omit quantile calibration. Each row still includes `"calibration"`.
 
