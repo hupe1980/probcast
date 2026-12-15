@@ -1,7 +1,7 @@
 //! Shared case accounting and paired uncertainty for rankings and stress reports.
 use crate::{
-    Board, Error, Estimate, Metric, RESAMPLES, Result,
-    board::{SEED, percentiles},
+    Board, Coverage, Error, Estimate, Metric, RESAMPLES, Result, Scores,
+    board::{SEED, coverage, percentiles},
     stats::SplitMix64,
 };
 use jiff::civil::Date;
@@ -18,13 +18,15 @@ pub struct Audit {
     pub paired_slots: usize,
     /// Dates with no observed value.
     pub missing_truth: usize,
+    /// Partially observed dates excluded from daily peak metrics.
+    pub incomplete_truth: usize,
     /// Neither loss available despite observed truth.
     pub both_unavailable: usize,
     /// Only the candidate loss unavailable.
     pub candidate_unavailable: usize,
     /// Only the reference loss unavailable.
     pub reference_unavailable: usize,
-    /// Reason this series cannot support a point estimate.
+    /// Reason this series cannot support a loss ratio. A difference may still exist.
     pub reason: Option<&'static str>,
 }
 
@@ -58,6 +60,158 @@ pub struct Comparison {
     pub rows: Vec<ComparisonRow>,
 }
 
+/// Losses and central interval coverage on the same dates of one series.
+/// See [`Board::paired`] for an example.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Paired {
+    /// Requested loss.
+    pub metric: Metric,
+    /// Candidate model.
+    pub model: String,
+    /// Board reference.
+    pub reference: String,
+    /// Shared dates, exclusions and any reason a ratio would be unavailable.
+    pub audit: Audit,
+    /// Candidate loss on shared cases.
+    pub mean: Option<f64>,
+    /// Reference loss on those same cases.
+    pub reference_mean: Option<f64>,
+    /// Candidate minus reference, in score units. Negative favours the candidate.
+    pub difference: Option<Estimate>,
+    /// Candidate interval hits on paired dates, widest first.
+    pub coverage: Vec<Coverage>,
+    /// Reference hits on the same observations.
+    pub reference_coverage: Vec<Coverage>,
+}
+
+const MAX_DATES: usize = 100_000;
+
+/// Keep the rounding residual separate until after subtraction. Neumaier
+/// (1974, Algorithm IV), as described by Ogita, Rump & Oishi (2005, §4).
+#[derive(Default)]
+struct LossSum {
+    sum: f64,
+    residual: f64,
+}
+
+impl LossSum {
+    fn add(&mut self, value: f64) {
+        let next = self.sum + value;
+        self.residual +=
+            if self.sum >= value { (self.sum - next) + value } else { (value - next) + self.sum };
+        self.sum = next;
+    }
+    fn total(&self) -> f64 {
+        self.sum + self.residual
+    }
+}
+
+/// Difference of pooled losses (Diebold & Mariano 1995, §1). For RMSE use
+/// the difference of squares identity to avoid subtracting nearby roots.
+fn paired_means(metric: Metric, x: &LossSum, y: &LossSum, n: usize) -> Result<(f64, f64, f64)> {
+    let a = metric.mean(x.total(), n)?;
+    let b = metric.mean(y.total(), n)?;
+    let delta = (x.sum - y.sum) + (x.residual - y.residual);
+    let scale = if metric == Metric::Rmse && a + b > 0. { a + b } else { 1. };
+    #[expect(clippy::cast_precision_loss, reason = "bounded panel counts")]
+    let difference = delta / scale / n as f64;
+    if !difference.is_finite() || (difference == 0. && delta != 0.) {
+        return Err(Error::Arithmetic { metric: metric.name(), stage: "paired difference", row: None });
+    }
+    Ok((a, b, difference))
+}
+
+impl Board {
+    /// Compare one model with the board reference on a single series, without
+    /// refitting models or computing ratings. A perfect reference still permits
+    /// a difference. Missing overlap leaves the means and difference absent.
+    ///
+    /// Both models share each draw of this series’ dates (Bellier et al. 2023,
+    /// §3d and appendix, adapted to independent days per Genov et al. 2026, §3.7).
+    /// The 95% interval requires two paired dates and all draws to be valid.
+    ///
+    /// ```
+    /// use probcast::{Board, Day, Levels, Metric, Quantiles, jiff::civil::date};
+    /// let day = Day::berlin(date(2026, 6, 1))?;
+    /// let mut board = Board::new().with_reference("open");
+    /// for (name, value) in [("mine", 3.), ("open", 0.)] {
+    ///     let q = Quantiles::from_rows(Levels::new(&[0.5])?, [[value]; 96])?;
+    ///     board.add("feeder", name, &day, &q, &[0.; 96])?;
+    /// }
+    /// let pair = board.paired("feeder", "mine", Metric::PeakMagnitude)?;
+    /// assert_eq!(pair.difference.unwrap().value, 3.);
+    /// assert_eq!(pair.audit.reason, Some("zero reference loss"));
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// Refuses unknown series or candidate names, more than 100,000 dates
+    /// and unrepresentable arithmetic.
+    pub fn paired(&self, series: &str, model: &str, metric: Metric) -> Result<Paired> {
+        let truth = self.truth.get(series).ok_or_else(|| invalid(&format!("unknown series {series:?}")))?;
+        if !self.models.contains(model) {
+            return Err(invalid(&format!("unknown candidate {model:?}")));
+        }
+        if truth.days.len() > MAX_DATES {
+            return Err(invalid("comparison exceeds 100000 dates"));
+        }
+        let panel =
+            Panel { candidate: self, reference: None, metric, dates: truth.days.keys().copied().collect() };
+        let mut candidate = Vec::new();
+        let mut reference = Vec::new();
+        let pair = panel.pair(series, model, false, |a, b| {
+            candidate.push(a);
+            reference.push(b);
+        })?;
+        let mut result = Paired {
+            metric,
+            model: model.into(),
+            reference: self.reference().into(),
+            coverage: coverage(&candidate),
+            reference_coverage: coverage(&reference),
+            audit: pair.audit,
+            mean: None,
+            reference_mean: None,
+            difference: None,
+        };
+        if pair.totals.is_empty() {
+            return Ok(result);
+        }
+        let means = |w: &[u32]| -> Result<Option<(f64, f64, f64)>> {
+            let (mut x, mut y, mut n) = (LossSum::default(), LossSum::default(), 0);
+            for (&(i, a, b), scores) in pair.totals.iter().zip(&candidate) {
+                x.add(a * f64::from(w[i]));
+                y.add(b * f64::from(w[i]));
+                n += w[i] as usize * if metric.daily() { 1 } else { scores.cases };
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            paired_means(metric, &x, &y, n).map(Some)
+        };
+        let mut w = vec![1; panel.dates.len()];
+        let Some((a, b, delta)) = means(&w)? else { return Err(invalid("empty paired sample")) };
+        let mut rng = SplitMix64(SEED);
+        let mut draws = Vec::with_capacity(RESAMPLES);
+        for _ in 0..RESAMPLES {
+            weights(&mut w, 1, || rng.below(panel.dates.len()));
+            if let Some((_, _, d)) = means(&w)? {
+                draws.push(d);
+            }
+        }
+        result.mean = Some(a);
+        result.reference_mean = Some(b);
+        result.difference = Some(estimate(delta, draws, result.audit.paired_days >= 2));
+        Ok(result)
+    }
+
+    fn scores_for(&self, series: &str, model: &str) -> impl Iterator<Item = (Date, &Scores)> {
+        let key = |date| (series.to_owned(), model.to_owned(), date);
+        self.entries().range(key(Date::MIN)..=key(Date::MAX)).map(|((_, _, date), s)| (*date, s))
+    }
+}
+
 pub(crate) struct Panel<'a> {
     candidate: &'a Board,
     reference: Option<&'a Board>,
@@ -85,25 +239,43 @@ impl<'a> Panel<'a> {
             .collect();
         // Bound both the day weights and the dense ranking table before allocation.
         let cells = dates.len().saturating_mul(candidate.truth.len()).saturating_mul(candidate.models.len());
-        if cells > 5_000_000 || dates.len() > 100_000 {
+        if cells > 5_000_000 || dates.len() > MAX_DATES {
             return Err(invalid("comparison exceeds 5 million model-series-date cells or 100000 dates"));
         }
         Ok(Self { candidate, reference, metric, dates })
     }
 
-    fn pair(&self, series: &str, model: &str, strict: bool) -> Result<Pair> {
+    fn pair(
+        &self,
+        series: &str,
+        model: &str,
+        strict: bool,
+        mut matched: impl FnMut(&'a Scores, &'a Scores),
+    ) -> Result<Pair> {
         let reference = self.reference.unwrap_or(self.candidate);
         let reference_model = if self.reference.is_some() { model } else { reference.reference() };
         let truth = &self.candidate.truth[series];
         let mut audit = Audit { series: series.into(), ..Audit::default() };
         let mut totals = Vec::new();
         let mut unsupported = false;
+        // Both score ranges are ordered subsets of the candidate calendar.
+        let mut left = self.candidate.scores_for(series, model).peekable();
+        let mut right = reference.scores_for(series, reference_model).peekable();
         for (i, &day) in self.dates.iter().enumerate() {
             let Some(y) = truth.days.get(&day) else { continue };
-            let a = self.candidate.get(series, model, day);
-            let b = reference.get(series, reference_model, day);
+            let a = left.next_if(|(d, _)| *d == day).map(|(_, s)| s);
+            let b = right.next_if(|(d, _)| *d == day).map(|(_, s)| s);
+            if self.metric.daily() && a.or(b).map_or_else(|| y.iter().any(|v| v.is_nan()), |s| s.missing > 0)
+            {
+                if y.iter().all(|v| v.is_nan()) {
+                    audit.missing_truth += 1;
+                } else {
+                    audit.incomplete_truth += 1;
+                }
+                continue;
+            }
             let mut loss = |s: &crate::Scores| -> Result<Option<f64>> {
-                let Some(t) = self.metric.total(s) else {
+                let Some(t) = self.metric.total(s, truth.grid.step_minutes()) else {
                     unsupported = true;
                     return Ok(None);
                 };
@@ -120,10 +292,11 @@ impl<'a> Panel<'a> {
             };
             let x = a.map(&mut loss).transpose()?.flatten();
             let z = b.map(&mut loss).transpose()?.flatten();
-            match (x, z) {
-                (Some(x), Some(z)) => {
+            match (x.zip(a), z.zip(b)) {
+                (Some((x, a)), Some((z, b))) => {
+                    matched(a, b);
                     audit.paired_days += 1;
-                    audit.paired_slots += a.map_or(0, |s| s.cases);
+                    audit.paired_slots += a.cases;
                     totals.push((i, x, z));
                 }
                 (None, None) if y.iter().all(|v| v.is_nan()) => audit.missing_truth += 1,
@@ -143,6 +316,8 @@ impl<'a> Panel<'a> {
             Some("reference absent")
         } else if unsupported {
             Some("metric unavailable for these levels")
+        } else if totals.is_empty() && audit.incomplete_truth > 0 {
+            Some("no overlap on complete days")
         } else if totals.is_empty() {
             Some("no overlap")
         } else if totals.iter().all(|t| t.2 == 0.) {
@@ -173,7 +348,7 @@ impl<'a> Panel<'a> {
                 .candidate
                 .truth
                 .keys()
-                .map(|s| self.pair(s, model, block.is_some()))
+                .map(|s| self.pair(s, model, block.is_some(), |_, _| {}))
                 .collect::<Result<Vec<_>>>()?;
             let point = if pairs.is_empty() || pairs.iter().any(|p| p.audit.reason.is_some()) {
                 None
@@ -198,7 +373,8 @@ impl<'a> Panel<'a> {
             .into_iter()
             .map(|(model, pairs, point, draws)| ComparisonRow {
                 model: model.clone(),
-                estimate: point.map(|value| estimate(value, draws)),
+                estimate: point
+                    .map(|value| estimate(value, draws, pairs.iter().all(|p| p.audit.paired_days >= 2))),
                 audit: pairs.into_iter().map(|p| p.audit).collect(),
             })
             .collect();
@@ -232,9 +408,9 @@ fn weights(w: &mut [u32], len: usize, mut start: impl FnMut() -> usize) {
     }
 }
 
-fn estimate(value: f64, samples: Vec<f64>) -> Estimate {
+fn estimate(value: f64, samples: Vec<f64>, enough_days: bool) -> Estimate {
     let valid_draws = samples.len();
-    let bounds = (valid_draws == RESAMPLES).then(|| percentiles(samples));
+    let bounds = (enough_days && valid_draws == RESAMPLES).then(|| percentiles(samples));
     Estimate { value, valid_draws, low: bounds.map(|b| b.0), high: bounds.map(|b| b.1) }
 }
 
@@ -280,6 +456,23 @@ fn relative(pairs: &[Pair], metric: Metric, w: &[u32]) -> Result<Option<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_series_refused_before_sampling() {
+        use crate::{Day, Levels, Quantiles};
+        let mut b = Board::new();
+        let day = Day::berlin(Date::constant(2026, 1, 1)).unwrap();
+        let q = Quantiles::new(Levels::new(&[0.5]).unwrap(), vec![1.; 96]).unwrap();
+        b.add("a", "mine", &day, &q, &[0.; 96]).unwrap();
+        let days = &mut b.truth.get_mut("a").unwrap().days;
+        let mut d = day.date();
+        for _ in 0..MAX_DATES {
+            d = d.tomorrow().unwrap();
+            days.insert(d, Vec::new());
+        }
+        let error = b.paired("a", "mine", Metric::Mae).unwrap_err();
+        assert!(error.to_string().contains("100000 dates"));
+    }
+
     #[test]
     fn exhaustive_circular_pairs() {
         let x = [1., 2., 4., 8.];

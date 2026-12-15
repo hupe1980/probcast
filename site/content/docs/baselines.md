@@ -1,10 +1,10 @@
 +++
 title = "Baselines"
-description = "Choose a baseline for metered data or electricity prices. Replay vendor issues and delayed measurements at the decision cutoff."
+description = "Choose load and price baselines by cutoff, group holidays with similar days and replay vendor forecasts without look-ahead."
 weight = 30
 
 [extra]
-seo_title = "Naive and conformal baselines for energy forecasts"
+seo_title = "Energy forecast baselines by cutoff and calendar"
 +++
 
 Choose a reference that can forecast at the actual issue time. The built-in baselines use only the series’ own history.
@@ -44,17 +44,46 @@ time on the day before delivery, and the kind of series, which decides what was 
 11:30 is EnergyBench's issue time, half an hour before the day-ahead auction closes (arXiv
 2611.07784, §3.2). For any other instant, `Task::prices` and `Task::metered` take one.
 
-For metered data at 11:30, yesterday afternoon is unavailable. Python boards and
-stress tests default to `pc.METERED_BASELINES` (two-day, weekly and climatology).
-Price runs use `pc.PRICE_BASELINES` (daily, weekly, blend and climatology).
-The matching Rust lists are `Baseline::METERED` and `Baseline::PRICES`.
-Explicitly requesting all five with `pc.BASELINES` includes the daily and blend
-refusals on metered data.
+**Which baselines work at 10:00?** For metered load, use
+`Cutoff::Metered(10, 0).baselines()` or `pc.baselines("metered@10:00")`.
+Both select two-day, weekly and climatology. Daily and blend need yesterday
+afternoon's readings, which have yet to arrive.
+
+Python boards and stress tests choose `pc.METERED_BASELINES` or
+`pc.PRICE_BASELINES` by cutoff. Rust exposes `Baseline::METERED` and
+`Baseline::PRICES`. Gaps in history can still prevent a forecast.
 
 The two-day lag adapts [seasonal naïve forecasting](https://otexts.com/fpp3/simple-methods.html)
 to the last full day available at this issue time. Across a clock change, the lag
 can be 47 or 49 hours. The weekly baseline remains the default reference.
 See the [annual replay](@/docs/season.md) for missing data and actual comparisons.
+
+## Calendar climatology
+
+Use `CalendarClimatology` to compare like days. Supply a function of the delivery
+zone's civil date. Equal integers from 0 to 255 group dates together. Each slot
+uses empirical type 7 quantiles from matching dates in the previous 56 days.
+Seven observed values per slot are required. If a holiday class is too rare,
+group it with Sundays or expect a recorded failure. The caller supplies holidays.
+
+{% <rust> %}
+```rust
+use probcast::{CalendarClimatology, Forecaster, jiff::civil::{Weekday, date}};
+
+let holidays = [date(2026, 1, 6)];
+let model = CalendarClimatology::new(|d| match d.weekday() {
+    _ if holidays.contains(&d) => 2,
+    Weekday::Sunday => 2,
+    Weekday::Saturday => 1,
+    _ => 0,
+});
+assert_eq!(model.name(), "calendar-climatology");
+```
+{% </rust> %}
+
+Pass `&model` alongside the ordinary climatology to measure the effect on the
+same days. In Python the classifier runs once per local date per model per run,
+including the 56 preceding dates.
 
 ## Observation publications
 

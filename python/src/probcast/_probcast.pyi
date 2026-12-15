@@ -6,7 +6,15 @@ PRICE_BASELINES: list[str]
 METERED_BASELINES: list[str]
 
 @final
+class Calendar:
+    def __init__(self, start: str, kinds: bytes) -> None: ...
+
+def baselines(cutoff: str) -> list[str]: ...
+
+@final
 class Scores:
+    @property
+    def peaks(self) -> dict[str, float] | None: ...
     @property
     def cases(self) -> int: ...
     @property
@@ -60,6 +68,8 @@ class GiacominiWhite:
 
 @final
 class Ranking:
+    @property
+    def mcs_reason(self) -> str | None: ...
     @property
     def metric(self) -> str: ...
     @property
@@ -127,6 +137,7 @@ class Publications:
 
 @final
 class Board:
+    def paired(self, series: str, model: str, metric: str) -> dict: ...
     def get(self, series: str, model: str, day: str) -> Scores | None: ...
     def __init__(self, reference: str) -> None: ...
     def add(self, series: str, model: str, day: str, forecast: Any, observed: Any, levels: list[float], tz: str, step_minutes: int) -> None: ...
@@ -138,7 +149,7 @@ class Board:
         step_minutes: int,
         first: str,
         last: str,
-        models: list[str | Archive],
+        models: list[str | Archive | Calendar],
         tz: str,
         day_step_minutes: int,
         levels: list[float],
@@ -162,7 +173,7 @@ class Stress:
         step_minutes: int,
         first: str,
         last: str,
-        models: list[str | Archive],
+        models: list[str | Archive | Calendar],
         tz: str,
         day_step_minutes: int,
         levels: list[float],
@@ -194,7 +205,7 @@ class StressReport:
 
 def score(forecast: Any, observed: Any, levels: list[float], skip_missing: bool) -> Scores: ...
 def forecast(
-    baseline: str,
+    baseline: str | Calendar,
     history: Any,
     start: int,
     step_minutes: int,

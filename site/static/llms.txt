@@ -9,9 +9,11 @@ Install with `cargo add probcast` or `pip install probcast`. Use publication and
 - [Getting started](https://hupe1980.github.io/probcast/docs/getting-started/): install, score, baseline, rank, your own model, lag features across clock changes
 - [Scores](https://hupe1980.github.io/probcast/docs/scores/): definitions and sources
 - [Diagnostics](https://hupe1980.github.io/probcast/docs/diagnostics/): reliability, decomposition, Murphy diagrams, conformal recalibration, quantile tracking
-- [Baselines](https://hupe1980.github.io/probcast/docs/baselines/): baselines, issue times, archived vendor forecasts, ensembles, conformal quantiles for your point forecast
+- [Baselines](https://hupe1980.github.io/probcast/docs/baselines/): issue times, calendar groups, vendor archives and conformal quantiles
 - [Paths](https://hupe1980.github.io/probcast/docs/paths/): scenarios from quantile forecasts, energy and variogram scores, clock-change days
-- [Comparison](https://hupe1980.github.io/probcast/docs/comparison/): boards and every ranking column, the model confidence set, DM and GW tests, stress tests with degraded inputs
+- [Comparison](https://hupe1980.github.io/probcast/docs/comparison/): paired losses, uncertainty intervals, model confidence sets and stress tests
+- [Peak load errors](https://hupe1980.github.io/probcast/docs/comparison/#daily-peaks-and-coverage): magnitude, timing, error at the observed peak and interval coverage
+- [Compare a single feeder](https://hupe1980.github.io/probcast/docs/comparison/#compare-one-feeder-on-shared-dates): signed differences on shared days, including perfect references
 - [EnergyBench](https://hupe1980.github.io/probcast/docs/energybench/): public day-ahead forecasts scored: relative WIS, coverage, reliability, recalibration, paths
 - [Python](https://hupe1980.github.io/probcast/docs/python/): the Python API and timestamped long-column import
 - [Performance](https://hupe1980.github.io/probcast/docs/performance/): release benchmarks and comparison protocol

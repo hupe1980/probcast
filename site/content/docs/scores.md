@@ -1,6 +1,6 @@
 +++
 title = "Scores"
-description = "Pinball loss, coverage, WIS and its components, interval scores and median errors: what each measures and where it comes from."
+description = "Choose a forecast metric for individual quantiles, prediction intervals, median errors or daily peaks."
 weight = 20
 
 [extra]
@@ -67,8 +67,10 @@ coverage (outcomes inside, bounds included), mean width and mean score, widest f
 
 ## The median's errors
 
-When the levels include 0.5: the mean absolute error, the root mean squared error and the bias
-(mean of forecast − outcome; positive means too high). MAE is EnergyBench's headline metric.
+With level 0.5, `scores.median` reports MAE, RMSE and bias. Positive bias
+means the forecast is too high on average. With complete observations,
+`scores.peaks` also measures the maximum, error at the observed maximum and
+timing in rows. For daily errors in minutes, see [peak timing](@/docs/comparison.md#daily-peaks-and-coverage).
 
 ## Missing observations and broken forecasts
 
@@ -84,6 +86,6 @@ explicitly, never a silent repair.
 
 ## What these scores do not see
 
-These scores judge each interval alone. For trajectories over several intervals, see the energy
+Pinball loss and WIS judge each interval alone. For trajectories over several intervals, see the energy
 and variogram scores of [paths](@/docs/paths.md#are-the-paths-any-good). To see *why* a forecast
 scores as it does, see [diagnostics](@/docs/diagnostics.md).

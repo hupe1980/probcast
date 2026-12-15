@@ -5,6 +5,7 @@ use core::str::FromStr;
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
 use crate::stats::quantile_sorted;
@@ -146,7 +147,7 @@ impl Baseline {
             Self::NaiveTwoDay => lagged(2),
             Self::NaiveWeek => lagged(7),
             Self::Blend => lagged(1).into_iter().zip(lagged(7)).map(|(a, b)| f64::midpoint(a, b)).collect(),
-            Self::Climatology => recent(&history, day)
+            Self::Climatology => recent(&history, day, 1..=WINDOW_DAYS)
                 .iter()
                 .map(|seen| if seen.len() < MIN_DAYS { f64::NAN } else { quantile_sorted(seen, 0.5) })
                 .collect(),
@@ -182,13 +183,10 @@ impl Baseline {
     }
 
     fn climatology(history: Series<'_>, day: &Day, levels: &Levels) -> Result<Quantiles> {
-        let recent = recent(&history, day);
-        if recent.iter().any(|seen| seen.len() < MIN_DAYS) {
-            return Err(Self::Climatology
-                .no_forecast(day, "an interval has fewer than 7 values in the previous 28 days"));
-        }
-        let values = recent.iter().flat_map(|seen| levels.iter().map(|l| quantile_sorted(seen, l))).collect();
-        Quantiles::new(levels.clone(), values)
+        let recent = recent(&history, day, 1..=WINDOW_DAYS);
+        empirical(&recent, levels, |_, _| {
+            Self::Climatology.no_forecast(day, "an interval has fewer than 7 values in the previous 28 days")
+        })
     }
 
     fn no_forecast(self, day: &Day, reason: &str) -> Error {
@@ -196,11 +194,64 @@ impl Baseline {
     }
 }
 
-/// For each interval of `day`, the values at its local time on the previous [`WINDOW_DAYS`] days,
+/// Empirical quantiles by local time and caller-defined day kind. Uses the last
+/// eight weeks so even one weekday can supply seven samples per slot after the
+/// cutoff. Type 7 quantiles (Hyndman & Fan 1996, §2, definition 7).
+///
+/// ```
+/// use probcast::{CalendarClimatology, Forecaster};
+/// let calendar = CalendarClimatology::new(|d| u8::from(d.weekday().to_monday_zero_offset() >= 5));
+/// assert_eq!(calendar.name(), "calendar-climatology");
+/// ```
+#[derive(Debug, Clone)]
+pub struct CalendarClimatology<F>(F);
+
+impl<F: Fn(Date) -> u8> CalendarClimatology<F> {
+    /// Dates with equal return values share observations. Use local civil dates.
+    pub fn new(kind: F) -> Self {
+        Self(kind)
+    }
+}
+
+impl<F: Fn(Date) -> u8> Forecaster for CalendarClimatology<F> {
+    fn name(&self) -> &'static str {
+        "calendar-climatology"
+    }
+    fn forecast(&self, task: &Task<'_>) -> Result<Quantiles> {
+        let target = task.day.date();
+        let kind = (self.0)(target);
+        let lags = (1..=56)
+            .filter(|&n| target.checked_sub(jiff::Span::new().days(n)).is_ok_and(|d| (self.0)(d) == kind));
+        let seen = recent(&task.history, task.day, lags);
+        empirical(&seen, task.levels, |slot, count| {
+            Error::no_forecast(
+                self.name(),
+                task.day,
+                format!(
+                    "slot {slot} has {count} values, fewer than 7 for day kind {kind} in the previous 56 days"
+                ),
+            )
+        })
+    }
+}
+
+fn empirical(
+    recent: &[Vec<f64>],
+    levels: &Levels,
+    insufficient: impl FnOnce(usize, usize) -> Error,
+) -> Result<Quantiles> {
+    if let Some((slot, seen)) = recent.iter().enumerate().find(|(_, seen)| seen.len() < MIN_DAYS) {
+        return Err(insufficient(slot, seen.len()));
+    }
+    let values = recent.iter().flat_map(|seen| levels.iter().map(|l| quantile_sorted(seen, l))).collect();
+    Quantiles::new(levels.clone(), values)
+}
+
+/// For each interval of `day`, the values at its local time on the selected prior days,
 /// ascending.
-fn recent(history: &Series<'_>, day: &Day) -> Vec<Vec<f64>> {
+fn recent(history: &Series<'_>, day: &Day, lags: impl Iterator<Item = i32>) -> Vec<Vec<f64>> {
     let mut seen = vec![Vec::with_capacity(WINDOW_DAYS as usize); day.len()];
-    for days in 1..=WINDOW_DAYS {
+    for days in lags {
         for (seen, v) in seen.iter_mut().zip(history.lagged(day, days)) {
             if !v.is_nan() {
                 seen.push(v);

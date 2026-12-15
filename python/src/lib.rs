@@ -60,19 +60,32 @@ fn matrix(obj: &Bound<'_, PyAny>, name: &str, columns: usize) -> PyResult<Vec<f6
     Ok(values)
 }
 
+fn series_audit<'py>(py: Python<'py>, a: &probcast::Audit) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("series", &a.series)?;
+    d.set_item("paired_days", a.paired_days)?;
+    d.set_item("paired_slots", a.paired_slots)?;
+    d.set_item("missing_truth", a.missing_truth)?;
+    d.set_item("incomplete_truth", a.incomplete_truth)?;
+    d.set_item("both_unavailable", a.both_unavailable)?;
+    d.set_item("candidate_unavailable", a.candidate_unavailable)?;
+    d.set_item("reference_unavailable", a.reference_unavailable)?;
+    d.set_item("reason", a.reason)?;
+    Ok(d)
+}
 fn audit<'py>(py: Python<'py>, rows: &[probcast::Audit]) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    rows.iter().map(|a| series_audit(py, a)).collect()
+}
+
+fn coverage<'py>(py: Python<'py>, rows: &[probcast::Coverage]) -> PyResult<Vec<Bound<'py, PyDict>>> {
     rows.iter()
-        .map(|a| {
-            let d = PyDict::new(py);
-            d.set_item("series", &a.series)?;
-            d.set_item("paired_days", a.paired_days)?;
-            d.set_item("paired_slots", a.paired_slots)?;
-            d.set_item("missing_truth", a.missing_truth)?;
-            d.set_item("both_unavailable", a.both_unavailable)?;
-            d.set_item("candidate_unavailable", a.candidate_unavailable)?;
-            d.set_item("reference_unavailable", a.reference_unavailable)?;
-            d.set_item("reason", a.reason)?;
-            Ok(d)
+        .map(|c| {
+            let item = PyDict::new(py);
+            item.set_item("nominal", c.nominal)?;
+            item.set_item("hits", c.hits)?;
+            item.set_item("cases", c.cases)?;
+            item.set_item("coverage", c.coverage)?;
+            Ok(item)
         })
         .collect()
 }
@@ -250,7 +263,18 @@ impl Scores {
         self.0.wis.map(|w| w.underprediction)
     }
 
-    /// One dict per central interval, widest first: nominal, coverage, width, score.
+    /// Absolute errors of the median curve, with timing in rows.
+    #[getter]
+    fn peaks<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(p) = self.0.peaks else { return Ok(None) };
+        let d = PyDict::new(py);
+        d.set_item("magnitude", p.magnitude)?;
+        d.set_item("at_observed", p.at_observed)?;
+        d.set_item("timing_steps", p.timing_steps)?;
+        Ok(Some(d))
+    }
+
+    /// One dict per central interval, widest first: nominal, hits, coverage, width, score.
     #[getter]
     fn intervals<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.0
@@ -260,6 +284,7 @@ impl Scores {
                 let d = PyDict::new(py);
                 d.set_item("nominal", i.nominal)?;
                 d.set_item("coverage", i.coverage)?;
+                d.set_item("hits", i.hits)?;
                 d.set_item("width", i.width)?;
                 d.set_item("score", i.score)?;
                 Ok(d)
@@ -298,7 +323,7 @@ fn score(
 #[pyfunction]
 #[expect(clippy::too_many_arguments, reason = "mirrors the keyword arguments of probcast.forecast")]
 fn forecast(
-    baseline: &str,
+    baseline: Model<'_>,
     history: &Bound<'_, PyAny>,
     start: i64,
     step_minutes: i64,
@@ -308,7 +333,6 @@ fn forecast(
     levels: Vec<f64>,
     known_until: Option<i64>,
 ) -> PyResult<(Vec<f64>, usize)> {
-    let baseline: Baseline = baseline.parse().map_err(refused)?;
     let step_minutes = integer(step_minutes, "step_minutes", "a divisor of 60")?;
     let day_step_minutes = integer(day_step_minutes, "day_step_minutes", "a divisor of 60")?;
     let (values, _) = array(history, "history", 1)?;
@@ -321,7 +345,12 @@ fn forecast(
         Some(t) => Task::metered(history, &day, &levels, timestamp(t, "known_until")?),
         None => Task::prices(history, &day, &levels, day.start()),
     };
-    let q = baseline.forecast(&task).map_err(refused)?;
+    let q = match baseline {
+        Model::Baseline(name) => name.parse::<Baseline>().map_err(refused)?.forecast(&task),
+        Model::Calendar(c) => c.forecast(&task),
+        Model::Archive(a) => a.versions.forecast(&task),
+    }
+    .map_err(refused)?;
     Ok((q.values().to_vec(), q.len()))
 }
 
@@ -338,7 +367,6 @@ fn point(
     day_step_minutes: i64,
     known_until: Option<i64>,
 ) -> PyResult<Vec<f64>> {
-    let baseline: Baseline = baseline.parse().map_err(refused)?;
     let step_minutes = integer(step_minutes, "step_minutes", "a divisor of 60")?;
     let day_step_minutes = integer(day_step_minutes, "day_step_minutes", "a divisor of 60")?;
     let (values, _) = array(history, "history", 1)?;
@@ -348,7 +376,7 @@ fn point(
         history = history.before(timestamp(t, "known_until")?);
     }
     let day = probcast::Day::new(date(day)?, zone(tz)?, day_step_minutes).map_err(refused)?;
-    Ok(baseline.point(history, &day))
+    Ok(baseline.parse::<Baseline>().map_err(refused)?.point(history, &day))
 }
 
 /// The values at the same local time `days` days before each interval of `day`, NaN where missing.
@@ -885,10 +913,57 @@ impl Publications {
     }
 }
 
-/// A model `Board.run` takes: a baseline's name or an archive.
+/// One class per civil date, evaluated once per run outside the scoring loop.
+#[pyclass(frozen)]
+struct Calendar {
+    start: Date,
+    kinds: Vec<u8>,
+}
+
+#[pymethods]
+impl Calendar {
+    #[new]
+    fn new(start: &str, kinds: Vec<u8>) -> PyResult<Self> {
+        Ok(Self { start: date(start)?, kinds })
+    }
+}
+
+impl Forecaster for Calendar {
+    fn name(&self) -> &'static str {
+        "calendar-climatology"
+    }
+    fn forecast(&self, task: &Task<'_>) -> probcast::Result<probcast::Quantiles> {
+        let offset = task.day.date().since(self.start)?.get_days();
+        let index =
+            usize::try_from(offset).ok().filter(|&i| i >= 56 && i < self.kinds.len()).ok_or_else(|| {
+                probcast::Error::no_forecast(self.name(), task.day, "calendar does not span the lookback")
+            })?;
+        let window = &self.kinds[index - 56..=index];
+        let target = task.day.date();
+        probcast::CalendarClimatology::new(|d| {
+            let lag = target.since(d).expect("within eight weeks").get_days().unsigned_abs();
+            window[56 - usize::try_from(lag).expect("at most 56 days")]
+        })
+        .forecast(task)
+    }
+}
+
+#[pyfunction]
+fn baselines(cutoff: &str) -> PyResult<Vec<&'static str>> {
+    Ok(cutoff
+        .parse::<probcast::Cutoff>()
+        .map_err(refused)?
+        .baselines()
+        .iter()
+        .map(Forecaster::name)
+        .collect())
+}
+
+/// A model accepted by the backtest.
 #[derive(FromPyObject)]
 enum Model<'py> {
     Baseline(String),
+    Calendar(PyRef<'py, Calendar>),
     Archive(PyRef<'py, Archive>),
 }
 
@@ -968,6 +1043,32 @@ impl Board {
         failures(py, self.0.failures())
     }
 
+    /// Compare a single series against the configured reference on shared dates.
+    fn paired<'py>(
+        &self,
+        py: Python<'py>,
+        series: &str,
+        model: &str,
+        metric: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let p = self.0.paired(series, model, metric.parse().map_err(refused)?).map_err(refused)?;
+        let d = PyDict::new(py);
+        d.set_item("model", p.model)?;
+        d.set_item("reference", p.reference)?;
+        d.set_item("metric", p.metric.id())?;
+        d.set_item("audit", series_audit(py, &p.audit)?)?;
+        d.set_item("mean", p.mean)?;
+        d.set_item("reference_mean", p.reference_mean)?;
+        d.set_item("difference", p.difference.map(|v| v.value))?;
+        d.set_item("difference_low", p.difference.and_then(|v| v.low))?;
+        d.set_item("difference_high", p.difference.and_then(|v| v.high))?;
+        d.set_item("valid_draws", p.difference.map_or(0, |v| v.valid_draws))?;
+        d.set_item("resamples", probcast::RESAMPLES)?;
+        d.set_item("coverage", coverage(py, &p.coverage)?)?;
+        d.set_item("reference_coverage", coverage(py, &p.reference_coverage)?)?;
+        Ok(d)
+    }
+
     /// Ranks the models by `metric`.
     fn rank(&self, metric: &str) -> PyResult<Ranking> {
         self.0.rank(metric.parse().map_err(refused)?).map(Ranking).map_err(refused)
@@ -1040,13 +1141,14 @@ impl Backtest {
             .iter()
             .map(|m| match m {
                 Model::Baseline(name) => name.parse().map(Some).map_err(refused),
-                Model::Archive(_) => Ok(None),
+                Model::Archive(_) | Model::Calendar(_) => Ok(None),
             })
             .collect::<PyResult<Vec<Option<Baseline>>>>()?;
         let models: Vec<&dyn Forecaster> = models
             .iter()
             .zip(&baselines)
             .filter_map(|(m, b)| match m {
+                Model::Calendar(c) => Some(&**c as &dyn Forecaster),
                 Model::Archive(a) => Some(&a.versions as &dyn Forecaster),
                 Model::Baseline(_) => b.as_ref().map(|b| b as &dyn Forecaster),
             })
@@ -1233,6 +1335,12 @@ impl Ranking {
         &self.0.reference
     }
 
+    /// Reason the model confidence set is unavailable.
+    #[getter]
+    fn mcs_reason(&self) -> Option<&str> {
+        self.0.mcs_reason.as_deref()
+    }
+
     /// Number of series.
     #[getter]
     fn series(&self) -> usize {
@@ -1275,6 +1383,7 @@ impl Ranking {
                 d.set_item("races", r.rating.map(|e| e.races))?;
                 d.set_item("provisional", r.rating.map(|e| e.provisional))?;
                 d.set_item("calibration", r.calibration)?;
+                d.set_item("coverage", coverage(py, &r.coverage)?)?;
                 d.set_item("p_value", r.p_value)?;
                 d.set_item("mcs", r.mcs)?;
                 Ok(d)
@@ -1302,6 +1411,8 @@ impl Ranking {
 #[pyo3(name = "_probcast")]
 fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Scores>()?;
+    m.add_class::<Calendar>()?;
+    m.add_function(wrap_pyfunction!(baselines, m)?)?;
     m.add_class::<Archive>()?;
     m.add_class::<Publications>()?;
     m.add_class::<Board>()?;

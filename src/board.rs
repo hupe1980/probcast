@@ -37,6 +37,12 @@ pub enum Metric {
     Wis,
     /// Mean pinball loss over the levels.
     Pinball,
+    /// Mean absolute difference between daily maxima. See [`crate::PeakErrors`].
+    PeakMagnitude,
+    /// Mean absolute median error at the observed daily peak. See [`crate::PeakErrors`].
+    PeakAtObserved,
+    /// Mean absolute elapsed minutes between daily maxima. See [`crate::PeakErrors`].
+    PeakTiming,
 }
 
 impl Metric {
@@ -48,10 +54,13 @@ impl Metric {
             Self::Rmse => "RMSE",
             Self::Wis => "WIS",
             Self::Pinball => "mean pinball",
+            Self::PeakMagnitude => "peak magnitude",
+            Self::PeakAtObserved => "peak at observed",
+            Self::PeakTiming => "peak timing (min)",
         }
     }
 
-    /// Its identifier, as [`FromStr`] reads it: `mae`, `rmse`, `wis`, `pinball`.
+    /// Its identifier, as [`FromStr`] reads it.
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
@@ -59,11 +68,18 @@ impl Metric {
             Self::Rmse => "rmse",
             Self::Wis => "wis",
             Self::Pinball => "pinball",
+            Self::PeakMagnitude => "peak-magnitude",
+            Self::PeakAtObserved => "peak-at-observed",
+            Self::PeakTiming => "peak-timing",
         }
     }
 
+    pub(crate) const fn daily(self) -> bool {
+        matches!(self, Self::PeakMagnitude | Self::PeakAtObserved | Self::PeakTiming)
+    }
+
     /// The sum over a day's cases (squared errors for RMSE), if the scores carry it.
-    pub(crate) fn total(self, s: &Scores) -> Option<f64> {
+    pub(crate) fn total(self, s: &Scores, step: u16) -> Option<f64> {
         #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
         let n = s.cases as f64;
         match self {
@@ -71,7 +87,22 @@ impl Metric {
             Self::Rmse => s.median.map(|e| e.rmse * e.rmse * n),
             Self::Wis => s.wis.map(|w| w.score * n),
             Self::Pinball => Some(s.mean_pinball() * n),
+            Self::PeakMagnitude => Some(s.peaks?.magnitude),
+            Self::PeakAtObserved => Some(s.peaks?.at_observed),
+            #[expect(clippy::cast_precision_loss, reason = "bounded to one delivery day")]
+            Self::PeakTiming => Some(s.peaks?.timing_steps as f64 * f64::from(step)),
         }
+    }
+
+    /// Pooled score, taking the root after pooling squared errors
+    /// (Hyndman & Athanasopoulos 2021, §5.8).
+    pub(crate) fn mean(self, total: f64, cases: usize) -> Result<f64> {
+        #[expect(clippy::cast_precision_loss, reason = "bounded panel counts")]
+        let mean = total / cases as f64;
+        if !mean.is_finite() || (mean == 0. && total > 0.) {
+            return Err(Error::Arithmetic { metric: self.name(), stage: "pooled mean", row: None });
+        }
+        Ok(if self == Self::Rmse { mean.sqrt() } else { mean })
     }
 
     /// A ratio of totals as the metric's own ratio (RMSE takes the square root).
@@ -80,19 +111,27 @@ impl Metric {
     }
 }
 
-/// `mae`, `rmse`, `wis` or `pinball`, in any case.
+/// Parses a metric identifier in any case.
 impl FromStr for Metric {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self> {
-        [Self::Mae, Self::Rmse, Self::Wis, Self::Pinball]
-            .into_iter()
-            .find(|m| m.id().eq_ignore_ascii_case(s))
-            .ok_or_else(|| Error::UnknownName {
-                what: "metric",
-                name: s.to_owned(),
-                known: "mae, rmse, wis, pinball",
-            })
+        [
+            Self::Mae,
+            Self::Rmse,
+            Self::Wis,
+            Self::Pinball,
+            Self::PeakMagnitude,
+            Self::PeakAtObserved,
+            Self::PeakTiming,
+        ]
+        .into_iter()
+        .find(|m| m.id().eq_ignore_ascii_case(s))
+        .ok_or_else(|| Error::UnknownName {
+            what: "metric",
+            name: s.to_owned(),
+            known: "mae, rmse, wis, pinball, peak-magnitude, peak-at-observed, peak-timing",
+        })
     }
 }
 
@@ -151,7 +190,7 @@ pub struct Board {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Truth {
-    grid: Day,
+    pub(crate) grid: Day,
     levels: Levels,
     pub(crate) days: BTreeMap<Date, Vec<f64>>,
 }
@@ -400,7 +439,8 @@ impl Board {
         &self.failures
     }
 
-    /// Ranks every model by `metric` against the reference.
+    /// Ranks every model by `metric` against the reference. For one series on
+    /// shared dates, see [`Board::paired`].
     ///
     /// # Errors
     /// Refuses arithmetic outside the representable range or an oversized comparison.
@@ -439,7 +479,7 @@ pub struct Estimate {
     pub low: Option<f64>,
     /// 97.5th percentile of the resamples.
     pub high: Option<f64>,
-    /// Defined draws. Endpoints require all draws.
+    /// Defined draws. Endpoints require all draws and at least two paired days per series.
     pub valid_draws: usize,
 }
 
@@ -467,11 +507,11 @@ pub struct Row {
     pub audit: Vec<Audit>,
     /// The model.
     pub model: String,
-    /// (series, day) cases scored.
+    /// (series, day) cases with a value for the requested metric.
     pub days: usize,
     /// Days it could not forecast.
     pub failed: usize,
-    /// The mean metric over its cases; only with a single series (units differ across series).
+    /// Loss over all eligible cases of this model, available for single-series boards.
     pub mean: Option<f64>,
     /// Ratio of sums against the reference on shared days, geometric mean across series.
     pub relative: Option<Estimate>,
@@ -481,6 +521,8 @@ pub struct Row {
     pub rating: Option<Rating>,
     /// Mean absolute gap between quantile coverage and level, pooled over its cases.
     pub calibration: Option<f64>,
+    /// Central interval coverage over all scored observations, widest first.
+    pub coverage: Vec<Coverage>,
     /// Diebold–Mariano (HLN) p-value against the reference on daily losses; one series only.
     pub p_value: Option<f64>,
     /// Model confidence set p-value (Hansen, Lunde & Nason 2011): the model is in the
@@ -516,6 +558,8 @@ pub struct Ranking {
     pub metric: Metric,
     /// The reference model.
     pub reference: String,
+    /// Why the model confidence set could not be calculated, if unavailable.
+    pub mcs_reason: Option<String>,
     /// Series on the board.
     pub series: usize,
     /// Calendar days on the board.
@@ -532,6 +576,7 @@ impl fmt::Display for Estimate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match (self.low, self.high) {
             (Some(l), Some(h)) => format!("{:.3} ({l:.3}–{h:.3})", self.value),
+            _ if self.valid_draws == RESAMPLES => format!("{:.3} (one paired day)", self.value),
             _ => format!("{:.3} ({}/{RESAMPLES} valid)", self.value, self.valid_draws),
         };
         f.pad(&text)
@@ -547,7 +592,8 @@ impl Ranking {
 }
 
 /// Per-day totals of every model, indexed for resampling.
-struct Table {
+struct Table<'a> {
+    entries: Vec<Vec<&'a Scores>>,
     metric: Metric,
     models: Vec<String>,
     series: usize,
@@ -557,14 +603,19 @@ struct Table {
     reference: Option<usize>,
 }
 
+struct ModelSet {
+    values: Vec<Option<f64>>,
+    reason: Option<String>,
+}
+
 enum Overlap {
     Missing,
     Undefined,
     LogRatio(f64),
 }
 
-impl Table {
-    fn new(board: &Board, metric: Metric) -> Self {
+impl<'a> Table<'a> {
+    fn new(board: &'a Board, metric: Metric) -> Self {
         let models: Vec<String> = board.models.iter().cloned().collect();
         let series: Vec<&String> = board.truth.keys().collect();
         let dates: Vec<Date> = board
@@ -574,6 +625,7 @@ impl Table {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let mut entries = vec![Vec::new(); models.len()];
         let mut totals = vec![vec![None; series.len() * dates.len()]; models.len()];
         for ((s, m, d), scores) in &board.entries {
             let (Ok(i), Ok(si), Ok(di)) =
@@ -581,10 +633,13 @@ impl Table {
             else {
                 continue;
             };
-            totals[i][si * dates.len() + di] = metric.total(scores).map(|t| (t, scores.cases));
+            entries[i].push(scores);
+            totals[i][si * dates.len() + di] = metric
+                .total(scores, board.truth[s].grid.step_minutes())
+                .map(|t| (t, if metric.daily() { 1 } else { scores.cases }));
         }
         let reference = models.iter().position(|m| *m == board.reference);
-        Self { metric, models, series: series.len(), dates, totals, reference }
+        Self { entries, metric, models, series: series.len(), dates, totals, reference }
     }
 
     /// Pairwise log ratio on common dates (Cramer et al. 2022, relative skill).
@@ -755,20 +810,20 @@ impl Table {
         let mut rows: Vec<Row> = (0..k)
             .map(|i| {
                 let model = &self.models[i];
-                let entries: Vec<&Scores> =
-                    board.entries.iter().filter(|(key, _)| key.1 == *model).map(|(_, s)| s).collect();
+                let entries = &self.entries[i];
                 Ok(Row {
                     model: model.clone(),
-                    days: entries.len(),
+                    days: self.totals[i].iter().flatten().count(),
                     failed: board.failures.iter().filter(|f| f.model == *model).count(),
-                    mean: self.mean(i),
+                    mean: self.mean(i)?,
                     relative: estimates.rows[i].estimate,
                     audit: estimates.rows[i].audit.clone(),
                     skill: skill[i],
                     rating: ratings[i],
-                    calibration: calibration(&entries),
+                    calibration: calibration(entries),
+                    coverage: coverage(entries),
                     p_value: self.p_value(i)?,
-                    mcs: mcs[i],
+                    mcs: mcs.values[i],
                 })
             })
             .collect::<Result<_>>()?;
@@ -779,6 +834,7 @@ impl Table {
         Ok(Ranking {
             metric: self.metric,
             reference: board.reference.clone(),
+            mcs_reason: mcs.reason,
             series: self.series,
             days: d,
             resamples: RESAMPLES,
@@ -826,14 +882,26 @@ impl Table {
             .collect()
     }
 
-    fn mean(&self, i: usize) -> Option<f64> {
+    fn mean(&self, i: usize) -> Result<Option<f64>> {
         if self.series != 1 {
-            return None;
+            return Ok(None);
         }
         let (t, n) = self.totals[i].iter().flatten().fold((0.0, 0), |(t, n), (x, c)| (t + x, n + c));
-        #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
-        let m = t / n as f64;
-        (n > 0).then(|| if self.metric == Metric::Rmse { m.sqrt() } else { m })
+        (n > 0).then(|| self.metric.mean(t, n)).transpose()
+    }
+
+    /// Daily losses for models that supplied every date of a single series.
+    #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+    fn complete_losses(&self) -> Vec<(usize, Vec<f64>)> {
+        self.totals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let losses =
+                    row.iter().map(|cell| cell.map(|(t, n)| t / n as f64)).collect::<Option<Vec<_>>>()?;
+                Some((i, losses))
+            })
+            .collect()
     }
 
     /// MCS p-values (Hansen, Lunde & Nason 2011, Econometrica 79(2), Definition 4) by the
@@ -843,28 +911,19 @@ impl Table {
     /// resamples (iid days, as for Diebold–Mariano on daily losses), and a step's p-value the share
     /// of resamples whose centred `T*_R` reaches `T_R`. A model's MCS p-value is the largest step
     /// p-value up to its elimination; the last model's is 1.
-    fn mcs(&self, draws: &[Vec<u32>]) -> Result<Vec<Option<f64>>> {
+    fn mcs(&self, draws: &[Vec<u32>]) -> Result<ModelSet> {
         let k = self.models.len();
-        let mut out = vec![None; k];
-        if self.series != 1 || self.dates.len() < 2 {
-            return Ok(out);
+        let unavailable = |reason| Ok(ModelSet { values: vec![None; k], reason: Some(reason) });
+        if self.series != 1 {
+            return unavailable("requires exactly one series".into());
         }
-        // Candidates: the models scored on every day, with their daily mean losses.
-        #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
-        let candidates: Vec<(usize, Vec<f64>)> = (0..k)
-            .filter_map(|i| {
-                Some((
-                    i,
-                    self.totals[i]
-                        .iter()
-                        .map(|c| c.map(|(t, n)| t / n as f64))
-                        .collect::<Option<Vec<f64>>>()?,
-                ))
-            })
-            .collect();
+        if self.dates.len() < 2 {
+            return unavailable("requires at least two dates".into());
+        }
+        let candidates = self.complete_losses();
         let m = candidates.len();
         if m < 2 {
-            return Ok(out);
+            return unavailable("requires two models with losses on every date".into());
         }
         #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
         let n = self.dates.len() as f64;
@@ -894,12 +953,26 @@ impl Table {
                         row: None,
                     });
                 }
+                // Identical losses are ties. A constant nonzero gap cannot be
+                // studentized, even if centering introduces a rounding residual.
+                let (left, right) = (&candidates[i].1, &candidates[j].1);
+                let gap = left[0] - right[0];
+                if (v == 0. && left != right)
+                    || (gap != 0. && left.iter().zip(right).all(|(a, b)| (a - b).to_bits() == gap.to_bits()))
+                {
+                    return unavailable(format!(
+                        "zero variance in daily loss differences between {} and {}",
+                        clean(&self.models[candidates[i].0]),
+                        clean(&self.models[candidates[j].0])
+                    ));
+                }
                 sd[i][j] = v.sqrt();
                 sd[j][i] = sd[i][j];
             }
         }
         let t = |i: usize, j: usize| if sd[i][j] > 0.0 { (point[i] - point[j]) / sd[i][j] } else { 0.0 };
         let mut alive: Vec<usize> = (0..m).collect();
+        let mut out = vec![None; k];
         let mut running = 0.0_f64;
         while alive.len() > 1 {
             let mut t_range = 0.0_f64;
@@ -935,7 +1008,7 @@ impl Table {
         if let Some(&last) = alive.first() {
             out[candidates[last].0] = Some(1.0);
         }
-        Ok(out)
+        Ok(ModelSet { values: out, reason: None })
     }
 
     fn p_value(&self, i: usize) -> Result<Option<f64>> {
@@ -955,6 +1028,50 @@ impl Table {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Empirical central interval coverage (Özdemir & Al-Shareeda 2026, §4.3.2, eq. 27,
+/// PICP). Each interval includes both endpoints.
+///
+/// ```
+/// # fn report(row: &probcast::Row) {
+/// for c in &row.coverage {
+///     println!("{}: {}/{}", c.nominal, c.hits, c.cases);
+/// }
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coverage {
+    /// Target probability.
+    pub nominal: f64,
+    /// Number of observations inside.
+    pub hits: usize,
+    /// Observations with this interval.
+    pub cases: usize,
+    /// Hits divided by cases.
+    pub coverage: f64,
+}
+
+#[expect(clippy::cast_precision_loss, reason = "bounded board counts")]
+pub(crate) fn coverage(entries: &[&Scores]) -> Vec<Coverage> {
+    let mut counts = BTreeMap::new();
+    for entry in entries {
+        for i in &entry.intervals {
+            let (hits, cases) = counts.entry(i.nominal.to_bits()).or_insert((0, 0));
+            *hits += i.hits;
+            *cases += entry.cases;
+        }
+    }
+    counts
+        .into_iter()
+        .rev()
+        .map(|(bits, (hits, cases))| Coverage {
+            nominal: f64::from_bits(bits),
+            hits,
+            cases,
+            coverage: hits as f64 / cases as f64,
+        })
+        .collect()
 }
 
 /// Mean absolute gap between pooled quantile coverage and the level, when every entry shares
@@ -1136,10 +1253,32 @@ impl fmt::Display for Ranking {
                 opt(r.p_value, 6, 3),
                 opt(r.mcs, 6, 3),
             )?;
-            for a in &r.audit {
-                if let Some(reason) = a.reason {
-                    writeln!(f, "    {}: {reason}", clean(&a.series))?;
+            for audit in &r.audit {
+                if audit.incomplete_truth > 0 {
+                    writeln!(
+                        f,
+                        "    {}: partially observed days excluded from peak scores = {}",
+                        clean(&audit.series),
+                        audit.incomplete_truth
+                    )?;
                 }
+                let Some(reason) = audit.reason else { continue };
+                let why = match (reason, self.metric) {
+                    ("metric unavailable for these levels", Metric::Wis) => {
+                        "WIS needs the median plus symmetric levels"
+                    }
+                    ("metric unavailable for these levels", _) => "metric needs the median as a level",
+                    _ => reason,
+                };
+                writeln!(
+                    f,
+                    "  — {} on {} against {}: {} (paired days = {})",
+                    clean(&r.model),
+                    clean(&audit.series),
+                    clean(&self.reference),
+                    why,
+                    audit.paired_days
+                )?;
             }
         }
         let set: Vec<String> =
@@ -1147,13 +1286,8 @@ impl fmt::Display for Ranking {
         if !set.is_empty() {
             writeln!(f, "  90 % model confidence set (MCS p ≥ 0.10): {}", set.join(", "))?;
         }
-        if self.rows.iter().any(|r| r.days > 0 && r.relative.is_none()) {
-            let why = match self.metric {
-                Metric::Wis => "WIS needs the median plus symmetric levels",
-                Metric::Mae | Metric::Rmse => "MAE and RMSE need the median as a level",
-                Metric::Pinball => "the model shares no day with the reference",
-            };
-            writeln!(f, "  — relative: no reference on shared days, or {why}")?;
+        if let Some(reason) = &self.mcs_reason {
+            writeln!(f, "  MCS unavailable: {reason}")?;
         }
         if !self.failures.is_empty() {
             writeln!(f, "  {} failed forecasts (Ranking::failures has each):", self.failures.len())?;

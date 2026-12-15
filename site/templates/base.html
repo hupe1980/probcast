@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-<title>{% block head_title %}Probabilistic energy forecasting in Rust and Python · {{ config.title }}{% endblock %}</title>
+<title>{% block head_title %}Energy forecast evaluation in Rust and Python · {{ config.title }}{% endblock %}</title>
 <meta name="description" content="{% block head_description %}{{ config.description }}{% endblock %}">
 <link rel="canonical" href="{% block head_canonical %}{{ config.base_url }}/{% endblock %}">
 <meta name="color-scheme" content="light dark">
@@ -14,7 +14,7 @@
 
 <meta property="og:type" content="{% block head_og_type %}website{% endblock %}">
 <meta property="og:site_name" content="{{ config.title }}">
-<meta property="og:title" content="{% block head_og_title %}Probabilistic energy forecasting in Rust and Python · {{ config.title }}{% endblock %}">
+<meta property="og:title" content="{% block head_og_title %}Energy forecast evaluation in Rust and Python · {{ config.title }}{% endblock %}">
 <meta property="og:description" content="{% block head_og_description %}{{ config.description }}{% endblock %}">
 <meta property="og:url" content="{% block head_og_url %}{{ config.base_url }}/{% endblock %}">
 <meta property="og:locale" content="en">
@@ -23,7 +23,7 @@
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="probcast: probabilistic energy forecasting">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="{% block head_tw_title %}Probabilistic energy forecasting in Rust and Python · {{ config.title }}{% endblock %}">
+<meta name="twitter:title" content="{% block head_tw_title %}Energy forecast evaluation in Rust and Python · {{ config.title }}{% endblock %}">
 <meta name="twitter:image" content="{{ get_url(path='og.png') }}">
 <meta name="twitter:description" content="{% block head_tw_description %}{{ config.description }}{% endblock %}">
 
@@ -47,7 +47,8 @@
   "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
   "url": {{ (config.base_url ~ "/") | json_encode | safe }},
   "version": {{ config.extra.version | json_encode | safe }},
-  "keywords": ["energy forecasting", "quantile forecasts", "forecast evaluation", "backtesting", "weighted interval score"]
+  "sameAs": [{{ config.extra.crates_io | json_encode | safe }}, "https://pypi.org/project/probcast/"],
+  "keywords": ["probabilistic energy forecasting", "peak load forecasting", "forecast evaluation", "backtesting", "weighted interval score"]
 }
 </script>
 {% endblock %}

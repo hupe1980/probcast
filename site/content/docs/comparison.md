@@ -1,10 +1,10 @@
 +++
 title = "Comparison"
-description = "Rank forecasting models: relative scores with bootstrap intervals, Bradley–Terry ratings, model confidence set, Diebold–Mariano and Giacomini–White tests."
+description = "Compare models on shared days. Measure peak load errors, interval coverage and relative forecast accuracy with paired bootstrap intervals."
 weight = 40
 
 [extra]
-seo_title = "Compare forecasting models: relative WIS and MCS"
+seo_title = "Compare energy forecasts by WIS, peak error and coverage"
 +++
 
 A [`Board`](https://docs.rs/probcast/latest/probcast/struct.Board.html) holds one set of
@@ -30,13 +30,13 @@ scores per (series, model, day) and ranks the models against a reference, naive-
 
 ## Reading the ranking
 
-`board.rank(Metric::Wis)?` (or `Mae`, `Rmse`, `Pinball`) returns a
+`board.rank(Metric::Wis)?` (or `Mae`, `Rmse`, `Pinball` or a daily peak metric) returns a
 [`Ranking`](https://docs.rs/probcast/latest/probcast/struct.Ranking.html); printing it gives
 the table, best first.
 
 | Column | Meaning |
 |---|---|
-| `days`, `failed` | days scored, days the model could not forecast (the reasons are listed below the table) |
+| `days`, `failed` | series-days with the requested metric, days the model could not forecast (the reasons are listed below the table) |
 | `paired`, `slots` | shared series-days and observed positions underlying the relative score |
 | `mean` | the metric's mean over the model's cases; shown only for one series, since raw scores in different units do not add |
 | `relative (95 %)` | the model's total of the metric divided by the reference's, on the days both were scored, per series; combined across series by geometric mean (EnergyBench §3.6; Lago et al. 2021 §5). Below 1 is better. RMSE takes the square root of the ratio of squared errors |
@@ -50,22 +50,109 @@ The intervals come from 200 resamples of calendar days, paired across models and
 (EnergyBench §3.7: models raced on the same day share its weather), with a fixed seed, so the
 same board always prints the same numbers.
 
-**Relative score and rating can disagree, and both are informative.** The relative score
-weighs how much a model loses; the rating counts how often it wins. A model that wins most days
-narrowly but loses badly on a few has a high rating and a relative score above 1.
+A model can win most days narrowly and lose badly on a few. Its rating
+reflects how often it wins. Its relative score reflects the size of the losses.
+
+## Daily peaks and coverage
+
+Suppose load reaches 100 kW at 18:00. The forecast median at 18:00 is 85 kW,
+and the median curve reaches its maximum of 96 kW at 18:30.
+
+| Rust metric | Python identifier | Absolute error |
+|---|---|---|
+| `Metric::PeakMagnitude` | `peak-magnitude` | 4 kW between the two maxima |
+| `Metric::PeakAtObserved` | `peak-at-observed` | 15 kW at the observed maximum |
+| `Metric::PeakTiming` | `peak-timing` | 30 elapsed minutes between maxima |
+
+These metrics describe the curve of pointwise medians. To estimate a probability
+distribution for the daily maximum, take the maximum of each [sample path](@/docs/paths.md).
+The [BigDEAL qualifying match](https://ecml-aaltd.github.io/aaltd2023/papers/Electricity%20Load%20and%20Peak%20Forecasting_%20Feature%20Engineering%2C%20Probabilistic%20LightGBM%20and%20Temporal%20Hierarchies.pdf#page=7)
+also separates timing and size. Here absolute load units keep zero peaks scoreable.
+
+Use the first maximum in a tie. Every complete day counts once, including
+23- and 25-hour days. Peaks require the median and all observations. Check
+`audit.incomplete_truth` for partial days. Raw `peaks.timing_steps` counts rows.
+
+{% <rust> %}
+```rust
+use probcast::{Board, Day, Levels, Metric, Quantiles, jiff::civil::date};
+
+let day = Day::berlin(date(2026, 6, 2))?;
+let mut load = [70.; 96];
+load[72] = 100.;
+let mut median = [70.; 96];
+median[72] = 85.;
+median[74] = 96.;
+let q = Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?,
+    median.map(|m| [m - 10., m, m + 10.]))?;
+let mut board = Board::new().with_reference("profile");
+board.add("feeder", "profile", &day, &q, &load)?;
+let rank = board.rank(Metric::PeakTiming)?;
+let row = rank.row("profile").unwrap();
+assert_eq!(row.mean, Some(30.));
+let interval = row.coverage[0];
+assert_eq!((interval.nominal, interval.hits, interval.cases), (0.8, 94, 96));
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+**How often did the interval contain the observation?** Divide hits by cases.
+Both endpoints count. `row.coverage` pools all observed slots with that interval,
+including partial days, widest interval first. Check width alongside coverage.
+
+## Compare one feeder on shared dates
+
+A model that misses the hardest days can look better on its own sample.
+Use `Board::paired` to compare both models on exactly the dates they share.
+The difference is candidate loss minus reference loss, in the metric's
+units. For peak magnitude, −2 kW means the candidate reduced the mean
+absolute peak error by 2 kW. A zero reference loss still permits a difference.
+
+{% <rust> %}
+```rust
+use probcast::{Board, Day, Levels, Metric, Quantiles, jiff::civil::date};
+
+let mut board = Board::new().with_reference("open");
+for i in 1..=4 {
+    let day = Day::berlin(date(2026, 6, i))?;
+    for (name, value) in [("profile", 101.), ("open", 103.)] {
+        let q = Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?,
+            [[value - 2., value, value + 2.]; 96])?;
+        board.add("load", name, &day, &q, &[100.; 96])?;
+    }
+}
+let pair = board.paired("load", "profile", Metric::PeakMagnitude)?;
+assert_eq!(pair.audit.paired_days, 4);
+assert_eq!(pair.difference.unwrap().value, -2.);
+assert_eq!((pair.coverage[0].hits, pair.reference_coverage[0].hits), (384, 0));
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+Both coverage lists use the same observations. Peak metrics require complete
+days. MAE weights observed slots equally. RMSE takes the root after pooling
+squared errors. Use the reported difference to preserve numerical precision.
+
+The [paired bootstrap](https://repository.library.noaa.gov/view/noaa/52592/noaa_52592_DS1.pdf#page=14)
+uses 200 resamples of this feeder’s dates, each shared by both models.
+The bounds are the 2.5th and 97.5th percentiles of the differences.
 
 ## When a ratio or interval is unavailable
 
-Inspect `row.audit`. Each series partitions its requested days into shared days, missing
-truth, both losses unavailable, candidate unavailable and reference unavailable. Manual
-input establishes only the dates submitted. Missing a hard day can improve the apparent
-score, so compare availability alongside the loss. Failures are listed separately.
+Check `row.audit` for shared days and exclusions by series. Manual input
+covers only the dates submitted.
 
-A series without overlap or with zero reference loss makes the overall ratio undefined.
-The table explains which series blocked it. When a resample loses overlap or has zero
-reference loss, the point estimate remains, but both endpoints are absent. Check
-`estimate.valid_draws` against `ranking.resamples`. A genuine zero candidate loss with
-positive reference loss gives a ratio of zero.
+| Condition | Result |
+|---|---|
+| No shared observations | No comparison for that series |
+| Zero total reference loss on shared days | The difference is available. The ratio is undefined. |
+| Zero candidate loss and positive reference loss | The ratio is zero. |
+| Only one paired day in a contributing series | Point estimate only |
+| A draw has no shared days | No bounds for that estimate |
+| A draw has zero reference loss | No ratio bounds. Difference bounds can still be available. |
+
+Compare `estimate.valid_draws` with `ranking.resamples`. Missing bounds give
+no evidence of a tie.
 
 ## When nearby days move together
 
@@ -112,7 +199,11 @@ is worst against another. probcast uses the range statistic over pairwise t-stat
 daily losses, which the authors' 2014 corrigendum recommends, on the board's day resamples. A
 model's MCS p-value is the largest test p-value up to its elimination; the last survivor's is 1.
 
-Models with a failed or missing day are left out: the set needs losses on the same days.
+The set requires one series, at least two dates and at least two models with
+losses on every date. Identical daily losses count as ties. If two different
+loss sequences have a difference with zero variance, the range test cannot
+divide by its standard error. The ranking preserves the loss estimates,
+leaves MCS p-values empty and explains why in `ranking.mcs_reason`.
 
 ## Testing a difference
 

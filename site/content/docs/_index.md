@@ -10,6 +10,7 @@ Start with a working example in [Rust](@/docs/getting-started.md) or [Python](@/
 
 - [Score quantiles](@/docs/scores.md) and [check calibration](@/docs/diagnostics.md).
 - [Backtest a vendor forecast](@/docs/baselines.md#forecasts-made-elsewhere) and [compare models](@/docs/comparison.md).
+- [Measure daily load peaks](@/docs/comparison.md#daily-peaks-and-coverage) and [compare models on shared dates](@/docs/comparison.md#compare-one-feeder-on-shared-dates).
 - [Evaluate scenarios](@/docs/paths.md) across multiple intervals.
 
 The [Rust API reference](https://docs.rs/probcast) cites the methods used in each calculation.

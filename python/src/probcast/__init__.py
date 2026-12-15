@@ -13,7 +13,7 @@ from __future__ import annotations
 import datetime as _dt
 import math
 from dataclasses import dataclass
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from importlib.metadata import version as _version
 
 import numpy as np
@@ -36,6 +36,8 @@ from probcast._probcast import (
 
 __all__ = [
     "BASELINES",
+    "baselines",
+    "CalendarClimatology",
     "PRICE_BASELINES",
     "METERED_BASELINES",
     "DECILES",
@@ -237,8 +239,42 @@ def track(
     return np.asarray(values, dtype=np.float64).reshape(rows, -1)
 
 
+def baselines(cutoff: str) -> tuple[str, ...]:
+    """Built-in baselines compatible with a cutoff such as ``metered@10:00``."""
+    return tuple(_probcast.baselines(cutoff))
+
+
+@dataclass(frozen=True)
+class CalendarClimatology:
+    """Empirical quantiles by local time and day kind over eight weeks.
+
+    Pass a function from datetime.date to an integer in 0..255. Each local
+    interval needs seven observations from dates of the target kind.
+    """
+
+    kind: Callable[[_dt.date], int]
+
+    def _calendar(self, first: _dt.date, last: _dt.date) -> _probcast.Calendar:
+        _day(first)
+        _day(last)
+        count = (last - first).days + 1
+        if not 1 <= count <= 100_000:
+            raise ValueError("calendar needs 1 to 100000 delivery dates")
+        if first.toordinal() <= 56:
+            raise ValueError("calendar needs 56 representable prior dates")
+        start = first - _dt.timedelta(days=56)
+        kinds = bytearray()
+        for i in range(count + 56):
+            date = start + _dt.timedelta(days=i)
+            kind = self.kind(date)
+            if not isinstance(kind, (int, np.integer)) or not 0 <= kind <= 255:
+                raise ValueError(f"day kind for {date} must be an integer in 0..255")
+            kinds.append(int(kind))
+        return _probcast.Calendar(start.isoformat(), bytes(kinds))
+
+
 def forecast(
-    baseline: str,
+    baseline: str | CalendarClimatology,
     history: ArrayLike,
     *,
     start: _dt.datetime,
@@ -254,10 +290,10 @@ def forecast(
     ``history`` holds one value every ``step_minutes`` from ``start`` (NaN: not observed). With
     ``known_until``, only history that had ended by then is used: the issue time of a
     backtest. Returns an array of one row per interval of the day (92, 96 or 100 quarter-hours
-    in Berlin) and one column per level. ``baseline`` is one of ``BASELINES``.
+    in Berlin) and one column per level. Pass a baseline name or CalendarClimatology.
     """
     values, rows = _probcast.forecast(
-        baseline,
+        baseline._calendar(day, day) if isinstance(baseline, CalendarClimatology) else baseline,
         _array(history, "history", 1),
         _seconds(start, "start"),
         step_minutes,
@@ -707,12 +743,25 @@ def archives_from_columns(
     return ArchiveBatch(archives, len(days), len(groups), n)
 
 
-def _models(models: Sequence[str | Archive] | str | Archive | None, cutoff: str) -> list[str | _Archive]:
+_Model = str | Archive | CalendarClimatology
+
+
+def _models(
+    models: Sequence[_Model] | _Model | None, cutoff: str, first: _dt.date, last: _dt.date
+) -> list[str | _Archive | _probcast.Calendar]:
     if models is None:
-        models = METERED_BASELINES if cutoff.startswith("metered@") else PRICE_BASELINES
-    elif isinstance(models, (str, Archive)):
+        models = baselines(cutoff)
+    elif isinstance(models, (str, Archive, CalendarClimatology)):
         models = [models]
-    return [m._archive if isinstance(m, Archive) else m for m in models]
+    resolved: list[str | _Archive | _probcast.Calendar] = []
+    for model in models:
+        if isinstance(model, Archive):
+            resolved.append(model._archive)
+        elif isinstance(model, CalendarClimatology):
+            resolved.append(model._calendar(first, last))
+        else:
+            resolved.append(model)
+    return resolved
 
 
 class Board:
@@ -747,13 +796,13 @@ class Board:
         last: _dt.date,
         cutoff: str,
         publications: Publications | None = None,
-        models: Sequence[str | Archive] | str | Archive | None = None,
+        models: Sequence[_Model] | _Model | None = None,
         tz: str = "Europe/Berlin",
         day_step_minutes: int | None = None,
         levels: Sequence[float] = DECILES,
     ) -> None:
         """Forecasts every day from ``first`` to ``last`` with each of ``models`` (names from
-        ``BASELINES`` and ``Archive`` objects), scores it against ``history`` and adds it.
+        ``BASELINES``, ``CalendarClimatology`` and ``Archive`` objects), scores it against ``history`` and adds it.
 
         ``cutoff`` says when forecasts are issued, as a local time the day before, and what is
         known then: ``"prices@11:30"`` for day-ahead prices, known to the end of that day, or
@@ -769,7 +818,7 @@ class Board:
             step_minutes,
             _day(first),
             _day(last),
-            _models(models, cutoff),
+            _models(models, cutoff, first, last),
             tz,
             step_minutes if day_step_minutes is None else day_step_minutes,
             list(levels),
@@ -786,8 +835,20 @@ class Board:
         """Each (series, model, day) a model could not forecast, with the reason."""
         return self._board.failures
 
+    def paired(self, series: str, model: str, metric: str = "wis") -> dict:
+        """Compare a candidate and the board reference on identical dates of one series.
+
+        Negative difference favours the candidate. A perfect reference still permits
+        a difference. Bounds require two paired days and all resamples to be valid.
+        Both coverage lists use the paired observations. See audit for exclusions.
+        """
+        return self._board.paired(series, model, metric)
+
     def rank(self, metric: str = "wis") -> Ranking:
-        """Ranks the models by ``"mae"``, ``"rmse"``, ``"wis"`` or ``"pinball"``."""
+        """Rank by mae, rmse, wis, pinball, peak-magnitude, peak-at-observed
+        or peak-timing (elapsed minutes). Peak metrics require complete days.
+        Each row includes central interval coverage over all scored observations.
+        """
         return self._board.rank(metric)
 
     def relative_intervals(self, metric: str = "wis", *, block_days: int) -> dict:
@@ -834,7 +895,7 @@ class Stress:
         last: _dt.date,
         cutoff: str,
         publications: Publications | None = None,
-        models: Sequence[str | Archive] | str | Archive | None = None,
+        models: Sequence[_Model] | _Model | None = None,
         tz: str = "Europe/Berlin",
         day_step_minutes: int | None = None,
         levels: Sequence[float] = DECILES,
@@ -847,7 +908,7 @@ class Stress:
             step_minutes,
             _day(first),
             _day(last),
-            _models(models, cutoff),
+            _models(models, cutoff, first, last),
             tz,
             step_minutes if day_step_minutes is None else day_step_minutes,
             list(levels),

@@ -1,6 +1,6 @@
 +++
 title = "Getting started"
-description = "Install probcast, score a quantile forecast, forecast a baseline without look-ahead, rank models and plug in your own, in Rust."
+description = "Install probcast, score a quantile forecast and backtest your Rust model against day-ahead baselines."
 weight = 10
 
 [extra]

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.6.0 (2026-12-15)
+
+### Breaking changes
+
+- Rust matches on `Metric` must handle `PeakMagnitude`, `PeakAtObserved` and
+  `PeakTiming`. `Row.days` counts series-days with the requested metric.
+- Relative interval bounds require at least two paired days per series.
+  One day still gives a point estimate.
+
+### Added
+
+- Rank daily peak size, error at the observed peak and timing in minutes.
+  Inspect `Scores.peaks` and `Audit.incomplete_truth`.
+- Compare losses and interval coverage on shared observations with
+  `Board::paired` in Rust or `Board.paired` in Python. A signed difference
+  remains available against a perfect reference.
+- Read central interval hits and counts in `row.coverage`. Ranking diagnostics
+  identify the series, models and paired day count for unavailable ratios.
+- Choose baselines with `Cutoff::baselines` or `pc.baselines`. Group local
+  dates with `CalendarClimatology`.
+
+### Fixed
+
+- A constant nonzero loss gap makes the model confidence set unavailable.
+  Check `ranking.mcs_reason` for the affected models.
+- Compute nominal interval coverage from integer basis points.
+
 ## 0.5.0 (2026-12-14)
 
 ### Breaking changes

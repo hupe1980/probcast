@@ -142,13 +142,38 @@ pub struct IntervalScores {
     pub nominal: f64,
     /// The share of outcomes inside it.
     pub coverage: f64,
+    /// Number of observations inside the closed interval, for exact pooling.
+    pub hits: usize,
     /// Its mean width.
     pub width: f64,
     /// Its mean interval (Winkler) score, see [`interval_score`].
     pub score: f64,
 }
 
-/// Everything one scoring of a forecast reports. All values are means over the scored cases.
+/// Absolute errors of the median curve on a complete grid. First maxima win ties.
+/// Adapted from Rubattu, Maroni & Corani (2023, pp. 6–7, qualifying match).
+/// Magnitude uses absolute units. The additional at-peak error measures the
+/// median at the time of the observed maximum.
+/// The latter is MAE on one slot (Hyndman & Athanasopoulos 2021, §5.8).
+///
+/// ```
+/// use probcast::{Levels, Quantiles};
+/// let q = Quantiles::from_rows(Levels::new(&[0.5])?, [[4.], [8.]])?;
+/// let p = q.score(&[7., 2.])?.peaks.unwrap();
+/// assert_eq!((p.magnitude, p.at_observed, p.timing_steps), (1., 3., 1));
+/// # Ok::<(), probcast::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeakErrors {
+    /// Absolute difference between maxima.
+    pub magnitude: f64,
+    /// Absolute error at the first observed maximum.
+    pub at_observed: f64,
+    /// Absolute distance between maxima in rows.
+    pub timing_steps: usize,
+}
+
+/// Scores over the observed rows. Peak errors require a complete grid.
 ///
 /// Print it for the table:
 ///
@@ -178,6 +203,8 @@ pub struct Scores {
     pub quantile_coverage: Vec<f64>,
     /// The median's errors, when 0.5 is a level.
     pub median: Option<PointErrors>,
+    /// Peak errors across these rows when every observation and the median are present.
+    pub peaks: Option<PeakErrors>,
     /// The weighted interval score, when the levels are the median plus symmetric pairs.
     pub wis: Option<Wis>,
     /// Each central interval the levels form, widest first.
@@ -267,6 +294,8 @@ impl Quantiles {
         let mut pin = vec![0.0; m];
         let mut below = vec![0_usize; m];
         let (mut abs, mut sq, mut err) = (0.0, Norm::default(), 0.0);
+        let (mut actual, mut predicted) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let (mut actual_row, mut predicted_row, mut at_observed) = (0, 0, 0.);
         let mut width = vec![0.0; intervals.len()];
         let mut inside = vec![0_usize; intervals.len()];
         let mut is = vec![0.0; intervals.len()];
@@ -299,6 +328,15 @@ impl Quantiles {
             }
             if let Some(k) = median {
                 let e = q[k] - y;
+                if y > actual {
+                    actual = y;
+                    actual_row = cases - 1;
+                    at_observed = e.abs();
+                }
+                if q[k] > predicted {
+                    predicted = q[k];
+                    predicted_row = cases - 1;
+                }
                 abs += e.abs();
                 sq.push(e.abs());
                 err += e;
@@ -335,6 +373,11 @@ impl Quantiles {
             levels: levels.clone(),
             pinball: pin.iter().map(|s| s / n).collect(),
             quantile_coverage: below.iter().map(|&k| share(k)).collect(),
+            peaks: median.filter(|_| missing == 0).map(|_| PeakErrors {
+                magnitude: (predicted - actual).abs(),
+                at_observed,
+                timing_steps: actual_row.abs_diff(predicted_row),
+            }),
             median: median.map(|_| PointErrors {
                 mae: abs / n,
                 rmse: sq.scale * (sq.squares / n).sqrt(),
@@ -350,8 +393,11 @@ impl Quantiles {
                 .iter()
                 .enumerate()
                 .map(|(i, c)| IntervalScores {
-                    nominal: 1.0 - c.alpha,
+                    nominal: crate::levels::to_f64(
+                        levels.basis_points()[c.upper] - levels.basis_points()[c.lower],
+                    ),
                     coverage: share(inside[i]),
+                    hits: inside[i],
                     width: width[i] / n,
                     score: is[i] / n,
                 })

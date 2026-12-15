@@ -1,34 +1,34 @@
 +++
 title = "probcast"
-description = "Evaluate probabilistic forecasts for electricity demand, solar, wind and prices. Score quantiles and scenarios, replay vendor forecasts and compare baselines."
+description = "Score probabilistic energy forecasts in Rust and Python. Backtest electricity demand, solar, wind and prices. Compare daily peaks, coverage and forecast errors."
 template = "index.html"
 
 [[extra.faq]]
 q = "What is probcast?"
-a = "probcast is a Rust library and Python package for evaluating probabilistic energy forecasts. Bring forecasts from any model as quantiles or sampled scenarios."
+a = "probcast is a Rust library and Python package for evaluating probabilistic energy forecasts from any model. It accepts quantiles and sampled paths."
 
 [[extra.faq]]
 q = "How do I score a quantile forecast?"
-a = "Use pinball loss for each quantile. For a median and symmetric pairs of quantiles, use the weighted interval score (WIS) to summarize accuracy across levels. Lower scores are better."
+a = "Use pinball loss for individual quantiles. Use the weighted interval score (WIS) for a median and symmetric quantile pairs. Lower scores are better."
+
+[[extra.faq]]
+q = "How do I measure peak load forecast error?"
+a = "Compare the predicted and observed daily maxima for magnitude error. Compare their times for timing error in minutes. For error at peak demand, compare the median forecast with the observation at that time."
+
+[[extra.faq]]
+q = "How do I check an 80% prediction interval?"
+a = "Count observations between the 10th and 90th percentiles, including both endpoints. Divide by the number of observed slots. Compare the result with 80% and check the interval width."
 
 [[extra.faq]]
 q = "What does a relative WIS of 0.94 mean?"
-a = "The model scored 6% lower than the reference on their shared observations. Check the paired days, excluded cases and uncertainty interval before choosing a model."
+a = "The model has 6% lower loss than the reference on shared observations. Check the paired days and uncertainty interval before choosing a model."
 
 [[extra.faq]]
-q = "How do I avoid look-ahead in a backtest?"
-a = "Set a decision time for each delivery day. Supply observation publications and receipt times so corrections that arrived later stay out of the model inputs. Keep scoring outcomes separate."
+q = "How do I compare forecasts against a perfect reference?"
+a = "Use Board.paired in Python or Board::paired in Rust. Subtracting the reference loss works even when dividing by it would be undefined."
 
 [[extra.faq]]
-q = "Which vendor forecast counts at the cutoff?"
-a = "The newest issue received in full by the cutoff wins. If the last cell arrives at 11:31, an 11:30 decision uses the previous complete issue. Without one, the forecast is unavailable."
-
-[[extra.faq]]
-q = "How do I check calibration?"
-a = "Compare the share of observations at or below each quantile with its nominal level. For example, about 90% should fall at or below the 90th percentile. A reliability diagram shows where coverage differs."
-
-[[extra.faq]]
-q = "Can I score scenarios across multiple intervals?"
-a = "Yes. Use the energy score and variogram score to evaluate complete paths. To sample paths from quantiles, fit a Gaussian copula to historical forecasts and observations."
+q = "Which forecast counts at the cutoff?"
+a = "Use the latest issue received in full by the cutoff. If its last value arrives at 11:31, an 11:30 decision uses the previous complete issue, if available."
 
 +++

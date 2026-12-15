@@ -4,7 +4,7 @@
 
 mod board;
 mod comparison;
-pub use comparison::{Audit, Comparison, ComparisonRow};
+pub use comparison::{Audit, Comparison, ComparisonRow, Paired};
 mod copula;
 mod diagnostics;
 mod dm;
@@ -20,17 +20,19 @@ mod stress;
 mod task;
 mod time;
 
-pub use board::{Board, Estimate, Failure, MAX_MODELS, Metric, RESAMPLES, Ranking, Rating, Row};
+pub use board::{Board, Coverage, Estimate, Failure, MAX_MODELS, Metric, RESAMPLES, Ranking, Rating, Row};
 pub use copula::Copula;
 pub use diagnostics::{LevelReliability, Murphy, Reliability};
 pub use dm::{DieboldMariano, GiacominiWhite, diebold_mariano, giacomini_white};
 pub use error::{Error, Result};
-pub use forecaster::{Baseline, Ensemble, Forecaster, WINDOW_DAYS, conformal, median_ensemble};
+pub use forecaster::{
+    Baseline, CalendarClimatology, Ensemble, Forecaster, WINDOW_DAYS, conformal, median_ensemble,
+};
 pub use levels::{CentralInterval, Levels};
 pub use paths::{MAX_PATHS, MAX_STEPS, Paths};
 pub use publications::{Publications, Reading};
 pub use quantiles::Quantiles;
-pub use score::{IntervalScores, PointErrors, Scores, Wis, interval_score, pinball};
+pub use score::{IntervalScores, PeakErrors, PointErrors, Scores, Wis, interval_score, pinball};
 pub use stress::{Degradation, Stress, StressReport, StressRow};
 pub use task::{Archive, Cutoff, ForecastVersion, Task};
 pub use time::{Day, Series};

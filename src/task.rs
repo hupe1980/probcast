@@ -93,10 +93,25 @@ pub enum Cutoff {
     /// Day-ahead prices: the whole day before delivery is known ([`Task::prices`]).
     Prices(i8, i8),
     /// Metered load, wind or solar: known up to the issue time ([`Task::metered`]).
+    /// Use [`crate::Baseline::METERED`]. Both naive-day and blend need the rest of yesterday.
     Metered(i8, i8),
 }
 
 impl Cutoff {
+    /// Baselines compatible with this information cutoff, given sufficient history.
+    ///
+    /// ```
+    /// use probcast::{Baseline,Cutoff};
+    /// assert_eq!(Cutoff::Metered(10,0).baselines(),Baseline::METERED);
+    /// ```
+    #[must_use]
+    pub const fn baselines(self) -> &'static [crate::Baseline] {
+        match self {
+            Self::Prices(..) => &crate::Baseline::PRICES,
+            Self::Metered(..) => &crate::Baseline::METERED,
+        }
+    }
+
     /// The instant the forecast of `day` is issued.
     ///
     /// # Errors

@@ -156,7 +156,7 @@ impl fmt::Display for Levels {
     }
 }
 
-fn to_f64(bp: u16) -> f64 {
+pub(crate) fn to_f64(bp: u16) -> f64 {
     f64::from(bp) / f64::from(ONE)
 }
 

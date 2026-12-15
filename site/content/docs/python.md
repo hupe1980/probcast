@@ -1,6 +1,6 @@
 +++
 title = "Python"
-description = "probcast in Python: scores, baselines, conformal quantiles, sampled paths, recalibration and backtests without look-ahead on numpy arrays, computed in Rust."
+description = "Score quantile forecasts with NumPy, replay vendor forecasts and compare daily load peaks on shared observations."
 weight = 50
 
 [extra]
@@ -11,9 +11,8 @@ seo_title = "Score probabilistic energy forecasts in Python"
 pip install probcast
 ```
 
-Wheels for CPython ≥ 3.11 on Linux (x86_64, aarch64), macOS (arm64, x86_64) and Windows
-(x86_64); numpy is the only dependency. Every number is computed by the Rust crate; nothing is
-reimplemented in Python.
+Wheels support CPython 3.11+ on Linux (x86_64, aarch64), macOS (arm64, x86_64)
+and Windows (x86_64). NumPy is the only runtime dependency. Rust computes the scores.
 
 ## Score
 
@@ -58,6 +57,17 @@ The returned values can share a contiguous float64 input. Pass `h.values`,
 `start=h.start` and `step_minutes=h.step_minutes` to a forecast or board.
 
 See the [annual walkthrough](@/docs/season.md) for a complete comparison.
+For a load forecast, pass `models=[*pc.baselines("metered@10:00"), calendar]`
+with `cutoff="metered@10:00"`. Define `calendar` with your own local dates.
+
+```python
+from datetime import date
+holidays = {date(2026, 1, 6)}
+calendar = pc.CalendarClimatology(
+    lambda d: 2 if d in holidays or d.weekday() == 6 else int(d.weekday() == 5)
+)
+```
+
 Omitting models selects `pc.METERED_BASELINES` or `pc.PRICE_BASELINES` by cutoff.
 
 ## Delayed and revised observations
@@ -200,7 +210,7 @@ board.run(                                       # every model, every day, no lo
     first=date(2026, 9, 1), last=date(2026, 10, 30),
     models=[*pc.METERED_BASELINES, mine], cutoff="metered@11:30",
 )
-ranking = board.rank("wis")                      # "mae", "rmse", "wis", "pinball"
+ranking = board.rank("wis")
 print(ranking)
 import pandas as pd
 pd.DataFrame(ranking.rows)                       # model, days, relative, relative_low, …
@@ -212,13 +222,47 @@ forecasts are issued the day before, and [what was known then](@/docs/baselines.
 An archive answers with the latest issue received by the cut-off. For an external forecast
 without versions use `board.add(series, model, day, forecast, observed, levels=levels, tz=tz, step_minutes=15)`.
 All models share the ordered truth, including NaN positions. Read `ranking.rows[0]["audit"]`
-for coverage and exclusions. On a complete consecutive panel,
+for exclusions and paired counts.
+
+### Peak errors and coverage
+
+Reuse the board for [daily peaks](@/docs/comparison.md#daily-peaks-and-coverage)
+and central interval coverage. The median curve's timing error is in minutes.
+
+```python
+for row in board.rank("peak-timing").rows:
+    central = next((c for c in row["coverage"] if c["nominal"] == 0.8), None)
+    if central is not None:
+        print(row["model"], central["hits"], central["cases"], central["coverage"])
+```
+
+To compare a single feeder on shared dates without rerunning forecasts,
+use the configured board reference. A negative difference favours the candidate.
+Check both endpoints before interpreting an interval.
+
+```python
+pair = board.paired("load", "naive-two-day", "peak-magnitude")
+print(pair["audit"], pair["coverage"], pair["reference_coverage"])
+if pair["difference"] is None:
+    print("No paired estimate", pair["audit"]["reason"])
+elif pair["difference_low"] is None or pair["difference_high"] is None:
+    print("Point estimate only", pair["difference"], pair["valid_draws"])
+else:
+    print(pair["difference"], pair["difference_low"], pair["difference_high"])
+```
+
+The audit reason describes the ratio. A perfect reference can still have a
+[paired difference](@/docs/comparison.md#compare-one-feeder-on-shared-dates).
+
+### Uncertainty and model comparisons
+
+On a complete consecutive panel,
 `board.relative_intervals("wis", block_days=7)` returns a dictionary with method, seed,
 days, draw count and rows. Each row has value, low, high, valid_draws and audit.
 `stress.relative_intervals` uses the same interface.
 
 Each row's `mcs` is its model confidence set p-value: the 90 % set of best models is the rows
-with `mcs >= 0.1`. `pc.diebold_mariano(differences, horizon=1)` and
+with a defined `mcs >= 0.1`. Inspect `ranking.mcs_reason` if the set is unavailable. `pc.diebold_mariano(differences, horizon=1)` and
 `pc.giacomini_white(differences)` test two models' daily loss differences. See
 [comparison](@/docs/comparison.md) for what every column means.
 

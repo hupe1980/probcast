@@ -24,7 +24,7 @@
   <section class="hero">
     <p class="eyebrow">Rust library · Python package · MIT or Apache-2.0</p>
     <h1>Evaluate probabilistic energy forecasts</h1>
-    <p class="lede">Score forecasts for electricity demand, solar, wind and prices. Compare your model with a baseline using only data available at decision time.</p>
+    <p class="lede">Compare electricity demand, solar, wind and price forecasts on the same observations. Replay each forecast using the data available at its cutoff.</p>
     <p class="install"><code>cargo add probcast</code> · <code>pip install probcast</code></p>
     <div class="cta">
       <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
@@ -40,7 +40,7 @@
       <a class="card card-link" href="{{ get_url(path='@/docs/diagnostics.md') }}"><h3>Check calibration</h3><p>Find coverage gaps with reliability diagrams and compare losses by threshold.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/wind.md') }}"><h3>Replay delayed data</h3><p>See how late readings affect a 36-day offshore wind backtest.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/paths.md') }}"><h3>Evaluate scenarios</h3><p>Sample correlated paths and compute energy and variogram scores.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/comparison.md') }}"><h3>Compare models</h3><p>Check shared observations, exclusions and uncertainty in relative scores.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/comparison.md') }}#daily-peaks-and-coverage"><h3>Compare peak load forecasts</h3><p>Measure peak size and timing errors on shared days, with paired intervals.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/season.md') }}"><h3>Choose a baseline</h3><p>Compare a year of German load and electricity price forecasts across both clock changes.</p></a>
     </div>
   </section>
@@ -72,7 +72,7 @@ print(scores.mae)  # 4.75</code></pre>
   </section>
 
   <section aria-labelledby="faq">
-    <h2 id="faq">Questions</h2>
+    <h2 id="faq">Forecast evaluation FAQ</h2>
     {%- for item in section.extra.faq %}
     <h3>{{ item.q }}</h3>
     <p>{{ item.a }}</p>

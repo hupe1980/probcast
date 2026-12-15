@@ -97,7 +97,15 @@ fn random_forecasts_and_observations_never_panic() {
         let _ = interval_score(a, b, c, d);
         let _ = diebold_mariano(&raw, rng.below(4));
     }
-    for metric in [Metric::Mae, Metric::Rmse, Metric::Wis, Metric::Pinball] {
+    for metric in [
+        Metric::Mae,
+        Metric::Rmse,
+        Metric::Wis,
+        Metric::Pinball,
+        Metric::PeakMagnitude,
+        Metric::PeakTiming,
+        Metric::PeakAtObserved,
+    ] {
         let _ = board.rank(metric).map(|r| r.to_string());
     }
 }

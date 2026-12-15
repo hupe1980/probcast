@@ -34,41 +34,32 @@ for i in range(1, 9):
 ranking = board.rank("mae")
 print(ranking)
 print(ranking.rows[0]["audit"])
+print(ranking.mcs_reason)  # a constant gap has zero variance
+pair = board.paired("load", "mine", "peak-magnitude")
+assert pair["difference"] == -1.0  # one unit less error than the reference
 print(board.relative_intervals("mae", block_days=2)["rows"])
 ```
 
-For real baselines use `Board.run` with history and an explicit cutoff. Import long-format
-vendor data with `pc.archives_from_columns`. The [Python guide](https://hupe1980.github.io/probcast/docs/python/)
-shows how to preserve issue versions, including on clock-change days. A missing interval
-bound is `None`. Check `valid_draws` and the per-series `audit` for details.
+## Compare peak load forecasts
 
-## Replay timestamped data
+Use `"peak-magnitude"` for the size of the daily maximum, `"peak-at-observed"`
+for the error when demand peaked and `"peak-timing"` for elapsed minutes.
+Each complete day counts once. Negative differences favour the candidate.
 
-Use `h = pc.history_from_columns(start=timestamps, value=observations, step_minutes=60)`
-to check consecutive aware interval starts. Keep NaN rows for missing readings.
-Pass `h.values`, `start=h.start` and `step_minutes=h.step_minutes` into `Board.run`.
-Boards and stress tests choose `pc.METERED_BASELINES` or `pc.PRICE_BASELINES` by
-cutoff when models are omitted. See the [annual replay](https://hupe1980.github.io/probcast/docs/season/).
+For an 80% interval, supply the 0.1 and 0.9 quantiles. Compare `pair["coverage"]`
+and `pair["reference_coverage"]` on shared days. Ranking rows include all
+scored observations. Check `pair["audit"]` and `pair["valid_draws"]` if bounds
+are missing.
 
-For delayed measurements, create `pc.Publications(start=starts, published_at=times, value=values)`
-and pass `publications=releases` to `Board.run` or `Stress.run`. Keep your evaluation
-history fixed. Pass `received_at=` to `pc.Publications` or `pc.archives_from_columns`
-when you log arrivals. A forecast becomes usable when its last cell arrives.
-For a whole grid use `vendor.add(day, issued, forecast, received_at=arrival)`.
-Inspect `vendor.selected_version(day, cutoff)` for the chosen UTC timestamps.
-Omitting receipts assumes immediate availability. Use `board.get(series, model, day)` for the daily scores.
-See the [worked example](https://hupe1980.github.io/probcast/docs/python/#delayed-and-revised-observations).
+## Backtest with a cutoff
 
-To see where a forecast loses, compare its Murphy diagram with a baseline on the same observations.
-
-```python
-import probcast as pc
-
-candidate = pc.murphy([3], [1], 0.5, levels=[0.5])
-baseline = pc.murphy([1], [1], 0.5, levels=[0.5])
-assert candidate.first_violation(baseline) == 1
-assert baseline.dominates(candidate)
-```
+- Choose load baselines with `pc.baselines("metered@10:00")`. Add
+  `pc.CalendarClimatology(lambda d: int(d.weekday() >= 5))` to separate weekends.
+- Validate timestamped readings with `pc.history_from_columns`. Use
+  [publications and receipts](https://hupe1980.github.io/probcast/docs/python/#delayed-and-revised-observations)
+  to replay what was known at issue time.
+- [Import vendor forecasts](https://hupe1980.github.io/probcast/docs/python/#import-a-vendor-export)
+  with `pc.archives_from_columns`. The latest complete issue received by the cutoff wins.
 
 For research, cite probcast using [CITATION.cff](https://github.com/hupe1980/probcast/blob/main/CITATION.cff) and include the version or commit.
 
