@@ -60,13 +60,17 @@ For one feeder, `board.paired("load", "mine", Metric::PeakMagnitude)?` compares
 peak errors and interval coverage on shared days. A negative difference favours
 the candidate. A perfect reference allows a difference but makes the ratio undefined.
 
+Keep missing readings on the grid as `f64::NAN`. WIS uses observed slots,
+daily peak scores require complete days and alarms skip affected windows.
+Outages during peaks can bias the comparison.
+
 ## Choose a workflow
 
 | Task | API and example |
 |---|---|
 | Compare against persistence | Use `Cutoff::Metered(10, 0).baselines()` for load or group dates with [CalendarClimatology](https://hupe1980.github.io/probcast/docs/baselines/#calendar-climatology). Set the lookback and minimum with `.with_window(56, 5)?`. |
-| Compare weather and calibration | Supply temperature with `Covariates`, then compare `Vanilla` with `Conformal::new(&raw, 14)?`. [Feeder walkthrough](https://hupe1980.github.io/probcast/docs/feeders/) |
-| Count overloads | Use `PeakClassification::new(60, 0.4)?` for consumer and producer precision, recall and F1. [Peak alarms](https://hupe1980.github.io/probcast/docs/feeders/#count-overloads) |
+| Compare weather and calibration | Supply temperature with `Covariates`. Compare `Vanilla` or `PooledVanilla` with a `Conformal` forecast. [Feeder walkthrough](https://hupe1980.github.io/probcast/docs/feeders/) |
+| Count overloads | Use `PeakClassification::new(60, 0.4)?` for consumer and producer precision, recall and F1. Check `windows` and `skipped_windows` for gaps in observed load. [Peak alarms](https://hupe1980.github.io/probcast/docs/feeders/#count-overloads) |
 | Check feeder peaks | Rank by `Metric::PeakMagnitude`, `PeakAtObserved` or `PeakTiming` (minutes). Read `row.coverage` for interval hit counts. [Peak example](https://hupe1980.github.io/probcast/docs/comparison/#daily-peaks-and-coverage) |
 | Replay delayed data | Check the grid with `Series::from_timestamps`. Pass `Publications::from_receipts` output to `Board::run_as_of` or `Stress::run_as_of`. [Wind replay](https://hupe1980.github.io/probcast/docs/wind/) |
 | Audit vendor forecasts | Store complete grids with `Archive::add_received`. Inspect `selected_version` for the latest issue received by the cutoff. [Vendor import](https://hupe1980.github.io/probcast/docs/python/#import-a-vendor-export) |

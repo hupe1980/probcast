@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.0 (2026-12-15)
+
+### Breaking changes
+
+- `PeakClassification` skips windows with missing observations and takes the
+  threshold over all finite observations. Rust and Python reports add
+  `skipped_windows`. Update exhaustive `PeakReport` patterns or use `..`.
+  `windows` counts scored windows. At least one complete window is required.
+- `Vanilla` fits and computes residual quantiles on complete historical load
+  and temperature pairs. It still requires temperature for every delivery slot.
+
+### Added
+
+- Choose `PooledVanilla` (Python `"pooled-vanilla"`) for a weather baseline
+  without month-specific terms. Both models report usable rows, total rows
+  and coefficient counts when a design cannot be fitted.
+
 ## 0.8.0 (2026-12-15)
 
 ### Added

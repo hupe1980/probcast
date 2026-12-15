@@ -1,14 +1,20 @@
 +++
 title = "Feeder forecasts"
-description = "Replay weather at issue time, calibrate forecasts on completed days and compare consumer and producer peak alarms in Rust and Python."
+description = "Compare weather baselines for short load histories, recalibrate forecasts and score peak alarm F1 with missing meter readings in Rust and Python."
 weight = 42
 
 [extra]
-seo_title = "Backtest feeder loads with weather and peak F1"
+seo_title = "Load forecasting with weather and missing meter data"
 +++
 
 Use weighted interval score (WIS) for the full forecast and F1 for peak alarms.
-A lower WIS can still mean more missed peaks.
+Keep missing meter readings on the grid as NaN.
+
+| Measure | What counts |
+|---|---|
+| WIS | Each observed slot |
+| Daily peak error | Complete days |
+| Peak alarm F1 | Complete rolling windows, including those crossing midnight |
 
 ## Replay a weather baseline
 
@@ -18,7 +24,7 @@ known at the start. For real data, supply each revision’s publication and rece
 {% <rust> %}
 ```rust
 use probcast::{Board, Conformal, Covariates, Cutoff, Day, Levels, Metric, PeakClassification,
-               Publications, Reading, Series, Vanilla};
+               Publications, Reading, Series, Vanilla, PooledVanilla};
 use probcast::jiff::{SignedDuration, civil::date, tz::TimeZone};
 
 let start = Day::new(date(2025, 1, 1), TimeZone::UTC, 60)?.start();
@@ -33,17 +39,20 @@ for i in 0..59 * 24 {
 }
 let inputs = Covariates::new([("temperature", Publications::new(weather)?)])?;
 let raw = inputs.bind(&Vanilla);
+let pooled = inputs.bind(&PooledVanilla);
 let calibrated = Conformal::new(&raw, 7)?;
 let peaks = PeakClassification::new(60, 0.4)?.with_tails(0.05, 0.95)?;
 let mut board = Board::new().with_reference("vanilla").with_peak_classification(peaks);
 let days = Day::range(date(2025, 2, 27), date(2025, 2, 28), &TimeZone::UTC, 60)?;
-board.run("load", &[&raw, &calibrated], Series::new(start, 60, &load)?, &days,
+board.run("load", &[&raw, &pooled, &calibrated], Series::new(start, 60, &load)?, &days,
           &Levels::new(&[0.05, 0.5, 0.95])?, Cutoff::Metered(10, 0))?;
 assert!(board.failures().is_empty());
 println!("{}", board.rank(Metric::Wis)?.summary());
+let pair = board.paired("load", "pooled-vanilla", Metric::Wis)?;
+assert_eq!(pair.audit.paired_days, 2);
 let tails = board.peak_classification("load", "vanilla")?;
 let point = board.median_peak_classification("load", "vanilla")?;
-assert_eq!(tails.windows, 48);
+assert_eq!((tails.windows, tails.skipped_windows), (48, 0));
 println!("{:?} {:?}", point.consumer.f1(), tails.consumer.f1());
 # Ok::<(), probcast::Error>(())
 ```
@@ -67,23 +76,41 @@ board.run("load", load, start=start, step_minutes=60, tz="UTC",
           first=dt.date(2025, 2, 27), last=dt.date(2025, 2, 28),
           cutoff="metered@10:00", levels=[.05, .5, .95],
           covariates=pc.Covariates(temperature=weather),
-          models=["vanilla", pc.Conformal("vanilla", 7)])
+          models=["vanilla", "pooled-vanilla", pc.Conformal("vanilla", 7)])
 assert not board.failures
 print(board.rank("wis").summary())
+pair = board.paired("load", "pooled-vanilla")
+print(pair["difference"], pair["audit"]["paired_days"])
 print(board.peak_classification("load", "vanilla", median=True))
-print(board.peak_classification("load", "vanilla"))
+report = board.peak_classification("load", "vanilla")
+print(report["windows"], report["skipped_windows"], report["consumer"]["f1"])
 ```
 
-[Hong, Pinson & Fan (2014), §2.3](https://pierrepinson.com/31761/Literature/hong2014.pdf)
-describe the Vanilla regression. It combines a trend, weekday by hour, month,
-and cubic temperature terms interacting with month and hour. Each forecast fits
-ordinary least squares on all eligible history. Subhourly rows share local hour
-effects. Supply a consistent unit and a temperature at every history and delivery
-start. Gaps, unseen delivery months and rank deficiency cause explicit refusals.
+## Choose a model for short histories
 
-Probcast adds empirical quantiles of pooled training residuals to the fitted mean
-(Hyndman & Fan 1996, §3, type 7). The resulting intervals can be too narrow.
-Check coverage alongside WIS. The 0.05 and 0.95 levels give a 90% interval.
+| Rust | Python | When to use it |
+|---|---|---|
+| `Vanilla` | `"vanilla"` | History covers the delivery month and its expected temperatures. |
+| `PooledVanilla` | `"pooled-vanilla"` | The delivery month is missing or has little temperature variation. |
+
+[Hong, Pinson & Fan (2014), §2.3](https://doi.org/10.1016/j.ijforecast.2013.07.001)
+model load with a trend, weekday by hour, month and cubic temperature effects
+by hour and month. A January forecast issued in December needs a previous
+January. Even a full-rank fit can extrapolate poorly from a few hours of data.
+
+`PooledVanilla` drops all month terms. It shares effects across months and can
+miss seasonal shifts. Its 241 coefficients cover 168 weekday-hour intercepts,
+72 hourly temperature terms and one trend.
+
+Both models fit ordinary least squares and compute residuals on the same
+load and temperature pairs available at issue. Use consistent temperature
+units and supply every delivery temperature. The design needs full rank and
+more complete rows than coefficients. Subhourly rows share local hour effects.
+
+Both add empirical residual quantiles (Hyndman & Fan 1996, §3, type 7) to the
+fitted mean. Intervals can be too narrow. Check coverage, compare WIS on
+shared dates with `board.paired` and inspect failures separately. A negative
+difference above favours the pooled model.
 
 ## Walk forward without look-ahead
 
@@ -105,7 +132,7 @@ each window. See [calibration assumptions](@/docs/diagnostics.md#repairing-misca
 
 A longer search skips incomplete outcomes only. Too few complete days or any
 failed forecast causes refusal. Check whether gaps coincide with peaks.
-Vanilla still requires complete training inputs.
+A calibration day needs complete outcomes even when Vanilla can fit its history.
 
 For delayed weather use `Publications::from_receipts` or Python’s `received_at`.
 Rust models read `task.covariate("temperature", start)`. The latest eligible
@@ -114,21 +141,26 @@ these streams. Apply the same cutoff to any external inputs.
 
 ## Count overloads
 
-[Kaas et al. (2026), §§3.3, 4.3 and Table 4](https://arxiv.org/html/2607.01966v1)
+[Kaas et al. (2026), §§3.3, 4.3 and Table 4](https://arxiv.org/abs/2607.01966)
 classify each timestamp using one-hour rolling means. Set the threshold to
-40% of the largest absolute raw observation on the feeder span.
+40% of the largest absolute finite raw observation on the feeder span.
 
 | Direction | Peak condition | Tail forecast |
 |---|---|---|
 | Consumption | Mean above the positive threshold | 0.95 |
 | Production | Mean below the negative threshold | 0.05 |
 
-At 15-minute resolution, each window spans four readings and can cross midnight.
-The first three readings warm up the window. Use the same gap-free span for each
-model. Pool counts over all windows. Undefined rates return `None`. Higher F1 is better.
+At 15-minute resolution, 96 readings give 93 one-hour windows after warmup.
+One missing reading at noon leaves 89 scored (`windows`) and four excluded
+(`skipped_windows`). Each affected window counts once across both directions.
+Report both counts with F1. Outages during heavy loads can hide peaks.
 
-Enable peak storage before adding forecasts. Tail mode also retains the median
-when available. Deciles alone lack both tails. For standalone arrays use
+Use the same span and truth for every model. Forecasts must be finite and
+cover every day. At least one complete window is required. Undefined rates
+return `None`. Higher F1 is better.
+
+Enable peak storage before adding forecasts. Tail mode retains the median
+when available. Deciles lack 0.05 and 0.95. For standalone arrays use
 `PeakClassification::point` for point estimates or `score` for a quantile grid.
 
 ## Compare an external model

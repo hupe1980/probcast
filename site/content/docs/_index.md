@@ -11,7 +11,7 @@ Start with a working example in [Rust](@/docs/getting-started.md) or [Python](@/
 - [Score quantiles](@/docs/scores.md) and [check calibration](@/docs/diagnostics.md).
 - [Choose a calendar baseline](@/docs/baselines.md#calendar-climatology) or [run a year of load and price backtests](@/docs/season.md).
 - [Backtest a vendor forecast](@/docs/baselines.md#forecasts-made-elsewhere) and [compare models](@/docs/comparison.md).
-- [Replay weather, calibrate a feeder forecast and count overloads](@/docs/feeders.md).
+- [Compare weather baselines and score peak alarms with missing readings](@/docs/feeders.md).
 - [Measure daily load peaks](@/docs/comparison.md#daily-peaks-and-coverage) and [compare models on shared dates](@/docs/comparison.md#compare-one-feeder-on-shared-dates).
 - [Evaluate scenarios](@/docs/paths.md) across multiple intervals.
 

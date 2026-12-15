@@ -314,7 +314,10 @@ def forecast(
     ``known_until``, only history that had ended by then is used: the issue time of a
     backtest. Returns an array of one row per interval of the day (92, 96 or 100 quarter-hours
     in Berlin) and one column per level. Use cutoff="metered@10:00" for historical
-    replay with Conformal. The "vanilla" model requires a temperature stream.
+    replay with Conformal. The "vanilla" model fits on complete historical load and
+    temperature pairs and requires temperature for every delivery slot at issue.
+    Use "pooled-vanilla" for the same fit without month-specific terms,
+    including when the delivery month is absent from history.
     With no issue specified the default is midnight at delivery.
     """
     values, rows = _probcast.forecast(
@@ -816,7 +819,10 @@ class PeakClassification:
     """Classify full rolling windows per feeder (Kaas et al. 2026, §3.3 and Table 4).
 
     Use tails=(.05, .95) for production and consumption respectively. By default
-    both use the median. Undefined rates are None.
+    both use the median. Use finite forecasts and keep missing observations on
+    the grid as NaN. The threshold uses all finite observations. Each full window
+    counts once in windows (scored) or skipped_windows (missing truth).
+    At least one complete window is required. Undefined rates are None.
 
     >>> peaks = PeakClassification()
     >>> peaks.point([4.] * 4, [4.] * 4, step_minutes=15)["consumer"]["f1"]
@@ -836,7 +842,7 @@ class PeakClassification:
 
     def score(self, forecast: ArrayLike, observed: ArrayLike, *, step_minutes: int,
               levels: Sequence[float] = DECILES) -> dict:
-        """Return threshold, windows, and consumer and producer counts and rates."""
+        """Return threshold, windows, skipped_windows and rates and counts for both directions."""
         return self._metric.score(_forecast2d(forecast), _array(observed, "observed", 1),
                                   step_minutes, list(levels))
 
@@ -920,7 +926,8 @@ class Board:
         levels: Sequence[float] = DECILES,
     ) -> None:
         """Forecasts every day from ``first`` to ``last`` with each of ``models`` (names from
-        ``BASELINES``, "vanilla", ``Conformal``, ``CalendarClimatology`` and ``Archive`` objects), scores it against ``history`` and adds it.
+        ``BASELINES``, "vanilla", "pooled-vanilla", ``Conformal``, ``CalendarClimatology``
+        and ``Archive`` objects), scores it against ``history`` and adds it.
 
         ``cutoff`` says when forecasts are issued, as a local time the day before, and what is
         known then: ``"prices@11:30"`` for day-ahead prices, known to the end of that day, or

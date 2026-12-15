@@ -55,13 +55,22 @@ are missing.
 Use `pc.Board(peaks=pc.PeakClassification(tails=(.05, .95)))` with forecasts
 that include those levels and the median. Call `board.peak_classification("load", "mine")`
 for both flow directions and pass `median=True` to compare point alarms.
+Keep missing observations on the grid as `np.nan`. WIS uses observed slots.
+Daily peaks require complete days. For alarms, compare `report["windows"]`
+with `report["skipped_windows"]`. Outages during peaks can bias the scores.
 
 ## Backtest with a cutoff
 
 - [Compare a weather baseline and its calibrated forecast](https://hupe1980.github.io/probcast/docs/feeders/).
   Supply `covariates=pc.Covariates(temperature=weather)` with a `pc.Publications` stream
   and `models=["vanilla", pc.Conformal("vanilla", 14)]`. Set `rate=.05` on the wrapper
-  for daily tracking. Use `lookback=21` to find 14 complete days within three weeks.
+  for daily tracking. Vanilla fits only rows with both load and temperature available
+  at issue. Every delivery slot still needs temperature. Use `lookback=21` to find
+  14 complete days within three weeks.
+- For short histories, choose `"pooled-vanilla"` to share temperature effects
+  across months. Compare both models using `pc.Board(reference="vanilla")`,
+  `models=["vanilla", "pooled-vanilla"]` and `board.paired("load", "pooled-vanilla")`.
+  Check the paired days and each model's failures.
 
 - Choose load baselines with `pc.baselines("metered@10:00")`. Add
   `pc.CalendarClimatology(lambda d: int(d.weekday() >= 5))` to separate weekends.

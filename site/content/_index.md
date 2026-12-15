@@ -1,6 +1,6 @@
 +++
 title = "probcast"
-description = "Backtest load, solar, wind and electricity price forecasts in Rust and Python. Compare weighted interval scores, coverage and peak detection."
+description = "Backtest probabilistic load, solar, wind and electricity price forecasts in Rust and Python. Compare weighted interval scores, coverage and peak alarms."
 template = "index.html"
 
 [[extra.faq]]
@@ -25,7 +25,15 @@ a = "The model has 6% lower loss than the reference on shared observations. Chec
 
 [[extra.faq]]
 q = "How do I measure missed peak loads?"
-a = "Use PeakClassification to compare rolling means against a threshold. Recall measures the share of actual peaks detected. Precision measures the share of alarms that were correct."
+a = "Use PeakClassification to compare rolling means against a threshold. Recall measures the share of actual peaks detected. Precision measures the share of correct alarms."
+
+[[extra.faq]]
+q = "How does probcast score missing meter readings?"
+a = "Keep missing readings on the time grid as NaN. WIS uses observed slots, daily peak scores require complete days and peak alarms skip only windows containing a gap."
+
+[[extra.faq]]
+q = "Which weather baseline works with short load histories?"
+a = "Use PooledVanilla when the delivery month is absent from history. It shares temperature effects across months. Both Vanilla models require temperature for every delivery slot."
 
 [[extra.faq]]
 q = "How do I recalibrate a forecast without look-ahead?"

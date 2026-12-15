@@ -1,6 +1,9 @@
 //! An independent dense least-squares cross-check and failure cases for Vanilla.
 use probcast::jiff::{SignedDuration, civil::date, tz::TimeZone};
-use probcast::{Covariates, Cutoff, Day, Forecaster, Levels, Publications, Reading, Result, Series, Vanilla};
+use probcast::{
+    Covariates, Cutoff, Day, Forecaster, Levels, PooledVanilla, Publications, Reading, Result, Series,
+    Vanilla,
+};
 
 fn weather(readings: Vec<Reading>) -> Result<Covariates> {
     Covariates::new([("temperature", Publications::new(readings)?)])
@@ -64,7 +67,7 @@ fn matches_dense_ols_and_residual_quantiles() -> Result<()> {
 }
 
 #[test]
-fn rejects_missing_weather_load_and_singular_design() -> Result<()> {
+fn requires_delivery_weather_and_identifiable_design() -> Result<()> {
     let (day, mut loads, mut temperatures) = fixture()?;
     let levels = Levels::deciles();
     let start = temperatures[0].start;
@@ -86,9 +89,19 @@ fn rejects_missing_weather_load_and_singular_design() -> Result<()> {
     assert!(reason.to_string().contains("month"));
     loads[10] = f64::NAN;
     let task = cutoff.task(Series::new(start, 60, &loads)?, &day, &levels)?;
-    assert!(
-        Vanilla.forecast(&task.with_covariates(&inputs)).unwrap_err().to_string().contains("missing load")
-    );
+    let sparse = Vanilla.forecast(&task.with_covariates(&inputs))?;
+    let (_, loads, mut readings) = fixture()?;
+    let task = cutoff.task(Series::new(start, 60, &loads)?, &day, &levels)?;
+    readings[10].published_at = task.issued_at + SignedDuration::from_secs(1);
+    let late = Vanilla.forecast(&task.with_covariates(&weather(readings)?))?;
+    assert!(sparse.rows().eq(late.rows()));
+    for remaining in [0, 241] {
+        let mut partial = loads.clone();
+        partial[remaining..].fill(f64::NAN);
+        let task = cutoff.task(Series::new(start, 60, &partial)?, &day, &levels)?;
+        let reason = Vanilla.forecast(&task.with_covariates(&inputs)).unwrap_err();
+        assert!(reason.to_string().contains(&format!("{remaining} complete")));
+    }
     Ok(())
 }
 
@@ -116,5 +129,31 @@ fn full_year_quarter_hours_and_repeated_delivery_hour() -> Result<()> {
     for (row, &expected) in forecast.rows().zip(&loads[loads.len() - 100..]) {
         assert!(row.iter().all(|q| (q - expected).abs() < 1e-8));
     }
+    Ok(())
+}
+
+#[test]
+fn pooled_months_are_explicit_and_require_complete_evidence() -> Result<()> {
+    let (_, mut loads, mut temperatures) = fixture()?;
+    let levels = Levels::deciles();
+    let first = Day::new(date(2025, 2, 1), TimeZone::UTC, 60)?;
+    let start = temperatures[0].start;
+    let cutoff = Cutoff::Metered(10, 0);
+    loads[3] = f64::NAN;
+    let inputs = weather(temperatures.clone())?;
+    let task = cutoff.task(Series::new(start, 60, &loads)?, &first, &levels)?.with_covariates(&inputs);
+    let error = Vanilla.forecast(&task).unwrap_err().to_string();
+    assert!(error.contains("729 complete history rows out of 730"), "{error}");
+    assert!(error.contains("month"));
+    assert_eq!(PooledVanilla.name(), "pooled-vanilla");
+    assert_eq!(PooledVanilla.forecast(&task)?.len(), 24);
+    temperatures[31 * 24].published_at = task.issued_at + SignedDuration::from_secs(1);
+    let late = weather(temperatures)?;
+    let reason = PooledVanilla.forecast(&task.with_covariates(&late)).unwrap_err().to_string();
+    assert!(reason.contains("pooled-vanilla") && reason.contains("missing temperature"));
+    loads[242..].fill(f64::NAN);
+    let task = cutoff.task(Series::new(start, 60, &loads)?, &first, &levels)?.with_covariates(&inputs);
+    let reason = PooledVanilla.forecast(&task).unwrap_err().to_string();
+    assert!(reason.contains("241 complete") && reason.contains("241 coefficients"), "{reason}");
     Ok(())
 }

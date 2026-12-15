@@ -61,6 +61,8 @@ pub struct PeakReport {
     pub threshold: f64,
     /// Number of complete rolling windows in each confusion matrix.
     pub windows: usize,
+    /// Full windows excluded from both matrices because at least one observation was NaN.
+    pub skipped_windows: usize,
     /// Net consumption strictly above the threshold.
     pub consumer: Confusion,
     /// Net production strictly below the negative threshold.
@@ -70,9 +72,10 @@ pub struct PeakReport {
 /// Compare rolling means of truth and predictions at each timestamp.
 ///
 /// Kaas et al. (2026, [§§3.3, 4.3 and Table 4](https://arxiv.org/abs/2607.01966)).
-/// The threshold is the specified share of the largest absolute **raw observation**
-/// on the supplied feeder span. Use every full trailing window, including those
-/// crossing midnight. The first `window_steps - 1` rows only warm up the window.
+/// The threshold is the specified share of the largest absolute finite **raw observation**
+/// on the supplied feeder span. Probcast skips each full trailing window containing
+/// a NaN observation for both truth and predictions. Windows can cross midnight.
+/// The first `window_steps - 1` rows only warm up the window and do not count as skips.
 /// The point variant uses the median or supplied point estimates. The tail
 /// variant uses the upper quantile for consumption and the lower for production.
 ///
@@ -83,6 +86,7 @@ pub struct PeakReport {
 /// let y = [2., 3., 1., 2.];
 /// assert_eq!(metric.score(&q, &y, 15)?.consumer.recall(), Some(0.));
 /// let report = metric.with_tails(0.05, 0.95)?.score(&q, &y, 15)?;
+/// assert_eq!((report.windows, report.skipped_windows), (1, 0));
 /// assert_eq!(report.consumer.f1(), Some(1.));
 /// assert_eq!(metric.point(&y, &y, 15)?.producer.precision(), None);
 /// # Ok::<(), probcast::Error>(())
@@ -145,7 +149,7 @@ impl PeakClassification {
     /// Classify one contiguous series of point predictions, e.g. means.
     ///
     /// # Errors
-    /// Refuses tail settings, unequal lengths, gaps (NaN), infinities, a step
+    /// Refuses tail settings, unequal lengths, non-finite forecasts, infinite observations, a step
     /// that does not divide an hour or the window, insufficient data for a
     /// complete window, and threshold underflow.
     pub fn point(&self, forecast: &[f64], observed: &[f64], step_minutes: u16) -> Result<PeakReport> {
@@ -184,11 +188,13 @@ impl PeakClassification {
         let mut n = 0;
         for (y, [hi, _]) in rows.clone() {
             // Different tails can only come from validated Quantiles.
-            for (what, value) in [("peak observation", y), ("point forecast", hi)] {
-                if !value.is_finite() {
-                    return Err(Error::NotFinite { what, row: n, level: None, value });
-                }
+            if y.is_infinite() {
+                return Err(Error::NotFinite { what: "peak observation", row: n, level: None, value: y });
             }
+            if !hi.is_finite() {
+                return Err(Error::NotFinite { what: "point forecast", row: n, level: None, value: hi });
+            }
+            // max ignores NaN but includes finite readings outside complete windows.
             maximum = maximum.max(y.abs());
             n += 1;
         }
@@ -204,19 +210,34 @@ impl PeakClassification {
         let mut producer = Confusion::default();
         let mut sums = [Window::new(threshold, width); 4];
         let mut old = rows.clone();
+        let mut missing = 0;
+        let mut windows = 0;
         for (i, row) in rows.enumerate() {
             if i >= needed {
                 if let Some(previous) = old.next() {
-                    update(&mut sums, previous, -1);
+                    if previous.0.is_nan() {
+                        missing -= 1;
+                    } else {
+                        update(&mut sums, previous, -1);
+                    }
                 }
             }
-            update(&mut sums, row, 1);
-            if i + 1 >= needed {
+            if row.0.is_nan() {
+                missing += 1;
+            } else {
+                update(&mut sums, row, 1);
+            }
+            if i + 1 >= needed && missing == 0 {
+                windows += 1;
                 consumer.record(sums[0].negative(), sums[1].negative());
                 producer.record(sums[2].negative(), sums[3].negative());
             }
         }
-        Ok(PeakReport { threshold, windows: n + 1 - needed, consumer, producer })
+        if windows == 0 {
+            return Err(Error::TooFew { what: "complete peak windows".into(), needed: 1, found: 0 });
+        }
+        let skipped_windows = n - needed + 1 - windows;
+        Ok(PeakReport { threshold, windows, skipped_windows, consumer, producer })
     }
 }
 

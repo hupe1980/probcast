@@ -994,22 +994,21 @@ fn with_models<T>(
     inputs: Option<&Covariates>,
     run: impl FnOnce(&[&dyn Forecaster]) -> probcast::Result<T>,
 ) -> PyResult<T> {
-    let baselines = specs
+    let weather: [&dyn Forecaster; 2] = [&probcast::Vanilla, &probcast::PooledVanilla];
+    let named = Baseline::ALL.iter().map(|b| b as &dyn Forecaster).chain(weather);
+    let bases = specs
         .iter()
-        .map(|(model, _)| match model {
-            Model::Baseline(name) if name != "vanilla" => name.parse::<Baseline>().map(Some).map_err(refused),
-            _ => Ok(None),
+        .map(|(model, _)| -> PyResult<&dyn Forecaster> {
+            match model {
+                Model::Baseline(name) => named.clone().find(|m| m.name() == name).ok_or_else(|| {
+                    let choices = named.clone().map(Forecaster::name).collect::<Vec<_>>().join(", ");
+                    PyValueError::new_err(format!("unknown baseline {name:?}, choose from {choices}"))
+                }),
+                Model::Calendar(c) => Ok(&**c),
+                Model::Archive(a) => Ok(&a.versions),
+            }
         })
         .collect::<PyResult<Vec<_>>>()?;
-    let bases: Vec<&dyn Forecaster> = specs
-        .iter()
-        .zip(&baselines)
-        .map(|((model, _), baseline)| match model {
-            Model::Baseline(_) => baseline.as_ref().map_or(&probcast::Vanilla as &dyn Forecaster, |b| b),
-            Model::Calendar(c) => &**c,
-            Model::Archive(a) => &a.versions,
-        })
-        .collect();
     let mut wrappers = Vec::new();
     for (base, (_, settings)) in bases.iter().zip(specs) {
         wrappers.push(match settings {
@@ -1045,6 +1044,7 @@ struct PeakClassification(probcast::PeakClassification);
 fn peak_report(py: Python<'_>, report: probcast::PeakReport) -> PyResult<Bound<'_, PyDict>> {
     let output = PyDict::new(py);
     output.set_item("windows", report.windows)?;
+    output.set_item("skipped_windows", report.skipped_windows)?;
     output.set_item("threshold", report.threshold)?;
     for (name, counts) in [("consumer", report.consumer), ("producer", report.producer)] {
         let d = PyDict::new(py);

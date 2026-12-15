@@ -43,7 +43,7 @@ pub use score::{IntervalScores, PeakErrors, PointErrors, Scores, Wis, interval_s
 pub use stress::{Degradation, Stress, StressReport, StressRow};
 pub use task::{Archive, Cutoff, ForecastVersion, Task};
 pub use time::{Day, Series};
-pub use vanilla::Vanilla;
+pub use vanilla::{PooledVanilla, Vanilla};
 
 /// The guides' Rust examples, compiled and run as doctests so they cannot drift.
 #[cfg(doctest)]

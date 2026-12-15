@@ -11,7 +11,7 @@ fn signed_windows() {
     let x = [0., 10., 0., 0., -10., 0., 0., 10.];
     let metric = PeakClassification::new(60, 1. / 3.).unwrap();
     let r = metric.point(&x, &y, 30).unwrap();
-    assert_eq!(r.windows, 7);
+    assert_eq!((r.windows, r.skipped_windows), (7, 0));
     assert!((r.threshold - 4.).abs() < 1e-14);
     let c = r.consumer;
     let p = r.producer;
@@ -119,7 +119,8 @@ fn missing_evidence_preserves_rankings() {
     let mut y = [2.; 96];
     y[10] = f64::NAN;
     b.add("a", "model", &d, &q, &y).unwrap();
-    assert!(b.peak_classification("a", "model").is_err());
+    let report = b.peak_classification("a", "model").unwrap();
+    assert_eq!((report.windows, report.skipped_windows), (89, 4));
     for day in [d.clone(), d.next().unwrap().next().unwrap()] {
         b.add("b", "model", &day, &q, &[1.; 96]).unwrap();
     }
@@ -135,4 +136,77 @@ fn board_run_keeps_selected_columns() {
     let mut b = Board::new().with_peak_classification(PeakClassification::new(60, 0.4).unwrap());
     b.run("s", &[&Baseline::NaiveWeek], history, &[d], &Levels::deciles(), Cutoff::Metered(10, 0)).unwrap();
     assert_eq!(b.peak_classification("s", "naive-week").unwrap().consumer.tp, 93);
+}
+
+#[test]
+fn gaps_exclude_whole_windows_without_bridging() {
+    let metric = PeakClassification::new(60, 0.5).unwrap();
+    // Exhaust all gap patterns including overlapping, leading and trailing outages.
+    let actual = [-10., 4., 7., 8., 9., -9., -8., -7., -6.];
+    let forecast = [1., 9., 7., 9., 6., -8., -7., -9., -8.];
+    for mask in 0..1 << actual.len() {
+        let mut y = actual;
+        for (i, v) in y.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 {
+                *v = f64::NAN;
+            }
+        }
+        let result = metric.point(&forecast, &y, 15);
+        let threshold = y.iter().map(|x| x.abs()).fold(0., f64::max) / 2.;
+        let mut counts = [[0; 4]; 2];
+        let mut windows = 0;
+        for (truth, pred) in y.windows(4).zip(forecast.windows(4)) {
+            if truth.iter().any(|x| x.is_nan()) {
+                continue;
+            }
+            windows += 1;
+            for (direction, sign) in [1., -1.].into_iter().enumerate() {
+                let peak = |xs: &[f64]| usize::from(sign * xs.iter().sum::<f64>() > 4. * threshold);
+                counts[direction][2 * peak(truth) + peak(pred)] += 1;
+            }
+        }
+        if windows == 0 {
+            assert!(result.unwrap_err().to_string().contains("complete"));
+            continue;
+        }
+        let r = result.unwrap();
+        assert_eq!(r.threshold, threshold);
+        assert_eq!((r.windows, r.skipped_windows), (windows, 6 - windows));
+        for (c, expected) in [r.consumer, r.producer].into_iter().zip(counts) {
+            assert_eq!([c.tn, c.fp, c.fn_, c.tp], expected);
+        }
+    }
+    for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        let mut x = forecast;
+        x[0] = bad;
+        let mut y = actual;
+        y[0] = f64::NAN;
+        assert!(metric.point(&x, &y, 15).unwrap_err().to_string().contains("point forecast"));
+        if bad.is_infinite() {
+            assert!(metric.point(&forecast, &x, 15).is_err());
+        }
+    }
+}
+
+#[test]
+fn midnight_gap_excludes_the_same_median_and_tail_windows() {
+    let metric = PeakClassification::new(60, 0.4).unwrap().with_tails(0.1, 0.9).unwrap();
+    let mut board = Board::new().with_peak_classification(metric);
+    for date in [date(2026, 3, 28), date(2026, 3, 29)] {
+        let day = Day::berlin(date).unwrap();
+        let mut y = vec![10.; day.len()];
+        if date.day() == 29 {
+            y[0] = f64::NAN;
+        }
+        let q =
+            Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9]).unwrap(), vec![[-10., 0., 10.]; day.len()])
+                .unwrap();
+        board.add("a", "m", &day, &q, &y).unwrap();
+    }
+    let tails = board.peak_classification("a", "m").unwrap();
+    let median = board.median_peak_classification("a", "m").unwrap();
+    for r in [tails, median] {
+        assert_eq!((r.windows, r.skipped_windows), (181, 4));
+    }
+    assert_eq!((tails.consumer.tp, tails.producer.fp, median.consumer.fn_), (181, 181, 181));
 }

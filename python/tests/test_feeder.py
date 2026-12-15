@@ -106,3 +106,61 @@ def test_bounded_calibration():
     np.testing.assert_array_equal(prediction, 4.)
     with pytest.raises(ValueError, match="lookback"):
         pc.Conformal(model, 2, lookback=1)
+
+
+def test_gap_accounting():
+    peaks = pc.PeakClassification(tails=(.05, .95))
+    board = pc.Board(peaks=peaks)
+    y = np.ones(96)
+    y[10:12] = np.nan
+    q = np.tile([0., 1., 2.], (96, 1))
+    board.add("load", "model", DAY, q, y, levels=GRID["levels"])
+    report = board.peak_classification("load", "model")
+    assert report == peaks.score(q, y, levels=GRID["levels"], step_minutes=15)
+    assert (report["windows"], report["skipped_windows"]) == (88, 5)
+    assert report == board.peak_classification("load", "model", median=True)
+    assert report == pc.PeakClassification().point(q[:, 1], y, step_minutes=15)
+    with pytest.raises(ValueError, match="complete peak windows"):
+        pc.PeakClassification().point(np.ones(96), np.full(96, np.nan), step_minutes=15)
+
+
+@pytest.mark.parametrize("model", ["vanilla", "pooled-vanilla"])
+def test_vanilla_complete_cases_match_dense_ols(model):
+    # Hong, Pinson & Fan (2014, §2.3), independent dense dummy coding.
+    i = np.arange(59 * 24)
+    starts = [START + dt.timedelta(hours=int(k)) for k in i]
+    t = np.sin(i * .123) + .1 * np.cos(i * .43)
+    y = 40 + 2*t**2 + np.sin(i) + .01*i
+    y[:1300:13] = np.nan
+    t[7:1300:17] = np.nan
+    stream = pc.Publications(start=starts, published_at=[START]*len(i), value=t)
+    actual = pc.forecast(model, y, day=DAY, **GRID, covariates=pc.Covariates(temperature=stream))
+    hour = np.eye(24)[i % 24]
+    feb = (i >= 31 * 24).astype(float)
+    columns = [np.eye(168)[i % 168], i] + [hour * t[:, None]**k for k in (1, 2, 3)]
+    if model == "vanilla":
+        columns += [feb] + [feb * t**k for k in (1, 2, 3)]
+    design = np.column_stack(columns)
+    keep = (i < 57 * 24 + 10) & np.isfinite(y) & np.isfinite(t)
+    x = design[keep]
+    beta, _, rank, _ = np.linalg.lstsq(x, y[keep], rcond=None)
+    assert rank == x.shape[1]
+    offsets = np.quantile(y[keep] - x @ beta, GRID["levels"])
+    expected = (design[-24:] @ beta)[:, None] + offsets
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-8)
+
+def test_month_boundary_paired_support():
+    i = np.arange(59 * 24)
+    starts = [START + dt.timedelta(hours=int(k)) for k in i]
+    t = np.sin(i * .123) * 10
+    load = 40 + t**2 + np.sin(i)
+    weather = pc.Publications(start=starts, published_at=[START]*len(i), value=t)
+    board = pc.Board(reference="vanilla")
+    board.run("load", load, first=dt.date(2025, 2, 1), last=dt.date(2025, 2, 4),
+              models=["vanilla", "pooled-vanilla", pc.Conformal("pooled-vanilla", 3)],
+              covariates=pc.Covariates(temperature=weather), **GRID)
+    assert [(f["model"], f["day"]) for f in board.failures] == [("vanilla", dt.date(2025, 2, 1))]
+    for model in ["pooled-vanilla", "conformal(pooled-vanilla,3)"]:
+        assert board.paired("load", model)["audit"]["paired_days"] == 3
+    with pytest.raises(ValueError, match="unknown baseline.*pooled-vanilla"):
+        pc.forecast("pool-vanilla", load, day=DAY, **GRID)
