@@ -38,6 +38,9 @@ __all__ = [
     "BASELINES",
     "baselines",
     "CalendarClimatology",
+    "Conformal",
+    "Covariates",
+    "PeakClassification",
     "PRICE_BASELINES",
     "METERED_BASELINES",
     "DECILES",
@@ -292,7 +295,7 @@ class CalendarClimatology:
 
 
 def forecast(
-    baseline: str | CalendarClimatology,
+    baseline: _Model,
     history: ArrayLike,
     *,
     start: _dt.datetime,
@@ -302,16 +305,20 @@ def forecast(
     day_step_minutes: int | None = None,
     levels: Sequence[float] = DECILES,
     known_until: _dt.datetime | None = None,
+    cutoff: str | None = None,
+    covariates: Covariates | None = None,
 ) -> np.ndarray:
     """A baseline's quantile forecast for the delivery ``day`` in the IANA zone ``tz``.
 
     ``history`` holds one value every ``step_minutes`` from ``start`` (NaN: not observed). With
     ``known_until``, only history that had ended by then is used: the issue time of a
     backtest. Returns an array of one row per interval of the day (92, 96 or 100 quarter-hours
-    in Berlin) and one column per level. Pass a baseline name or CalendarClimatology.
+    in Berlin) and one column per level. Use cutoff="metered@10:00" for historical
+    replay with Conformal. The "vanilla" model requires a temperature stream.
+    With no issue specified the default is midnight at delivery.
     """
     values, rows = _probcast.forecast(
-        baseline._calendar(day, day) if isinstance(baseline, CalendarClimatology) else baseline,
+        _model(baseline, cutoff, day, day),
         _array(history, "history", 1),
         _seconds(start, "start"),
         step_minutes,
@@ -320,6 +327,8 @@ def forecast(
         step_minutes if day_step_minutes is None else day_step_minutes,
         list(levels),
         None if known_until is None else _seconds(known_until, "known_until"),
+        cutoff,
+        None if covariates is None else covariates._inputs,
     )
     return np.asarray(values, dtype=np.float64).reshape(rows, -1)
 
@@ -761,25 +770,111 @@ def archives_from_columns(
     return ArchiveBatch(archives, len(days), len(groups), n)
 
 
-_Model = str | Archive | CalendarClimatology
+class Covariates:
+    """Named as-of series. For example, Covariates(temperature=air) with a Publications stream.
+
+    Supply exact interval starts and actual availability for historical and future values.
+    Revisions and withdrawals take effect at receipt. Each model sees its own issue.
+    """
+
+    __slots__ = ("_inputs",)
+
+    def __init__(self, **streams: Publications) -> None:
+        self._inputs = _probcast.Covariates([(name, stream._stream) for name, stream in streams.items()])
 
 
-def _models(
-    models: Sequence[_Model] | _Model | None, cutoff: str, first: _dt.date, last: _dt.date
-) -> list[str | _Archive | _probcast.Calendar]:
+@dataclass(frozen=True)
+class Conformal:
+    """Reforecast the last complete local days at their original cutoffs.
+
+    Supply rate in (0, 1] for chronological tracking. Requires a cutoff schedule
+    and complete observations. Set lookback to search a longer span for the
+    requested number of complete days. A failed historical forecast fails the target day.
+    """
+
+    model: str | Archive | CalendarClimatology
+    days: int
+    rate: float | None = None
+    _: KW_ONLY
+    lookback: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.days, bool) or not isinstance(self.days, (int, np.integer)) or not 1 <= self.days <= 366:
+            raise ValueError("calibration days must be an integer in 1..366")
+        if self.lookback is not None and (
+            isinstance(self.lookback, bool) or not isinstance(self.lookback, (int, np.integer))
+            or not self.days <= self.lookback <= 366
+        ):
+            raise ValueError("calibration lookback must be an integer from days through 366")
+        if self.rate is not None and not 0 < self.rate <= 1:
+            raise ValueError("tracking rate must be in (0, 1]")
+        if not isinstance(self.model, (str, Archive, CalendarClimatology)):
+            raise ValueError("expected a baseline name, CalendarClimatology or Archive")
+
+
+class PeakClassification:
+    """Classify full rolling windows per feeder (Kaas et al. 2026, §3.3 and Table 4).
+
+    Use tails=(.05, .95) for production and consumption respectively. By default
+    both use the median. Undefined rates are None.
+
+    >>> peaks = PeakClassification()
+    >>> peaks.point([4.] * 4, [4.] * 4, step_minutes=15)["consumer"]["f1"]
+    1.0
+    """
+
+    __slots__ = ("_metric",)
+
+    def __init__(self, window_minutes: int = 60, share: float = 0.4, *,
+                 tails: tuple[float, float] | None = None) -> None:
+        self._metric = _probcast.PeakClassification(window_minutes, share, tails)
+
+    def point(self, forecast: ArrayLike, observed: ArrayLike, *, step_minutes: int) -> dict:
+        """Classify a vector of point estimates against a contiguous observed series."""
+        return self._metric.score(_array(forecast, "forecast", 1), _array(observed, "observed", 1),
+                                  step_minutes, None)
+
+    def score(self, forecast: ArrayLike, observed: ArrayLike, *, step_minutes: int,
+              levels: Sequence[float] = DECILES) -> dict:
+        """Return threshold, windows, and consumer and producer counts and rates."""
+        return self._metric.score(_forecast2d(forecast), _array(observed, "observed", 1),
+                                  step_minutes, list(levels))
+
+
+_Model = str | Archive | CalendarClimatology | Conformal
+_Spec = tuple[str | _Archive | _probcast.Calendar, tuple[int, int, float | None] | None]
+
+
+def _model(model: _Model, cutoff: str | None, first: _dt.date, last: _dt.date, delay: int = 0) -> _Spec:
+    settings = None
+    if isinstance(model, Conformal):
+        if cutoff is None:
+            raise ValueError("Conformal requires a cutoff schedule")
+        span = int(model.lookback or model.days)
+        settings = (int(model.days), span, model.rate)
+        if isinstance(model.model, CalendarClimatology):
+            lookback = span + int(cutoff.startswith("metered@")) + delay
+            if first.toordinal() <= lookback:
+                raise ValueError("calibration needs representable prior dates")
+            first -= _dt.timedelta(days=lookback)
+        model = model.model
+    if isinstance(model, Archive):
+        return model._archive, settings
+    if isinstance(model, CalendarClimatology):
+        return model._calendar(first, last), settings
+    return model, settings
+
+
+def _models(models: Sequence[_Model] | _Model | None, cutoff: str,
+            first: _dt.date, last: _dt.date, degradation: str = "") -> list[_Spec]:
     if models is None:
         models = baselines(cutoff)
-    elif isinstance(models, (str, Archive, CalendarClimatology)):
+    elif isinstance(models, (str, Archive, CalendarClimatology, Conformal)):
         models = [models]
-    resolved: list[str | _Archive | _probcast.Calendar] = []
-    for model in models:
-        if isinstance(model, Archive):
-            resolved.append(model._archive)
-        elif isinstance(model, CalendarClimatology):
-            resolved.append(model._calendar(first, last))
-        else:
-            resolved.append(model)
-    return resolved
+    # Include the extra local dates a late-meter stress run may need across DST.
+    hours = int(degradation[5:-1]) if degradation.startswith("late:") else 0
+    delay = (hours + 23) // 24 + 1 if hours else 0
+    return [_model(model, cutoff, first, last, delay) for model in models]
 
 
 class Board:
@@ -794,8 +889,12 @@ class Board:
 
     __slots__ = ("_board",)
 
-    def __init__(self, reference: str = "naive-week") -> None:
-        self._board = _Board(reference)
+    def __init__(self, reference: str = "naive-week", *, peaks: PeakClassification | None = None) -> None:
+        self._board = _Board(reference, None if peaks is None else peaks._metric)
+
+    def peak_classification(self, series: str, model: str, *, median: bool = False) -> dict:
+        """Pool contiguous days. On a tail board, median=True scores the same span at the median."""
+        return self._board.peak_classification(series, model, median)
 
     def add(self, series: str, model: str, day: _dt.date, forecast: ArrayLike, observed: ArrayLike,
             *, levels: Sequence[float] = DECILES, tz: str = "Europe/Berlin", step_minutes: int = 15) -> None:
@@ -814,13 +913,14 @@ class Board:
         last: _dt.date,
         cutoff: str,
         publications: Publications | None = None,
+        covariates: Covariates | None = None,
         models: Sequence[_Model] | _Model | None = None,
         tz: str = "Europe/Berlin",
         day_step_minutes: int | None = None,
         levels: Sequence[float] = DECILES,
     ) -> None:
         """Forecasts every day from ``first`` to ``last`` with each of ``models`` (names from
-        ``BASELINES``, ``CalendarClimatology`` and ``Archive`` objects), scores it against ``history`` and adds it.
+        ``BASELINES``, "vanilla", ``Conformal``, ``CalendarClimatology`` and ``Archive`` objects), scores it against ``history`` and adds it.
 
         ``cutoff`` says when forecasts are issued, as a local time the day before, and what is
         known then: ``"prices@11:30"`` for day-ahead prices, known to the end of that day, or
@@ -842,6 +942,7 @@ class Board:
             list(levels),
             cutoff,
             None if publications is None else publications._stream,
+            None if covariates is None else covariates._inputs,
         )
 
     def get(self, series: str, model: str, day: _dt.date) -> Scores | None:
@@ -914,6 +1015,7 @@ class Stress:
         last: _dt.date,
         cutoff: str,
         publications: Publications | None = None,
+        covariates: Covariates | None = None,
         models: Sequence[_Model] | _Model | None = None,
         tz: str = "Europe/Berlin",
         day_step_minutes: int | None = None,
@@ -927,12 +1029,13 @@ class Stress:
             step_minutes,
             _day(first),
             _day(last),
-            _models(models, cutoff, first, last),
+            _models(models, cutoff, first, last, self.degradation),
             tz,
             step_minutes if day_step_minutes is None else day_step_minutes,
             list(levels),
             cutoff,
             None if publications is None else publications._stream,
+            None if covariates is None else covariates._inputs,
         )
 
     @property

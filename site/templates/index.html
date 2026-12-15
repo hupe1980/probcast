@@ -24,7 +24,7 @@
   <section class="hero">
     <p class="eyebrow">Rust library · Python package · MIT or Apache-2.0</p>
     <h1>Evaluate probabilistic energy forecasts</h1>
-    <p class="lede">Backtest electricity demand, solar, wind and price forecasts on shared observations. Compare weighted interval scores, peak errors and coverage.</p>
+    <p class="lede">Backtest load, solar, wind and electricity price forecasts on shared observations. Measure accuracy, calibration and peak detection.</p>
     <p class="install"><code>cargo add probcast</code> · <code>pip install probcast</code></p>
     <div class="cta">
       <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
@@ -37,8 +37,8 @@
     <h2 id="what">Choose an evaluation</h2>
     <div class="grid">
       <a class="card card-link" href="{{ get_url(path='@/docs/scores.md') }}"><h3>Score quantiles</h3><p>Measure accuracy with pinball loss and weighted interval score (WIS).</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/diagnostics.md') }}"><h3>Check calibration</h3><p>Find coverage gaps with reliability diagrams and compare losses by threshold.</p></a>
-      <a class="card card-link" href="{{ get_url(path='@/docs/wind.md') }}"><h3>Replay delayed data</h3><p>See how late readings affect a 36-day offshore wind backtest.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/diagnostics.md') }}"><h3>Check calibration</h3><p>Check coverage and recalibrate quantiles on past forecasts.</p></a>
+      <a class="card card-link" href="{{ get_url(path='@/docs/feeders.md') }}"><h3>Backtest feeder loads</h3><p>Replay weather at issue time and measure peak precision, recall and F1.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/paths.md') }}"><h3>Evaluate scenarios</h3><p>Sample correlated paths and compute energy and variogram scores.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/comparison.md') }}#daily-peaks-and-coverage"><h3>Compare peak load forecasts</h3><p>Measure peak size and timing errors on shared days, with paired intervals.</p></a>
       <a class="card card-link" href="{{ get_url(path='@/docs/baselines.md') }}#calendar-climatology"><h3>Choose a forecast baseline</h3><p>Compare recent days, matching weekdays or holidays using data available at the cutoff.</p></a>
@@ -65,10 +65,11 @@ print(scores.mae)  # 4.75</code></pre>
   </section>
 
   <section aria-labelledby="backtest">
-    <h2 id="backtest">Backtest vendor forecasts</h2>
+    <h2 id="backtest">Which data was available at issue time?</h2>
     <p>Group each delivery day by issue time and record when the full forecast arrived.
     <a href="{{ get_url(path='@/docs/python.md') }}#import-a-vendor-export">Import vendor data in Python</a>
-    or <a href="{{ get_url(path='@/docs/baselines.md') }}#forecasts-made-elsewhere">build a Rust archive</a>.</p>
+    or <a href="{{ get_url(path='@/docs/baselines.md') }}#forecasts-made-elsewhere">build a Rust archive</a>.
+    See how <a href="{{ get_url(path='@/docs/wind.md') }}">late meter readings affect wind forecasts</a>.</p>
   </section>
 
   <section aria-labelledby="faq">

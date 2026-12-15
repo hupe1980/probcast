@@ -373,3 +373,12 @@ fn diagnostic_range() {
     assert_eq!(zero.reliability(&[0., 2.]).unwrap().levels[0].diagram.len(), 1);
     assert_eq!(zero.murphy(&[1., 2.], 0.5).unwrap().steps().len(), 3);
 }
+
+#[test]
+fn recalibration_rank_for_long_histories() {
+    // The product 9000 * 500001 exceeds u32::MAX. Rank 450001, counting from one.
+    let outcomes: Vec<_> = (0..500_000).rev().map(f64::from).collect();
+    let past = column(&vec![0.; outcomes.len()]);
+    let q = column(&[0.]).recalibrated(&past, &outcomes).unwrap();
+    assert_eq!(q.values(), &[450_000.]);
+}

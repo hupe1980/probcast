@@ -7,7 +7,7 @@ weight = 30
 seo_title = "Energy forecast baselines by cutoff and calendar"
 +++
 
-Choose a reference that can forecast at the actual issue time. The built-in baselines use only the series’ own history.
+Choose a reference that can forecast at the actual issue time. The default panels use only the series’ own history. For a weather-aware reference, [fit Vanilla and replay its calibration](@/docs/feeders.md).
 
 | Baseline | Point forecast | Quantiles |
 |---|---|---|

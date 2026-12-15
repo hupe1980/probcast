@@ -1,6 +1,6 @@
 [package]
 name = "probcast"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Score and backtest probabilistic energy forecasts for electricity demand, solar, wind and prices"

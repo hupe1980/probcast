@@ -74,8 +74,8 @@ impl Degradation {
         Ok(Self(Kind::Missing(basis_points)))
     }
 
-    /// The model's own inputs beyond the history, such as weather forecasts, are not available:
-    /// [`Task::covariates`] is false and the model forecasts without them or refuses.
+    /// Withhold attached streams and set [`Task::covariates`] to false.
+    /// Models must also withhold their own external inputs or refuse.
     #[must_use]
     pub const fn without_covariates() -> Self {
         Self(Kind::NoCovariates)
@@ -103,22 +103,38 @@ impl Degradation {
     #[must_use]
     pub fn apply<'a>(self, task: &Task<'a>, buffer: &'a mut Vec<f64>) -> Task<'a> {
         let mut task = *task;
-        match self.0 {
-            Kind::Late(hours) => task.history = late(task.history, hours),
-            Kind::Missing(basis_points) => task.history = missing(task.history, basis_points, buffer),
-            Kind::NoCovariates => task.covariates = false,
+        if let Kind::Missing(bp) = self.0 {
+            task.history = missing(task.history, bp, buffer);
         }
+        self.restrict(&mut task);
         task
+    }
+
+    // Missing values have already been masked, either once per task or in a shared buffer.
+    fn restrict(self, task: &mut Task<'_>) {
+        match self.0 {
+            Kind::Late(hours) => {
+                task.replay.late_hours = task.replay.late_hours.saturating_add(u32::from(hours));
+                task.history = late(task.history, u32::from(hours));
+            }
+            Kind::Missing(basis_points) => {
+                task.replay.missing = task.replay.missing.max(basis_points);
+            }
+            Kind::NoCovariates => {
+                task.covariates = false;
+                task.inputs = None;
+            }
+        }
     }
 }
 
 /// `history` without its last `hours`.
-fn late(history: Series<'_>, hours: u16) -> Series<'_> {
+pub(crate) fn late(history: Series<'_>, hours: u32) -> Series<'_> {
     let cut = history.end().checked_sub(SignedDuration::from_hours(i64::from(hours)));
     history.before(cut.unwrap_or_else(|_| history.start()))
 }
 
-fn missing_hour(hour: i64, basis_points: u16) -> bool {
+pub(crate) fn missing_hour(hour: i64, basis_points: u16) -> bool {
     #[expect(clippy::cast_sign_loss, reason = "the hour's bits, as a seed")]
     let draw = SplitMix64(MISSING_SEED ^ hour as u64).below(usize::from(BASIS_POINTS));
     draw < usize::from(basis_points)
@@ -281,11 +297,7 @@ impl Stress {
             let task = cutoff.task(history, day, levels)?;
             self.complete.score_task(series, models, &task, &observed)?;
             let mut degraded = cutoff.task(degraded_history, day, levels)?;
-            match self.degradation.0 {
-                Kind::Late(hours) => degraded.history = late(degraded.history, hours),
-                Kind::NoCovariates => degraded.covariates = false,
-                Kind::Missing(_) => {}
-            }
+            self.degradation.restrict(&mut degraded);
             self.degraded.score_task(series, models, &degraded, &observed)?;
         }
         Ok(())
@@ -316,7 +328,8 @@ impl Stress {
             self.complete.score_task(series, models, task, y)?;
             // A physical hour keeps its mask across corrections. Update only the new
             // releases, including any early prices that become eligible on a later day.
-            let degraded = if let Kind::Missing(bp) = self.degradation.0 {
+            let mut degraded = *task;
+            if let Kind::Missing(bp) = self.degradation.0 {
                 for r in changes {
                     if !missing_hour(r.start.as_second().div_euclid(3600), bp) {
                         if let Some(i) = truth.index(r.start) {
@@ -324,10 +337,9 @@ impl Stress {
                         }
                     }
                 }
-                Task { history: task.history.with_values(&buffer[..task.history.len()]), ..*task }
-            } else {
-                self.degradation.apply(task, &mut buffer)
-            };
+                degraded.history = task.history.with_values(&buffer[..task.history.len()]);
+            }
+            self.degradation.restrict(&mut degraded);
             self.degraded.score_task(series, models, &degraded, y)
         })
     }

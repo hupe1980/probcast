@@ -137,10 +137,22 @@ class Publications:
     def __init__(self, starts: list[int], published: list[int], values: Any, received: list[int] | None) -> None: ...
 
 @final
+class Covariates:
+    def __init__(self, streams: list[tuple[str, Publications]]) -> None: ...
+
+@final
+class PeakClassification:
+    def __init__(self, minutes: int, share: float, tails: tuple[float, float] | None) -> None: ...
+    def score(self, forecast: Any, observed: Any, step: int, levels: list[float] | None) -> dict[str, Any]: ...
+
+_ModelSpec = tuple[str | Archive | Calendar, tuple[int, int, float | None] | None]
+
+@final
 class Board:
     def paired(self, series: str, model: str, metric: str) -> dict: ...
     def get(self, series: str, model: str, day: str) -> Scores | None: ...
-    def __init__(self, reference: str) -> None: ...
+    def __init__(self, reference: str, peaks: PeakClassification | None) -> None: ...
+    def peak_classification(self, series: str, model: str, median: bool) -> dict[str, Any]: ...
     def add(self, series: str, model: str, day: str, forecast: Any, observed: Any, levels: list[float], tz: str, step_minutes: int) -> None: ...
     def run(
         self,
@@ -150,12 +162,13 @@ class Board:
         step_minutes: int,
         first: str,
         last: str,
-        models: list[str | Archive | Calendar],
+        models: list[_ModelSpec],
         tz: str,
         day_step_minutes: int,
         levels: list[float],
         cutoff: str,
         publications: Publications | None,
+        covariates: Covariates | None,
     ) -> None: ...
     @property
     def failures(self) -> list[dict[str, Any]]: ...
@@ -174,12 +187,13 @@ class Stress:
         step_minutes: int,
         first: str,
         last: str,
-        models: list[str | Archive | Calendar],
+        models: list[_ModelSpec],
         tz: str,
         day_step_minutes: int,
         levels: list[float],
         cutoff: str,
         publications: Publications | None,
+        covariates: Covariates | None,
     ) -> None: ...
     @property
     def complete(self) -> Board: ...
@@ -206,7 +220,7 @@ class StressReport:
 
 def score(forecast: Any, observed: Any, levels: list[float], skip_missing: bool) -> Scores: ...
 def forecast(
-    baseline: str | Calendar,
+    baseline: _ModelSpec,
     history: Any,
     start: int,
     step_minutes: int,
@@ -215,6 +229,8 @@ def forecast(
     day_step_minutes: int,
     levels: list[float],
     known_until: int | None,
+    cutoff: str | None,
+    covariates: Covariates | None,
 ) -> tuple[list[float], int]: ...
 def conformal(
     centre: Any,

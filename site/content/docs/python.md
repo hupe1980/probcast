@@ -7,6 +7,8 @@ weight = 50
 seo_title = "Score probabilistic energy forecasts in Python"
 +++
 
+[Compare feeder forecasts in Python](@/docs/feeders.md#replay-a-weather-baseline) with weather, calibration and peak alarms.
+
 ```bash
 pip install probcast
 ```

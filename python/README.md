@@ -1,7 +1,7 @@
 # probcast
 
 Score and backtest probabilistic energy forecasts with NumPy and [Rust](https://crates.io/crates/probcast).
-Compare electricity demand, solar, wind and price models on shared observations.
+Compare electricity demand, solar, wind and price models by weighted interval score (WIS), coverage and peak errors.
 
 ```bash
 pip install probcast
@@ -52,7 +52,16 @@ and `pair["reference_coverage"]` on shared days. Ranking rows include all
 scored observations. Check `pair["audit"]` and `pair["valid_draws"]` if bounds
 are missing.
 
+Use `pc.Board(peaks=pc.PeakClassification(tails=(.05, .95)))` with forecasts
+that include those levels and the median. Call `board.peak_classification("load", "mine")`
+for both flow directions and pass `median=True` to compare point alarms.
+
 ## Backtest with a cutoff
+
+- [Compare a weather baseline and its calibrated forecast](https://hupe1980.github.io/probcast/docs/feeders/).
+  Supply `covariates=pc.Covariates(temperature=weather)` with a `pc.Publications` stream
+  and `models=["vanilla", pc.Conformal("vanilla", 14)]`. Set `rate=.05` on the wrapper
+  for daily tracking. Use `lookback=21` to find 14 complete days within three weeks.
 
 - Choose load baselines with `pc.baselines("metered@10:00")`. Add
   `pc.CalendarClimatology(lambda d: int(d.weekday() >= 5))` to separate weekends.

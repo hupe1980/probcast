@@ -4,7 +4,7 @@ use crate::{Cutoff, Day, Error, Levels, Result, Series, Task};
 use jiff::Timestamp;
 
 /// One publication about one physical interval.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
     /// Start of the interval on the evaluation grid.
     pub start: Timestamp,
@@ -22,7 +22,7 @@ pub struct Reading {
 /// “Real-Time Periods”, accessed 2026, adapted to timestamp resolution).
 /// Periods with no publication stay missing even when an outcome exists.
 #[derive(Debug, Clone)]
-pub struct Publications(Vec<Reading>);
+pub struct Publications(pub(crate) Vec<Reading>);
 
 impl Publications {
     /// Order releases once. An empty stream makes every model input missing.
@@ -123,7 +123,8 @@ impl Publications {
                 values[i] = r.value;
             }
             // Only the grid comes from truth. No unreleased value reaches a forecaster.
-            let task = cutoff.task(truth.with_values(&values), day, levels)?;
+            let mut task = cutoff.task(truth.with_values(&values), day, levels)?;
+            task.replay.releases = Some(&self.0[..cursor]);
             score(&task, &truth.on(day), &self.0[first..cursor])?;
         }
         Ok(())

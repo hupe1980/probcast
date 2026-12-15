@@ -1,6 +1,6 @@
 +++
 title = "probcast"
-description = "Score probabilistic energy forecasts in Rust and Python. Compare load, solar, wind and price models using WIS, peak errors and interval coverage."
+description = "Backtest load, solar, wind and electricity price forecasts in Rust and Python. Compare weighted interval scores, coverage and peak detection."
 template = "index.html"
 
 [[extra.faq]]
@@ -24,12 +24,12 @@ q = "What does a relative WIS of 0.94 mean?"
 a = "The model has 6% lower loss than the reference on shared observations. Check the paired days and uncertainty interval before choosing a model."
 
 [[extra.faq]]
-q = "How do I compare forecasts against a perfect reference?"
-a = "Use Board.paired in Python or Board::paired in Rust. Subtracting the reference loss works even when dividing by it would be undefined."
+q = "How do I measure missed peak loads?"
+a = "Use PeakClassification to compare rolling means against a threshold. Recall measures the share of actual peaks detected. Precision measures the share of alarms that were correct."
 
 [[extra.faq]]
-q = "How much history does calendar climatology need?"
-a = "By default, each time slot needs seven observations from matching days in the previous 56 days. You can set a different minimum and a window of up to 366 days."
+q = "How do I recalibrate a forecast without look-ahead?"
+a = "Use Conformal to replay completed days at their original cutoffs. Supply publication and receipt times so earlier forecasts cannot use later revisions."
 
 [[extra.faq]]
 q = "Which forecast counts at the cutoff?"

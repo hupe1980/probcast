@@ -75,10 +75,10 @@ assert_eq!(q.len(), 92);
 ```
 {% </rust> %}
 
-A [`Task`](https://docs.rs/probcast/latest/probcast/struct.Task.html) holds only the history known
-when the forecast is issued, so no model sees more. `Cutoff::Prices` is for day-ahead prices,
-`Cutoff::Metered` for load, wind and solar:
-[why they differ](@/docs/baselines.md#issue-times-no-look-ahead).
+A [`Task`](https://docs.rs/probcast/latest/probcast/struct.Task.html) limits history to the
+[issue cutoff](@/docs/baselines.md#issue-times-no-look-ahead). Use `Cutoff::Prices` for
+day-ahead prices and `Cutoff::Metered` for load, wind and solar. Apply the same cutoff
+to [weather and other inputs](@/docs/feeders.md#walk-forward-without-look-ahead).
 
 ## Rank models
 

@@ -32,7 +32,7 @@ use crate::{Day, Error, Forecaster, Levels, Quantiles, Result, Series};
 /// assert_eq!(Baseline::NaiveDay.forecast(&prices)?.len(), 96);
 /// # Ok::<(), probcast::Error>(())
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct Task<'a> {
     /// What is known of the series when the forecast is issued.
@@ -44,10 +44,25 @@ pub struct Task<'a> {
     /// When the forecast is issued. History may end later: at 11:30 the prices of the whole day are
     /// known.
     pub issued_at: Timestamp,
-    /// Whether the model may use its own inputs beyond this history, such as weather forecasts or a
-    /// calendar. True unless a [`Degradation`](crate::Degradation) took them away: a model that
-    /// has none to lose ignores it, one that has forecasts without them or refuses.
+    pub(crate) as_of: Timestamp,
+    /// Whether the model may use external inputs. When false, [`Self::covariate`]
+    /// returns `None` and the model must withhold its own inputs or refuse.
     pub covariates: bool,
+    pub(crate) inputs: Option<&'a crate::Covariates>,
+    pub(crate) replay: crate::replay::Replay<'a>,
+}
+
+// The backing archive can contain releases after this issue.
+impl fmt::Debug for Task<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Task")
+            .field("history", &self.history)
+            .field("day", &self.day)
+            .field("levels", &self.levels)
+            .field("issued_at", &self.issued_at)
+            .field("covariates", &self.covariates)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Task<'a> {
@@ -61,14 +76,27 @@ impl<'a> Task<'a> {
         let local = issued_at.to_zoned_datetime(day.tz().clone());
         let next_day = local.tomorrow().and_then(|t| t.start_of_day());
         let known = next_day.map_or(issued_at, |t| t.timestamp()).min(day.start());
-        Self { history: history.before(known), day, levels, issued_at, covariates: true }
+        Self::new(history.before(known), day, levels, issued_at)
     }
 
     /// A forecast of a metered series, such as load, wind or solar: known is every interval that had
     /// ended when it is issued.
     #[must_use]
     pub fn metered(history: Series<'a>, day: &'a Day, levels: &'a Levels, issued_at: Timestamp) -> Self {
-        Self { history: history.before(issued_at), day, levels, issued_at, covariates: true }
+        Self::new(history.before(issued_at), day, levels, issued_at)
+    }
+
+    fn new(history: Series<'a>, day: &'a Day, levels: &'a Levels, issued_at: Timestamp) -> Self {
+        Self {
+            history,
+            day,
+            levels,
+            issued_at,
+            as_of: issued_at,
+            covariates: true,
+            inputs: None,
+            replay: crate::replay::Replay::default(),
+        }
     }
 }
 
@@ -127,10 +155,12 @@ impl Cutoff {
     /// As [`Cutoff::issued_at`].
     pub fn task<'a>(self, history: Series<'a>, day: &'a Day, levels: &'a Levels) -> Result<Task<'a>> {
         let issued_at = self.issued_at(day)?;
-        Ok(match self {
+        let mut task = match self {
             Self::Prices(..) => Task::prices(history, day, levels, issued_at),
             Self::Metered(..) => Task::metered(history, day, levels, issued_at),
-        })
+        };
+        task.replay.cutoff = Some(self);
+        Ok(task)
     }
 }
 

@@ -187,6 +187,7 @@ pub struct Failure {
 #[derive(Debug, Clone)]
 pub struct Board {
     pub(crate) truth: BTreeMap<String, Truth>,
+    pub(crate) predictions: Option<crate::classification::Predictions>,
     reference: String,
     entries: BTreeMap<(String, String, Date), Scores>,
     pub(crate) models: BTreeSet<String>,
@@ -197,7 +198,7 @@ pub struct Board {
 #[derive(Debug, Clone)]
 pub(crate) struct Truth {
     pub(crate) grid: Day,
-    levels: Levels,
+    pub(crate) levels: Levels,
     pub(crate) days: BTreeMap<Date, Vec<f64>>,
 }
 
@@ -221,6 +222,7 @@ impl Board {
         Self {
             reference: "naive-week".to_owned(),
             truth: BTreeMap::new(),
+            predictions: None,
             entries: BTreeMap::new(),
             models: BTreeSet::new(),
             failures: Vec::new(),
@@ -252,8 +254,15 @@ impl Board {
         let scores = forecast.score_where_observed(observed)?;
         self.register(model)?;
         self.remember(series, day, forecast.levels(), observed);
-        self.entries.insert((series.into(), model.into(), day.date()), scores);
+        self.store((series.into(), model.into(), day.date()), forecast, scores);
         Ok(())
+    }
+
+    fn store(&mut self, key: (String, String, Date), forecast: &Quantiles, scores: Scores) {
+        if let Some(predictions) = &mut self.predictions {
+            predictions.retain(&key, forecast);
+        }
+        self.entries.insert(key, scores);
     }
 
     fn check_key(&self, series: &str, model: &str, day: Date) -> Result<()> {
@@ -403,10 +412,11 @@ impl Board {
             self.register(model.name())?;
             match model.forecast(task).and_then(|q| {
                 check_levels(task.levels, q.levels())?;
-                q.score_where_observed(observed)
+                let scores = q.score_where_observed(observed)?;
+                Ok((q, scores))
             }) {
-                Ok(scores) => {
-                    self.entries.insert((series.into(), model.name().into(), task.day.date()), scores);
+                Ok((q, scores)) => {
+                    self.store((series.into(), model.name().into(), task.day.date()), &q, scores);
                 }
                 Err(error) => {
                     self.failed_keys.insert((series.to_owned(), model.name().to_owned(), task.day.date()));

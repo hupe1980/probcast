@@ -98,7 +98,7 @@ When the reliability diagram shows a level off, `forecast.recalibrated(&past, &o
 each level by a quantile of the model's past residuals `y − q`: conformalized quantile
 regression (Romano, Patterson & Candès 2019, *NeurIPS* 32, §4), level by level. For level τ the
 shift is the ⌈τ(n+1)⌉-th smallest of the n past residuals, so a new outcome falls at or below the
-shifted quantile with probability at least τ, provided past and new cases are exchangeable.
+shifted quantile with probability at least τ before rearrangement, provided past and new cases are exchangeable.
 That exact order statistic needs n ≥ τ/(1−τ) observed cases (9 for 0.9, 99 for 0.99); with fewer,
 it refuses rather than guess.
 
@@ -144,13 +144,13 @@ assert!((fixed.row(0).unwrap()[1] - 14.0).abs() < 0.2);
 ```
 {% </rust> %}
 
-Over T past days the coverage is within `(1 + rate) / (rate · T)` of each level whatever the data, which
+For a positive step, the average coverage before rearrangement over T past days is within `(1 + rate) / (rate · T)` of each level whatever the data, which
 binds only over hundreds of days. A higher `rate` adapts faster and costs sharpness; start at 0.05.
 
 | | `recalibrated` | `tracked` |
 |---|---|---|
 | Assumes | past and new cases are exchangeable | nothing |
-| Guarantees | coverage of the next case | long-run coverage |
+| Bound before rearrangement | marginal coverage under exchangeability | average coverage over the update sequence with a positive step |
 | Use it when | the error pattern is stable and cases are many | the pattern drifts, or you repair every day |
 
 On [EnergyBench's public forecasts](@/docs/energybench.md#recalibration) tracking brings every target

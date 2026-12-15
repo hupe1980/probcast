@@ -209,13 +209,12 @@ impl Quantiles {
 }
 
 impl Quantiles {
-    /// This forecast with each level shifted so that, on `past` forecasts of the same model and
-    /// their `observed` outcomes, the level is covered as often as it says: conformalized
+    /// Shift each level using `past` forecasts and their `observed` outcomes. This adapts conformalized
     /// quantile regression (Romano, Patterson & Candès 2019, *Advances in Neural Information Processing Systems* 32, §4), level by level.
     ///
     /// For level τ the shift is the ⌈τ(n+1)⌉-th smallest past residual `y − q_τ` over the n
     /// observed cases, so a new outcome falls at or below the shifted quantile with probability
-    /// at least τ when past and new cases are exchangeable. Use it when the reliability diagram
+    /// at least τ before rearrangement when past and new cases are exchangeable. Use it when the reliability diagram
     /// shows a level off; recalibrate per hour or season by passing only those past cases. Rows
     /// whose shifted quantiles cross are sorted (Chernozhukov, Fernández-Val & Galichon 2010).
     /// NaN outcomes are not observed and skipped. When the errors drift, use
@@ -253,7 +252,8 @@ impl Quantiles {
             .enumerate()
             .map(|(j, &bp)| {
                 // ⌈τ(n+1)⌉ in integers: τ = bp / 10 000.
-                let k = (usize::from(bp) * (n + 1)).div_ceil(10_000);
+                let (whole, rest) = ((n + 1) / 10_000, (n + 1) % 10_000);
+                let k = whole * usize::from(bp) + (rest * usize::from(bp)).div_ceil(10_000);
                 if k > n {
                     // ⌈τ(m+1)⌉ ≤ m exactly when m ≥ τ / (1 − τ).
                     let bp = usize::from(bp);
@@ -271,8 +271,7 @@ impl Quantiles {
                     .iter()
                     .map(|&i| residual(observed[i], past.values()[i * past.levels().len() + j], i))
                     .collect::<Result<_>>()?;
-                residuals.sort_by(f64::total_cmp);
-                Ok(residuals[k - 1])
+                Ok(*residuals.select_nth_unstable_by(k - 1, f64::total_cmp).1)
             })
             .collect::<Result<Vec<f64>>>()?;
         let values = self.rows().flat_map(|row| row.iter().zip(&shifts).map(|(q, s)| q + s)).collect();
@@ -286,7 +285,7 @@ impl Quantiles {
     ///
     /// After each day the shift of level τ moves by η · (τ − the share of outcomes at or below the
     /// shifted quantile): up when it covered too few, down when too many. The step η is `rate` times
-    /// the level's largest past residual `|y − q_τ|`. Over the T past days the coverage is then within
+    /// the level's largest past residual `|y − q_τ|`. For a positive step, average coverage before rearrangement is within
     /// (1 + rate) / (rate · T) of τ whatever the data (Proposition 1); that says little before T
     /// is in the hundreds. A higher `rate` adapts faster and costs sharpness; 0.05 is a good start.
     ///

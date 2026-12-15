@@ -323,7 +323,7 @@ fn score(
 #[pyfunction]
 #[expect(clippy::too_many_arguments, reason = "mirrors the keyword arguments of probcast.forecast")]
 fn forecast(
-    baseline: Model<'_>,
+    baseline: ModelSpec<'_>,
     history: &Bound<'_, PyAny>,
     start: i64,
     step_minutes: i64,
@@ -332,6 +332,8 @@ fn forecast(
     day_step_minutes: i64,
     levels: Vec<f64>,
     known_until: Option<i64>,
+    cutoff: Option<&str>,
+    covariates: Option<&Covariates>,
 ) -> PyResult<(Vec<f64>, usize)> {
     let step_minutes = integer(step_minutes, "step_minutes", "a divisor of 60")?;
     let day_step_minutes = integer(day_step_minutes, "day_step_minutes", "a divisor of 60")?;
@@ -341,16 +343,15 @@ fn forecast(
     let tz = zone(tz)?;
     let day = probcast::Day::new(date(day)?, tz, day_step_minutes).map_err(refused)?;
     let levels = self::levels(&levels)?;
-    let task = match known_until {
-        Some(t) => Task::metered(history, &day, &levels, timestamp(t, "known_until")?),
-        None => Task::prices(history, &day, &levels, day.start()),
+    let task = match (known_until, cutoff) {
+        (Some(_), Some(_)) => return Err(PyValueError::new_err("choose cutoff or known_until")),
+        (_, Some(c)) => {
+            c.parse::<probcast::Cutoff>().and_then(|c| c.task(history, &day, &levels)).map_err(refused)?
+        }
+        (Some(t), None) => Task::metered(history, &day, &levels, timestamp(t, "known_until")?),
+        (None, None) => Task::prices(history, &day, &levels, day.start()),
     };
-    let q = match baseline {
-        Model::Baseline(name) => name.parse::<Baseline>().map_err(refused)?.forecast(&task),
-        Model::Calendar(c) => c.forecast(&task),
-        Model::Archive(a) => a.versions.forecast(&task),
-    }
-    .map_err(refused)?;
+    let q = with_models(&[baseline], covariates, |models| models[0].forecast(&task))?;
     Ok((q.values().to_vec(), q.len()))
 }
 
@@ -971,6 +972,129 @@ enum Model<'py> {
     Archive(PyRef<'py, Archive>),
 }
 
+#[pyclass(frozen)]
+struct Covariates(probcast::Covariates);
+
+#[pymethods]
+impl Covariates {
+    #[new]
+    fn new(streams: Vec<(String, PyRef<'_, Publications>)>) -> PyResult<Self> {
+        probcast::Covariates::new(streams.into_iter().map(|(name, p)| (name, p.0.clone())))
+            .map(Self)
+            .map_err(refused)
+    }
+}
+
+type ModelSpec<'a> = (Model<'a>, Option<(usize, usize, Option<f64>)>);
+
+// Keep borrowed archives and calendars alive for the entire run. Construct each
+// wrapper once, including when both stress boards share a model.
+fn with_models<T>(
+    specs: &[ModelSpec<'_>],
+    inputs: Option<&Covariates>,
+    run: impl FnOnce(&[&dyn Forecaster]) -> probcast::Result<T>,
+) -> PyResult<T> {
+    let baselines = specs
+        .iter()
+        .map(|(model, _)| match model {
+            Model::Baseline(name) if name != "vanilla" => name.parse::<Baseline>().map(Some).map_err(refused),
+            _ => Ok(None),
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let bases: Vec<&dyn Forecaster> = specs
+        .iter()
+        .zip(&baselines)
+        .map(|((model, _), baseline)| match model {
+            Model::Baseline(_) => baseline.as_ref().map_or(&probcast::Vanilla as &dyn Forecaster, |b| b),
+            Model::Calendar(c) => &**c,
+            Model::Archive(a) => &a.versions,
+        })
+        .collect();
+    let mut wrappers = Vec::new();
+    for (base, (_, settings)) in bases.iter().zip(specs) {
+        wrappers.push(match settings {
+            Some((days, lookback, rate)) => {
+                let model = probcast::Conformal::new(*base, *days)
+                    .and_then(|m| m.within(*lookback))
+                    .map_err(refused)?;
+                Some(if let Some(rate) = rate { model.tracked(*rate).map_err(refused)? } else { model })
+            }
+            None => None,
+        });
+    }
+    let models: Vec<&dyn Forecaster> = bases
+        .iter()
+        .zip(&wrappers)
+        .map(|(base, wrapper)| match wrapper {
+            Some(m) => m as &dyn Forecaster,
+            None => *base,
+        })
+        .collect();
+    if let Some(inputs) = inputs {
+        let bound: Vec<_> = models.iter().map(|m| inputs.0.bind(*m)).collect();
+        let refs: Vec<_> = bound.iter().map(|m| m as &dyn Forecaster).collect();
+        run(&refs).map_err(refused)
+    } else {
+        run(&models).map_err(refused)
+    }
+}
+
+#[pyclass(frozen)]
+struct PeakClassification(probcast::PeakClassification);
+
+fn peak_report(py: Python<'_>, report: probcast::PeakReport) -> PyResult<Bound<'_, PyDict>> {
+    let output = PyDict::new(py);
+    output.set_item("windows", report.windows)?;
+    output.set_item("threshold", report.threshold)?;
+    for (name, counts) in [("consumer", report.consumer), ("producer", report.producer)] {
+        let d = PyDict::new(py);
+        d.set_item("tp", counts.tp)?;
+        d.set_item("fp", counts.fp)?;
+        d.set_item("tn", counts.tn)?;
+        d.set_item("fn", counts.fn_)?;
+        d.set_item("precision", counts.precision())?;
+        d.set_item("recall", counts.recall())?;
+        d.set_item("f1", counts.f1())?;
+        output.set_item(name, d)?;
+    }
+    Ok(output)
+}
+
+#[pymethods]
+impl PeakClassification {
+    #[new]
+    fn new(minutes: i64, share: f64, tails: Option<(f64, f64)>) -> PyResult<Self> {
+        let config =
+            probcast::PeakClassification::new(integer(minutes, "window_minutes", "positive minutes")?, share)
+                .map_err(refused)?;
+        Ok(Self(if let Some((lo, hi)) = tails {
+            config.with_tails(lo, hi).map_err(refused)?
+        } else {
+            config
+        }))
+    }
+    fn score<'py>(
+        &self,
+        py: Python<'py>,
+        forecast: &Bound<'_, PyAny>,
+        observed: &Bound<'_, PyAny>,
+        step: i64,
+        levels: Option<Vec<f64>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let step = integer(step, "step_minutes", "a divisor of 60")?;
+        let (y, _) = array(observed, "observed", 1)?;
+        let report = if let Some(levels) = levels {
+            let values = matrix(forecast, "forecast", levels.len())?;
+            let q = probcast::Quantiles::new(self::levels(&levels)?, values).map_err(refused)?;
+            self.0.score(&q, &y, step)
+        } else {
+            let (values, _) = array(forecast, "forecast", 1)?;
+            self.0.point(&values, &y, step)
+        };
+        peak_report(py, report.map_err(refused)?)
+    }
+}
+
 /// A comparison of models over series and days.
 #[pyclass(module = "probcast", name = "Board")]
 struct Board(probcast::Board);
@@ -978,8 +1102,24 @@ struct Board(probcast::Board);
 #[pymethods]
 impl Board {
     #[new]
-    fn new(reference: &str) -> Self {
-        Self(probcast::Board::new().with_reference(reference))
+    fn new(reference: &str, peaks: Option<&PeakClassification>) -> Self {
+        let board = probcast::Board::new().with_reference(reference);
+        Self(if let Some(config) = peaks { board.with_peak_classification(config.0) } else { board })
+    }
+
+    fn peak_classification<'py>(
+        &self,
+        py: Python<'py>,
+        series: &str,
+        model: &str,
+        median: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let report = if median {
+            self.0.median_peak_classification(series, model)
+        } else {
+            self.0.peak_classification(series, model)
+        };
+        peak_report(py, report.map_err(refused)?)
     }
 
     /// Score and store a day on the exact delivery grid.
@@ -1018,16 +1158,17 @@ impl Board {
         step_minutes: i64,
         first: &str,
         last: &str,
-        models: Vec<Model<'_>>,
+        models: Vec<ModelSpec<'_>>,
         tz: &str,
         day_step_minutes: i64,
         levels: Vec<f64>,
         cutoff: &str,
         publications: Option<&Publications>,
+        covariates: Option<&Covariates>,
     ) -> PyResult<()> {
         let args =
             Backtest::new(history, start, step_minutes, first, last, tz, day_step_minutes, &levels, cutoff)?;
-        args.run(&models, |models, history| {
+        args.run(&models, covariates, |models, history| {
             if let Some(p) = publications {
                 self.0.run_as_of(series, models, history, &args.days, &args.levels, args.cutoff, &p.0)
             } else {
@@ -1137,27 +1278,12 @@ impl Backtest {
     /// Calls `f` with the models resolved and the history as a series.
     fn run(
         &self,
-        models: &[Model<'_>],
+        models: &[ModelSpec<'_>],
+        covariates: Option<&Covariates>,
         f: impl FnOnce(&[&dyn Forecaster], probcast::Series<'_>) -> probcast::Result<()>,
     ) -> PyResult<()> {
         let history = probcast::Series::new(self.start, self.step_minutes, &self.values).map_err(refused)?;
-        let baselines = models
-            .iter()
-            .map(|m| match m {
-                Model::Baseline(name) => name.parse().map(Some).map_err(refused),
-                Model::Archive(_) | Model::Calendar(_) => Ok(None),
-            })
-            .collect::<PyResult<Vec<Option<Baseline>>>>()?;
-        let models: Vec<&dyn Forecaster> = models
-            .iter()
-            .zip(&baselines)
-            .filter_map(|(m, b)| match m {
-                Model::Calendar(c) => Some(&**c as &dyn Forecaster),
-                Model::Archive(a) => Some(&a.versions as &dyn Forecaster),
-                Model::Baseline(_) => b.as_ref().map(|b| b as &dyn Forecaster),
-            })
-            .collect();
-        f(&models, history).map_err(refused)
+        with_models(models, covariates, |models| f(models, history))
     }
 }
 
@@ -1189,16 +1315,17 @@ impl Stress {
         step_minutes: i64,
         first: &str,
         last: &str,
-        models: Vec<Model<'_>>,
+        models: Vec<ModelSpec<'_>>,
         tz: &str,
         day_step_minutes: i64,
         levels: Vec<f64>,
         cutoff: &str,
         publications: Option<&Publications>,
+        covariates: Option<&Covariates>,
     ) -> PyResult<()> {
         let args =
             Backtest::new(history, start, step_minutes, first, last, tz, day_step_minutes, &levels, cutoff)?;
-        args.run(&models, |models, history| {
+        args.run(&models, covariates, |models, history| {
             if let Some(p) = publications {
                 self.0.run_as_of(series, models, history, &args.days, &args.levels, args.cutoff, &p.0)
             } else {
@@ -1425,6 +1552,8 @@ fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(baselines, m)?)?;
     m.add_class::<Archive>()?;
     m.add_class::<Publications>()?;
+    m.add_class::<Covariates>()?;
+    m.add_class::<PeakClassification>()?;
     m.add_class::<Board>()?;
     m.add_class::<Copula>()?;
     m.add_class::<Ranking>()?;

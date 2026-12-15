@@ -48,7 +48,7 @@
   "url": {{ (config.base_url ~ "/") | json_encode | safe }},
   "version": {{ config.extra.version | json_encode | safe }},
   "sameAs": [{{ config.extra.crates_io | json_encode | safe }}, "https://pypi.org/project/probcast/"],
-  "keywords": ["probabilistic energy forecasting", "peak load forecasting", "forecast evaluation", "backtesting", "weighted interval score"]
+  "keywords": ["probabilistic energy forecasting", "peak load forecasting", "forecast evaluation", "backtesting", "weighted interval score", "conformal calibration"]
 }
 </script>
 {% endblock %}

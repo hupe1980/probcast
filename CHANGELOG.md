@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0 (2026-12-15)
+
+### Added
+
+- Recalibrate forecasts with `Conformal` in Rust and Python. Replay each issue
+  with its original cutoff and available inputs. Use `within` or Python’s
+  `lookback` to find complete days across gaps.
+- Supply weather by publication and receipt time with `Covariates`. Compare
+  against Hong’s Vanilla regression with empirical residual quantiles.
+- Compare median and tail alarms in one run. `PeakClassification` reports
+  precision, recall and F1 for consumption and production separately.
+
+### Fixed
+
+- Avoid 32-bit index overflow on long calibration histories and select the
+  required residual in linear time.
+
 ## 0.7.0 (2026-12-15)
 
 ### Breaking changes

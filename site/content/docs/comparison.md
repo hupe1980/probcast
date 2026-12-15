@@ -63,6 +63,8 @@ reflects how often it wins. Its relative score reflects the size of the losses.
 
 ## Daily peaks and coverage
 
+For signed threshold alarms, [classify rolling windows](@/docs/feeders.md#count-overloads) and compare precision, recall and F1.
+
 Suppose load reaches 100 kW at 18:00. The forecast median at 18:00 is 85 kW,
 and the median curve reaches its maximum of 96 kW at 18:30.
 
@@ -248,8 +250,8 @@ inputs, as their paired protocol does (§4.1):
 | `Degradation::missing(0.1)?` | `missing:10%` | a tenth of the history's clock hours as NaN, the same hours for every model and every day |
 | `Degradation::without_covariates()` | `no-covariates` | `task.covariates == false`: a model forecasts without its weather, or refuses |
 
-probcast holds no weather, so the last one is a signal: a model reads `task.covariates` and
-decides what doing without means for it.
+With `no-covariates`, `task.covariate(...)` returns `None` even during calibration.
+Custom models must also check `task.covariates` before using their own inputs.
 
 {% <rust> %}
 ```rust

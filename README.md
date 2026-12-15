@@ -10,7 +10,7 @@ Score and backtest probabilistic forecasts of electricity demand, solar and wind
 
 **[Documentation](https://hupe1980.github.io/probcast/) · [API reference](https://docs.rs/probcast) · [Python](https://hupe1980.github.io/probcast/docs/python/)**
 
-Compare weighted interval scores, peak errors and coverage on shared observations.
+Compare weighted interval score (WIS), coverage and peak alarms on shared observations. Replay weather and meter readings as they arrived.
 
 ```sh
 cargo add probcast
@@ -65,6 +65,8 @@ the candidate. A perfect reference allows a difference but makes the ratio undef
 | Task | API and example |
 |---|---|
 | Compare against persistence | Use `Cutoff::Metered(10, 0).baselines()` for load or group dates with [CalendarClimatology](https://hupe1980.github.io/probcast/docs/baselines/#calendar-climatology). Set the lookback and minimum with `.with_window(56, 5)?`. |
+| Compare weather and calibration | Supply temperature with `Covariates`, then compare `Vanilla` with `Conformal::new(&raw, 14)?`. [Feeder walkthrough](https://hupe1980.github.io/probcast/docs/feeders/) |
+| Count overloads | Use `PeakClassification::new(60, 0.4)?` for consumer and producer precision, recall and F1. [Peak alarms](https://hupe1980.github.io/probcast/docs/feeders/#count-overloads) |
 | Check feeder peaks | Rank by `Metric::PeakMagnitude`, `PeakAtObserved` or `PeakTiming` (minutes). Read `row.coverage` for interval hit counts. [Peak example](https://hupe1980.github.io/probcast/docs/comparison/#daily-peaks-and-coverage) |
 | Replay delayed data | Check the grid with `Series::from_timestamps`. Pass `Publications::from_receipts` output to `Board::run_as_of` or `Stress::run_as_of`. [Wind replay](https://hupe1980.github.io/probcast/docs/wind/) |
 | Audit vendor forecasts | Store complete grids with `Archive::add_received`. Inspect `selected_version` for the latest issue received by the cutoff. [Vendor import](https://hupe1980.github.io/probcast/docs/python/#import-a-vendor-export) |
