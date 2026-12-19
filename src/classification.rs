@@ -319,22 +319,26 @@ impl Predictions {
 
 impl Board {
     /// Retain the selected prediction columns for [`Self::peak_classification`]
-    /// on subsequent additions. Set this before adding any forecasts.
+    /// on subsequent additions.
     ///
     /// ```
-    /// use probcast::{Board, Day, Levels, PeakClassification, Quantiles, jiff::civil::date};
-    /// let mut board = Board::new().with_peak_classification(PeakClassification::new(60, 0.4)?);
+    /// use probcast::{Board, Cutoff, Day, Levels, PeakClassification, Quantiles, jiff::civil::date};
+    /// let mut board = Board::new(Cutoff::Metered(10, 0))
+    ///     .with_peak_classification(PeakClassification::new(60, 0.4)?)?;
     /// let day = Day::berlin(date(2026, 6, 1))?;
     /// let q = Quantiles::from_rows(Levels::new(&[0.5])?, [[4.]; 96])?;
-    /// board.add("feeder", "load", &day, &q, &[4.; 96])?;
+    /// board.add("feeder", "load", &day, board.cutoff().issued_at(&day)?, &q, &[4.; 96])?;
     /// let report = board.peak_classification("feeder", "load")?;
     /// assert_eq!(report.consumer.tp, 93);
     /// # Ok::<(), probcast::Error>(())
     /// ```
-    #[must_use]
-    pub fn with_peak_classification(mut self, metric: PeakClassification) -> Self {
+    ///
+    /// # Errors
+    /// [`Error::Comparison`] once the board holds scores.
+    pub fn with_peak_classification(mut self, metric: PeakClassification) -> Result<Self> {
+        self.configurable("peak classification")?;
         self.predictions = Some(Predictions { metric, rows: BTreeMap::new() });
-        self
+        Ok(self)
     }
 
     /// Pool windows across the series' entire span in chronological order.

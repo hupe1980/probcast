@@ -87,7 +87,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.14']
+        # The oldest Python runs the declared floor of narwhals, the newest its latest release.
+        include:
+          - python: '3.11'
+            narwhals: 'narwhals==2.31.0'
+          - python: '3.14'
+            narwhals: 'narwhals>=2.31,<3'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,16 +110,18 @@ jobs:
         working-directory: python
         env:
           PY: ${{ matrix.python }}
+          NARWHALS: ${{ matrix.narwhals }}
         run: |
           uv venv --python "$PY" .venv
-          VIRTUAL_ENV=.venv uv pip install "maturin>=1.12,<2" "numpy>=1.26" pytest
+          VIRTUAL_ENV=.venv uv pip install "maturin>=1.12,<2" "numpy>=1.26" "$NARWHALS" pytest polars pandas pyarrow duckdb
           VIRTUAL_ENV=.venv .venv/bin/maturin develop --locked --release
           .venv/bin/pytest -q tests
-          .venv/bin/python -m doctest src/probcast/__init__.py
+          .venv/bin/python -m doctest src/probcast/__init__.py src/probcast/_frames.py
       - name: Benchmark output checks
         run: |
           python/.venv/bin/python -m pytest -q tests/bench_report.py tests/season_replay.py tests/wind_replay.py
           python/.venv/bin/python tools/bench.py --smoke
+          python/.venv/bin/python tools/bench.py --frames --smoke
 
   # Licences, advisories, sources (deny.toml; python/deny.toml for the extension).
   deny:

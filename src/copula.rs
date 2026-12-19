@@ -1,5 +1,7 @@
 //! The dependence between a forecast's intervals, and paths drawn with it.
 
+use std::borrow::Cow;
+
 use crate::paths::{check_paths, check_steps};
 use crate::stats::{SplitMix64, normal_quantile};
 use crate::{Error, Paths, Quantiles, Result};
@@ -33,9 +35,12 @@ const MIN_DAYS: usize = 10;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Copula {
     /// `steps` rows of unit length: latent standard normals are `factor · ε`, ε iid N(0, 1), so
-    /// the correlation of two steps is the dot product of their rows.
+    /// the correlation of two steps is the dot product of their rows. Empty for a chain.
     factor: Box<[f64]>,
     steps: usize,
+    /// For a first-order chain, each step's correlation with the one before (the first unused):
+    /// sampling then takes O(steps) per path and memory instead of O(steps²).
+    chain: Option<Box<[f64]>>,
 }
 
 impl Copula {
@@ -96,7 +101,7 @@ impl Copula {
                 own += 1;
             }
         }
-        Ok(Self { factor: factor.into_boxed_slice(), steps })
+        Ok(Self { factor: factor.into_boxed_slice(), steps, chain: None })
     }
 
     /// First-order autoregressive dependence: steps `i` and `j` correlate by `rho^|i − j|` (Box,
@@ -118,18 +123,98 @@ impl Copula {
             return Err(Error::Argument { what: "rho", expected: "in (-1, 1)", value: rho });
         }
         check_steps(steps)?;
-        // z₀ = ε₀, z_t = ρ z_{t−1} + √(1 − ρ²) ε_t.
-        let innovation = ((1.0 - rho) * (1.0 + rho)).sqrt();
+        Ok(Self::chain(&vec![rho; steps]))
+    }
+
+    /// Paths with the forecast's own quantiles at every step and the step-to-step dependence its
+    /// increments imply: ask a quantile model twice, once for the series (`forecast`) and once for
+    /// its first differences (`increments`), as [`AskTwice`](crate::AskTwice) does (Poludnyakov &
+    /// Zaytsev 2026, arXiv 2612.23306, eqs. 2–5).
+    ///
+    /// Each step's spread is `w(Q) = mean_p (Q(p) − Q(1 − p)) / (2Φ⁻¹(p))` over the symmetric level
+    /// pairs with 0.75 ≤ p ≤ 0.95, or over every symmetric pair when none lies there (eq. 3 uses p ∈
+    /// {0.75, 0.90, 0.95}); for a normal forecast it is the standard deviation. With `s_h` the
+    /// spread of step h and `d_h` that of the increment into it,
+    /// `Var(Y_h − Y_{h−1}) = s_{h−1}² + s_h² − 2ρ s_{h−1} s_h` gives
+    /// `ρ_h = (s_{h−1}² + s_h² − d_h²) / (2 s_{h−1} s_h)` (eq. 4), clipped to [−0.99, 0.999]; a
+    /// step without spread is drawn independently. The latent chain is Gaussian,
+    /// `G_h = ρ_h G_{h−1} + √(1 − ρ_h²) ε_h`; the paper uses a Student copula (ν = 8) and corrects
+    /// ρ for the marginals (eq. 5), which changes neither the per-step quantiles nor the order of
+    /// the dependence.
+    ///
+    /// ```
+    /// use probcast::{Copula, Levels, Quantiles};
+    ///
+    /// let levels = Levels::new(&[0.1, 0.5, 0.9])?;
+    /// // Two steps, each ±1.28 around its median; the increment only ±0.64: strongly dependent.
+    /// let forecast = Quantiles::from_rows(levels.clone(), [[-1.2816, 0.0, 1.2816]; 2])?;
+    /// let increments = Quantiles::from_rows(levels, [[-0.6408, 0.0, 0.6408]; 2])?;
+    /// let copula = Copula::implied(&forecast, &increments)?;
+    /// assert!((copula.correlation(0, 1).unwrap() - 0.875).abs() < 1e-9); // (1 + 1 − 0.25) / 2
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::Length`] unless both have the same rows; [`Error::LevelsDiffer`] for other levels;
+    /// [`Error::Argument`] without a symmetric level pair; [`Error::TooLarge`] beyond
+    /// [`MAX_STEPS`](crate::MAX_STEPS).
+    pub fn implied(forecast: &Quantiles, increments: &Quantiles) -> Result<Self> {
+        if forecast.len() != increments.len() {
+            return Err(Error::Length {
+                what: "the increments' rows",
+                expected: forecast.len(),
+                found: increments.len(),
+            });
+        }
+        if forecast.levels() != increments.levels() {
+            return Err(Error::LevelsDiffer {
+                expected: forecast.levels().to_string(),
+                found: increments.levels().to_string(),
+            });
+        }
+        check_steps(forecast.len())?;
+        let pairs = spread_pairs(forecast.levels())?;
+        let spread = |q: &[f64]| {
+            #[expect(clippy::cast_precision_loss, reason = "at most 4999 pairs")]
+            let n = pairs.len() as f64;
+            pairs.iter().map(|&(lo, hi, z)| (q[hi] - q[lo]) / (2.0 * z)).sum::<f64>() / n
+        };
+        let s: Vec<f64> = forecast.rows().map(spread).collect();
+        let d: Vec<f64> = increments.rows().map(spread).collect();
+        let mut rho = vec![0.0; s.len()];
+        for h in 1..s.len() {
+            let (a, b) = (s[h - 1], s[h]);
+            rho[h] = if a > 0.0 && b > 0.0 {
+                let r = (a * a + b * b - d[h] * d[h]) / (2.0 * a * b);
+                if r.is_nan() { 0.0 } else { r.clamp(-0.99, 0.999) }
+            } else {
+                0.0
+            };
+        }
+        Ok(Self::chain(&rho))
+    }
+
+    /// A first-order Markov chain on the normal scale: step `t` correlates with step `t − 1` by
+    /// `rho[t]` (`rho[0]` unused), each in (−1, 1).
+    fn chain(rho: &[f64]) -> Self {
+        Self { factor: Box::default(), steps: rho.len(), chain: Some(rho.into()) }
+    }
+
+    /// The factor's rows; a chain's are `z_t = ρ_t z_{t−1} + √(1 − ρ_t²) ε_t` written out.
+    fn dense(&self) -> Cow<'_, [f64]> {
+        let Some(rho) = &self.chain else { return Cow::Borrowed(&self.factor) };
+        let steps = self.steps;
         let mut factor = vec![0.0; steps * steps];
         factor[0] = 1.0;
         for t in 1..steps {
+            let innovation = ((1.0 - rho[t]) * (1.0 + rho[t])).sqrt();
             let (before, row) = factor.split_at_mut(t * steps);
             for (x, previous) in row[..t].iter_mut().zip(&before[(t - 1) * steps..]) {
-                *x = rho * previous;
+                *x = rho[t] * previous;
             }
             row[t] = innovation;
         }
-        Ok(Self { factor: factor.into_boxed_slice(), steps })
+        Cow::Owned(factor)
     }
 
     /// The dependence between the given steps, in their order; a step named twice moves as one.
@@ -151,9 +236,14 @@ impl Copula {
     /// [`Error::TooLarge`] for a count outside 1 to [`MAX_STEPS`](crate::MAX_STEPS).
     pub fn select(&self, steps: &[usize]) -> Result<Self> {
         check_steps(steps.len())?;
-        let mut factor = Vec::with_capacity(steps.len() * self.width());
+        if steps.len() == self.steps && steps.iter().enumerate().all(|(i, &s)| i == s) {
+            return Ok(self.clone());
+        }
+        let dense = self.dense();
+        let width = self.width();
+        let mut factor = Vec::with_capacity(steps.len() * width);
         for &s in steps {
-            let Some(row) = self.row(s) else {
+            let Some(row) = dense.chunks_exact(width).nth(s) else {
                 #[expect(clippy::cast_precision_loss, reason = "only shown in a message")]
                 let value = s as f64;
                 return Err(Error::Argument {
@@ -164,7 +254,7 @@ impl Copula {
             };
             factor.extend_from_slice(row);
         }
-        Ok(Self { factor: factor.into_boxed_slice(), steps: steps.len() })
+        Ok(Self { factor: factor.into_boxed_slice(), steps: steps.len(), chain: None })
     }
 
     /// The number of steps (intervals).
@@ -176,16 +266,20 @@ impl Copula {
     /// The correlation of steps `i` and `j` on the normal scale.
     #[must_use]
     pub fn correlation(&self, i: usize, j: usize) -> Option<f64> {
-        let (a, b) = (self.row(i)?, self.row(j)?);
+        if i >= self.steps || j >= self.steps {
+            return None;
+        }
+        if let Some(rho) = &self.chain {
+            // A Markov chain of unit variances: the product of the steps' correlations between.
+            return Some(rho[i.min(j) + 1..=i.max(j)].iter().product::<f64>().clamp(-1.0, 1.0));
+        }
+        let mut rows = self.factor.chunks_exact(self.width());
+        let (a, b) = (rows.clone().nth(i)?, rows.nth(j)?);
         Some(dot(a, b).clamp(-1.0, 1.0))
     }
 
     fn width(&self) -> usize {
-        self.factor.len() / self.steps
-    }
-
-    fn row(&self, step: usize) -> Option<&[f64]> {
-        self.factor.chunks_exact(self.width()).nth(step)
+        if self.chain.is_some() { self.steps } else { self.factor.len() / self.steps }
     }
 }
 
@@ -229,8 +323,25 @@ impl Quantiles {
         let mut rng = SplitMix64(seed);
         let mut noise = vec![0.0; copula.width()];
         let mut values = Vec::with_capacity(paths * self.len());
+        // z₀ = ε₀, z_t = ρ_t z_{t−1} + √(1 − ρ_t²) ε_t: the factor's rows, without the product.
+        let chain: Option<Vec<(f64, f64)>> = copula.chain.as_ref().map(|rho| {
+            rho.iter()
+                .enumerate()
+                .map(|(t, &r)| if t == 0 { (0.0, 1.0) } else { (r, ((1.0 - r) * (1.0 + r)).sqrt()) })
+                .collect()
+        });
         for _ in 0..paths {
-            noise.fill_with(|| normal_quantile(rng.uniform()));
+            rng.normals(&mut noise);
+            if let Some(chain) = &chain {
+                // The independent draws first, then the recursion: the two pipeline apart.
+                let mut z = 0.0;
+                for (e, &(r, s)) in noise.iter_mut().zip(chain) {
+                    z = r.mul_add(z, s * *e);
+                    *e = z;
+                }
+                values.extend(self.rows().zip(&noise).map(|(q, &z)| value_at(q, &knots, z)));
+                continue;
+            }
             let latent = copula.factor.chunks_exact(noise.len()).map(|row| dot(row, &noise));
             values.extend(self.rows().zip(latent).map(|(q, z)| value_at(q, &knots, z)));
         }
@@ -238,8 +349,33 @@ impl Quantiles {
     }
 }
 
+/// The symmetric level pairs (lower, upper, Φ⁻¹(upper)) a spread is read from: those with
+/// 0.75 ≤ upper ≤ 0.95, else every symmetric pair.
+fn spread_pairs(levels: &crate::Levels) -> Result<Vec<(usize, usize, f64)>> {
+    let bp = levels.basis_points();
+    let all: Vec<(usize, usize, f64)> = bp
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b > 5000)
+        .filter_map(|(hi, &b)| {
+            let lo = bp.iter().position(|&x| x == 10_000 - b)?;
+            Some((lo, hi, normal_quantile(crate::levels::to_f64(b))))
+        })
+        .collect();
+    let central: Vec<_> = all.iter().copied().filter(|&(_, hi, _)| (7500..=9500).contains(&bp[hi])).collect();
+    match (central.is_empty(), all.is_empty()) {
+        (false, _) => Ok(central),
+        (true, false) => Ok(all),
+        (true, true) => Err(Error::Argument {
+            what: "the forecast's levels",
+            expected: "a symmetric pair such as 0.1 and 0.9 to read a spread from",
+            value: f64::NAN,
+        }),
+    }
+}
+
 /// The normal score of each level: where the quantiles sit on the normal scale.
-fn knots(forecast: &Quantiles) -> Result<Vec<f64>> {
+pub(crate) fn knots(forecast: &Quantiles) -> Result<Vec<f64>> {
     let levels = forecast.levels();
     if levels.len() < 2 {
         return Err(Error::TooFew {
@@ -252,7 +388,7 @@ fn knots(forecast: &Quantiles) -> Result<Vec<f64>> {
 }
 
 /// The value at normal score `z`: linear between the knots and beyond them.
-fn value_at(q: &[f64], knots: &[f64], z: f64) -> f64 {
+pub(crate) fn value_at(q: &[f64], knots: &[f64], z: f64) -> f64 {
     let i = knots.partition_point(|&k| k <= z).clamp(1, knots.len() - 1);
     let t = (z - knots[i - 1]) / (knots[i] - knots[i - 1]);
     q[i - 1] + (q[i] - q[i - 1]) * t
@@ -260,7 +396,7 @@ fn value_at(q: &[f64], knots: &[f64], z: f64) -> f64 {
 
 /// The inverse of [`value_at`]: the normal score at which the forecast takes the value `y`, the
 /// middle of the range where it takes it at several, and ±∞ beyond outer quantiles that are equal.
-fn position(q: &[f64], knots: &[f64], y: f64) -> f64 {
+pub(crate) fn position(q: &[f64], knots: &[f64], y: f64) -> f64 {
     let (below, upto) = (q.partition_point(|&q| q < y), q.partition_point(|&q| q <= y));
     if below < upto {
         return f64::midpoint(knots[below], knots[upto - 1]);

@@ -44,10 +44,10 @@ deny:
 # The Python package: build the extension into python/.venv and run its tests.
 py python="3.13":
     cd python && uv venv -q --allow-existing --python {{python}} .venv
-    cd python && VIRTUAL_ENV=.venv uv pip install -q "maturin>=1.12,<2" "numpy>=1.26" pytest
+    cd python && VIRTUAL_ENV=.venv uv pip install -q "maturin>=1.12,<2" "numpy>=1.26" "narwhals>=2.31,<3" pytest polars pandas pyarrow duckdb
     cd python && VIRTUAL_ENV=.venv .venv/bin/maturin develop -q --locked --release
     cd python && .venv/bin/pytest -q tests
-    cd python && .venv/bin/python -m doctest src/probcast/__init__.py
+    cd python && .venv/bin/python -m doctest src/probcast/__init__.py src/probcast/_frames.py
     python/.venv/bin/python -m pytest -q tests/bench_report.py tests/season_replay.py tests/wind_replay.py
 
 # The documentation site (site/).

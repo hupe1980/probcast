@@ -17,9 +17,9 @@ fn main() -> Result<(), probcast::Error> {
     let models: [&dyn Forecaster; 5] =
         [&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Blend, &Baseline::Climatology, &ensemble];
 
-    let mut board = Board::new();
+    let mut board = Board::new(Cutoff::Prices(11, 30));
     // Day-ahead prices: the previous day's prices are known when the day is forecast.
-    board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::Prices(11, 30))?;
+    board.run("DE-LU price", &models, history, &days, &Levels::deciles())?;
     println!("{}", board.rank(Metric::Wis)?);
     Ok(())
 }

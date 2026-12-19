@@ -12,6 +12,10 @@ import pytest
 
 import probcast as pc
 
+import datetime as _dtm
+
+EARLY = _dtm.datetime(2000, 1, 1, tzinfo=_dtm.timezone.utc)  # before any gate
+
 FIXTURES = json.loads((Path(__file__).parents[2] / "tests" / "fixtures" / "scores.json").read_text())
 UTC = timezone.utc
 
@@ -141,7 +145,7 @@ def test_forecast_refusals():
 
 
 def test_a_board_ranks_the_better_model_first():
-    board = pc.Board()
+    board = pc.Board("prices@11:30", reference="naive-week")
     rng = np.random.default_rng(1)
     for i in range(30):
         y = rng.normal(50, 10, 24)
@@ -149,18 +153,20 @@ def test_a_board_ranks_the_better_model_first():
         for model, noise in (("naive-week", 8.0), ("mine", 2.0)):
             m = y + rng.normal(0, noise, 24)
             forecast = m[:, None] + np.array([-noise, 0.0, noise])
-            board.add("load", model, day, forecast, y, levels=[0.1, 0.5, 0.9], step_minutes=60)
+            board.add("load", model, day, forecast, y, received_at=EARLY, levels=[0.1, 0.5, 0.9], step_minutes=60)
     r = board.rank("wis")
     assert r.metric == "wis" and r.reference == "naive-week" and (r.series, r.days, r.resamples) == (1, 30, 200)
     best = r.rows[0]
     assert best["model"] == "mine" and best["relative_high"] < 1 and best["p_value"] < 0.05
     assert set(best) >= {"model", "days", "relative", "relative_low", "skill", "rating", "calibration"}
-    assert "Ranking by WIS against naive-week" in str(r) and "mine" in repr(r)
+    assert "Ranking by WIS · gate prices@11:30 · reference naive-week (named)" in str(r) and "mine" in repr(r)
+    assert r.gate == "prices@11:30" and r.reference_choice == {"choice": "named"}
+    assert abs(best["skill"] - (1 - best["relative"])) < 1e-12 and best["skill_low"] > 0
     assert [row["model"] for row in board.rank("MAE").rows][0] == "mine"
     with pytest.raises(ValueError, match="already scored"):
-        board.add("load", "mine", date(2026, 1, 1), [[1.0, 2.0, 3.0]], [2.0], levels=[0.1, 0.5, 0.9],step_minutes=60)
+        board.add("load", "mine", date(2026, 1, 1), [[1.0, 2.0, 3.0]], [2.0], received_at=EARLY, levels=[0.1, 0.5, 0.9],step_minutes=60)
     with pytest.raises(ValueError, match="mae, rmse, wis, pinball"):
-        board.rank("crps")
+        board.rank("energy")
 
 
 def test_diebold_mariano_matches_scipy():
@@ -184,7 +190,7 @@ def test_hostile_inputs_never_panic():
         return rng.choice(NASTY) if rng.random() < 0.2 else rng.uniform(-100, 100)
 
     starts = [datetime(1, 1, 2, tzinfo=UTC), datetime(9999, 12, 30, tzinfo=UTC), datetime(2026, 1, 1, tzinfo=UTC)]
-    board = pc.Board()
+    board = pc.Board("prices@11:30", reference="naive-week")
     for i in range(3000):
         k = rng.choice([1, 3, 9])
         levels = [rng.choice([0.1, 0.5, 0.9, 0.0, 1.0, value()]) for _ in range(k)] if i % 7 == 0 else list(pc.DECILES[:k])
@@ -195,7 +201,7 @@ def test_hostile_inputs_never_panic():
             s = pc.score(np.reshape(forecast, (n, k)), observed, levels, skip_missing=bool(i % 2))
             str(s), s.intervals
             board.add(str(levels), rng.choice(["naive-week", "a"]), date(2026, 1, 1) + timedelta(days=i),
-                      np.resize(forecast,(24,k)),np.resize(observed,24),levels=levels,tz="UTC",step_minutes=60)
+                      np.resize(forecast,(24,k)),np.resize(observed,24), received_at=EARLY,levels=levels,tz="UTC",step_minutes=60)
         except ValueError:
             pass
         try:
@@ -247,22 +253,22 @@ def test_run_matches_a_hand_loop_and_lists_failures():
     start = datetime(2026, 2, 1, tzinfo=UTC)
     history = weekly(70)
     first, last = date(2026, 3, 9), date(2026, 3, 20)
-    board = pc.Board()
-    board.run("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC", cutoff="prices@11:30")
-    by_hand = pc.Board()
+    board = pc.Board("prices@11:30", reference="naive-week")
+    board.run("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC")
+    by_hand = pc.Board("prices@11:30", reference="naive-week")
     day = first
     while day <= last:
         observed = history[int((datetime(day.year, day.month, day.day, tzinfo=UTC) - start) / timedelta(minutes=15)):][:96]
         for name in pc.PRICE_BASELINES:
             q = pc.forecast(name, history, start=start, step_minutes=15, day=day, tz="UTC",
                             known_until=datetime(day.year, day.month, day.day, tzinfo=UTC))
-            by_hand.add("load", name, day, q, observed,tz="UTC")
+            by_hand.add("load", name, day, q, observed, received_at=EARLY,tz="UTC")
         day += timedelta(days=1)
     assert str(board.rank("wis")) == str(by_hand.rank("wis"))
     assert board.failures == []
 
-    late = pc.Board()
-    late.run("load", history, models=pc.BASELINES, start=start, step_minutes=15, first=first, last=last, tz="UTC", cutoff="metered@11:30")
+    late = pc.Board("metered@11:30", reference="naive-week")
+    late.run("load", history, models=pc.BASELINES, start=start, step_minutes=15, first=first, last=last, tz="UTC")
     failed = {(f["model"], f["day"]) for f in late.failures}
     assert ("naive-day", first) in failed and ("blend", last) in failed
     assert all(f["model"] in ("naive-day", "blend") and "cannot forecast" in f["reason"] for f in late.failures)
@@ -276,9 +282,9 @@ def test_stress_compares_each_model_with_itself():
     history = weekly(70)
     first, last = date(2026, 3, 9), date(2026, 3, 20)
     history = history + np.sin(np.arange(history.size) * 1.71)  # not exactly weekly: a WIS above 0
-    stress = pc.Stress("late:24h")
+    stress = pc.Stress("late:24h", "prices@11:30", reference="naive-week")
     assert stress.degradation == "late:24h"
-    stress.run("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC", cutoff="prices@11:30")
+    stress.run("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC")
     report = stress.report("wis")
     assert (report.degradation, report.metric, report.series, report.days) == ("late:24h", "wis", 1, 12)
     rows = {r["model"]: r for r in report.rows}
@@ -288,8 +294,8 @@ def test_stress_compares_each_model_with_itself():
     assert {f["model"] for f in report.failures} == {"naive-day", "blend"}
     assert str(report).startswith("Stress test late:24h · WIS degraded / complete")
     # The complete board is a plain run.
-    board = pc.Board()
-    board.run("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC", cutoff="prices@11:30")
+    board = pc.Board("prices@11:30", reference="naive-week")
+    board.run("load", history, start=start, step_minutes=15, first=first, last=last, tz="UTC")
     assert str(stress.complete.rank("wis")) == str(board.rank("wis"))
     assert len(stress.degraded.failures) == 24 and stress.complete.failures == []
 
@@ -297,21 +303,21 @@ def test_stress_compares_each_model_with_itself():
 @pytest.mark.parametrize("text", ["late:24", "missing:100%", "missing:x%", "covariates", ""])
 def test_bad_degradations_are_refused(text):
     with pytest.raises(ValueError, match="degradation|missing share"):
-        pc.Stress(text)
+        pc.Stress(text, "metered@11:30", reference="naive-week")
 
 
 @pytest.mark.parametrize("cutoff", ["11:30", "day-start", "prices@25:00", "metered@11:60", "prices@11.30", ""])
 def test_bad_cutoffs_are_refused(cutoff):
     with pytest.raises(ValueError, match="prices@HH:MM, metered@HH:MM"):
-        pc.Board().run("s", weekly(40), start=datetime(2026, 2, 1, tzinfo=UTC), step_minutes=15,
-                       first=date(2026, 3, 9), last=date(2026, 3, 9), tz="UTC", cutoff=cutoff)
+        pc.Board(cutoff, reference="naive-week").run("s", weekly(40), start=datetime(2026, 2, 1, tzinfo=UTC), step_minutes=15,
+                       first=date(2026, 3, 9), last=date(2026, 3, 9), tz="UTC")
 
 
 def test_a_python_backtest_spans_the_clock_change():
     start = datetime(2026, 1, 1, tzinfo=UTC)
-    board = pc.Board()
+    board = pc.Board("prices@11:30", reference="naive-week")
     board.run("load", weekly(95), start=start, step_minutes=15,
-              first=date(2026, 2, 5), last=date(2026, 4, 5), cutoff="prices@11:30")
+              first=date(2026, 2, 5), last=date(2026, 4, 5))
     assert board.rank("wis").days == 60
 
 
@@ -358,12 +364,12 @@ def test_giacomini_white_and_mcs():
     assert gw.p_value < 0.001 and abs(gw.mean) < 1e-12 and gw.n == 200
     with pytest.raises(ValueError, match="non-singular"):
         pc.giacomini_white(np.zeros(10))
-    board = pc.Board()
+    board = pc.Board("prices@11:30", reference="naive-week")
     for i in range(40):
         day = date(2026, 1, 1) + timedelta(days=i)
         hard = math.sin(i) * 0.5
-        board.add("s", "naive-week", day, [3.0 + hard]*24, [0.0]*24, levels=[0.5],step_minutes=60)
-        board.add("s", "mine", day, [1.0 + hard + 0.1 * math.cos(i * 7)]*24, [0.0]*24, levels=[0.5],step_minutes=60)
+        board.add("s", "naive-week", day, [3.0 + hard]*24, [0.0]*24, received_at=EARLY, levels=[0.5],step_minutes=60)
+        board.add("s", "mine", day, [1.0 + hard + 0.1 * math.cos(i * 7)]*24, [0.0]*24, received_at=EARLY, levels=[0.5],step_minutes=60)
     rows = {r["model"]: r for r in board.rank("mae").rows}
     assert rows["mine"]["mcs"] == 1.0 and rows["naive-week"]["mcs"] < 0.05
 
@@ -446,13 +452,13 @@ def test_an_archive_answers_as_it_stood_at_the_cutoff():
     vendor.add(day, cut + timedelta(seconds=1), np.full((96, 9), 1e9))  # just too late
     vendor.add(day, cut, np.full((96, 9), 50.0))
     vendor.add(day, cut - timedelta(hours=1), np.full((96, 9), -1e9))
-    board = pc.Board()
+    board = pc.Board("prices@11:30", reference="naive-week")
     run = dict(start=start, step_minutes=15, first=day, last=day, tz="UTC")
-    board.run("price", weekly(60), models=["naive-week", vendor], cutoff="prices@11:30", **run)
+    board.run("price", weekly(60), models=["naive-week", vendor], **run)
     mean = {r["model"]: r["mean"] for r in board.rank("mae").rows}
     assert set(mean) == {"naive-week", "vendor"} and mean["vendor"] < 100
-    early = pc.Board()
-    early.run("price", weekly(60), models=vendor, cutoff="prices@09:00", **run)
+    early = pc.Board("prices@09:00", reference="naive-week")
+    early.run("price", weekly(60), models=vendor, **run)
     assert early.failures[0]["reason"] == "vendor cannot forecast 2026-03-20: no version issued in time"
     assert vendor.name == "vendor" and repr(vendor) == "Archive('vendor')"
     with pytest.raises(ValueError, match="already has a forecast of 2026-03-20"):
@@ -462,7 +468,7 @@ def test_an_archive_answers_as_it_stood_at_the_cutoff():
     with pytest.raises(ValueError, match="issued_at must be timezone-aware"):
         vendor.add(day, datetime(2026, 3, 19), np.full((96, 9), 1.0))
     with pytest.raises(ValueError, match="unknown baseline"):
-        board.run("price", weekly(60), models=["mine"], cutoff="prices@11:30", **run)
+        board.run("price", weekly(60), models=["mine"], **run)
 
 
 def test_local_time_lookups_survive_the_clock_change():
@@ -498,24 +504,24 @@ def test_tracking_follows_drift_and_names_a_bad_day():
 def test_numeric_and_grid_boundaries():
     for x in (1e-200, 1e200):
         assert pc.score([x], [0], [0.5]).rmse == x
-        b = pc.Board()
-        b.add("s", "naive-week", date(2026, 1, 1), [x] * 24, [0] * 24, levels=[0.5], step_minutes=60)
+        b = pc.Board("metered@11:30", reference="naive-week")
+        b.add("s", "naive-week", date(2026, 1, 1), [x] * 24, [0] * 24, received_at=EARLY, levels=[0.5], step_minutes=60)
         with pytest.raises(ValueError, match="daily total"):
             b.rank("rmse")
     with pytest.raises(ValueError, match="columns"):
         pc.score(np.zeros((3, 2)), [0, 0], [0.1, 0.5, 0.9])
-    b = pc.Board()
+    b = pc.Board("metered@11:30", reference="naive-week")
     y = [0.0, np.nan] * 12
-    b.add("s", "naive-week", date(2026, 1, 1), [1.0] * 24, y, levels=[0.5], step_minutes=60)
+    b.add("s", "naive-week", date(2026, 1, 1), [1.0] * 24, y, received_at=EARLY, levels=[0.5], step_minutes=60)
     with pytest.raises(ValueError, match="row 0"):
-        b.add("s", "candidate", date(2026, 1, 1), [1.0] * 24, y[::-1], levels=[0.5], step_minutes=60)
+        b.add("s", "candidate", date(2026, 1, 1), [1.0] * 24, y[::-1], received_at=EARLY, levels=[0.5], step_minutes=60)
 
 
 def test_block_sensitivity():
-    b = pc.Board()
+    b = pc.Board("metered@11:30", reference="naive-week")
     for i in range(1, 9):
         for m, x in [("mine", i), ("naive-week", 2)]:
-            b.add("s", m, date(2026, 1, i), [x] * 24, [0.0] * 24, levels=[0.5], step_minutes=60)
+            b.add("s", m, date(2026, 1, i), [x] * 24, [0.0] * 24, received_at=EARLY, levels=[0.5], step_minutes=60)
     row = b.rank().rows[1]
     result = b.relative_intervals(block_days=1)
     assert result["rows"][0]["low"] == row["relative_low"]
@@ -528,7 +534,7 @@ def test_block_sensitivity():
 
 @pytest.mark.parametrize("perfect", [True, False])
 def test_stress_block_metadata(perfect):
-    s = pc.Stress("no-covariates")
+    s = pc.Stress("no-covariates", "prices@11:30", reference="naive-week")
     history = np.arange(24 * 40, dtype=float)
     s.run(
         "s",
@@ -539,7 +545,6 @@ def test_stress_block_metadata(perfect):
         last=date(2026, 2, 8),
         tz="UTC",
         models=["naive-week"],
-        cutoff="prices@11:30",
     )
     r = s.relative_intervals("mae", block_days=2)
     assert r["method"] == "circular blocks" and r["days"] == 8

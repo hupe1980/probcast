@@ -10,6 +10,8 @@ pub(crate) struct Replay<'a> {
     pub(crate) releases: Option<&'a [Reading]>,
     pub(crate) late_hours: u32,
     pub(crate) missing: u16,
+    /// The history is the series' first differences: the second question of [`crate::AskTwice`].
+    pub(crate) differenced: bool,
 }
 
 const MAX_DAYS: usize = 366;
@@ -274,6 +276,13 @@ impl Forecaster for Conformal<'_> {
         let cutoff = task.replay.cutoff.ok_or_else(|| {
             Error::no_forecast(self.name(), task.day, "recalibration needs a schedule from Cutoff::task")
         })?;
+        if task.replay.differenced && task.replay.releases.is_some() {
+            return Err(Error::no_forecast(
+                self.name(),
+                task.day,
+                "publication replay calibrates on released levels, so it cannot be asked for increments",
+            ));
+        }
         let window = self.window(task, cutoff)?;
         let rows = if self.rate.is_some() { 0 } else { window.iter().map(|(_, y)| y.len()).sum() };
         let mut forecasts = Vec::new();

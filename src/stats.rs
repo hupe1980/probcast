@@ -19,6 +19,86 @@ pub(crate) fn quantile_sorted(xs: &[f64], level: f64) -> f64 {
     }
 }
 
+/// ln Γ(x) for x > 0 by the Lanczos approximation, g = 7, nine coefficients (Press, Teukolsky,
+/// Vetterling & Flannery 2007, Numerical Recipes 3rd ed., §6.1; coefficients of Godfrey).
+pub(crate) fn ln_gamma(x: f64) -> f64 {
+    const G: f64 = 7.0;
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    if x < 0.5 {
+        // Reflection: Γ(x)Γ(1 − x) = π / sin(πx).
+        return (core::f64::consts::PI / (core::f64::consts::PI * x).sin()).ln() - ln_gamma(1.0 - x);
+    }
+    let x = x - 1.0;
+    let mut a = C[0];
+    let t = x + G + 0.5;
+    for (i, c) in C.iter().enumerate().skip(1) {
+        #[expect(clippy::cast_precision_loss, reason = "i < 9")]
+        let i = i as f64;
+        a += c / (x + i);
+    }
+    0.5 * (2.0 * core::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
+}
+
+/// The regularized upper incomplete gamma function `Q(a, x) = Γ(a, x) / Γ(a)` for `a > 0` and
+/// `x ≥ 0`: its series for `x < a + 1`, else its continued fraction by the modified Lentz method
+/// (Press, Teukolsky, Vetterling & Flannery 2007, Numerical Recipes 3rd ed., §6.2; Lentz in §5.2;
+/// the χ² distribution as `Q(ν/2, x/2)` in §6.14).
+pub(crate) fn gamma_q(a: f64, x: f64) -> f64 {
+    const EPS: f64 = 1e-15;
+    const TINY: f64 = 1e-300;
+    if x <= 0.0 {
+        return 1.0;
+    }
+    let front = (a * x.ln() - x - ln_gamma(a)).exp();
+    if x < a + 1.0 {
+        // P(a, x) = e^{−x} x^a / Γ(a) · Σ x^n / (a (a + 1) ⋯ (a + n)).
+        let (mut term, mut sum, mut ap) = (1.0 / a, 1.0 / a, a);
+        for _ in 0..1000 {
+            ap += 1.0;
+            term *= x / ap;
+            sum += term;
+            if term.abs() < sum.abs() * EPS {
+                break;
+            }
+        }
+        return (1.0 - sum * front).clamp(0.0, 1.0);
+    }
+    let mut b = x + 1.0 - a;
+    let mut c = 1.0 / TINY;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    for i in 1..1000 {
+        let i = f64::from(i);
+        let an = -i * (i - a);
+        b += 2.0;
+        d = an * d + b;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = b + an / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < EPS {
+            break;
+        }
+    }
+    (front * h).clamp(0.0, 1.0)
+}
+
 /// The 95 % Wilson score interval for `k` successes in `n` trials (Wilson 1927, JASA 22(158),
 /// eq. on p. 210 with z = 1.96).
 pub(crate) fn wilson(k: usize, n: usize) -> (f64, f64) {
@@ -34,6 +114,33 @@ pub(crate) fn wilson(k: usize, n: usize) -> (f64, f64) {
     let centre = (p + z2 / (2.0 * n)) / denominator;
     let half = Z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt() / denominator;
     ((centre - half).max(0.0), (centre + half).min(1.0))
+}
+
+/// Φ(x), the standard normal distribution function, to an absolute error below 10⁻¹⁵: the Taylor
+/// series of Marsaglia (2004, Journal of Statistical Software 11(4), "Evaluating the normal
+/// distribution", §2, `Phi`), summed until a term no longer changes the sum; 0 and 1 beyond ±10,
+/// where Φ is within 10⁻²³ of them.
+pub(crate) fn normal_cdf(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x <= -10.0 {
+        return 0.0;
+    }
+    if x >= 10.0 {
+        return 1.0;
+    }
+    let q = x * x;
+    let (mut sum, mut previous, mut term, mut i) = (x, f64::NAN, x, 1.0);
+    #[expect(clippy::float_cmp, reason = "the series stops when a term no longer changes the sum")]
+    while sum != previous {
+        previous = sum;
+        i += 2.0;
+        term *= q / i;
+        sum = previous + term;
+    }
+    // ln √(2π)
+    (0.5 + sum * (-0.5 * q - 0.918_938_533_204_672_8).exp()).clamp(0.0, 1.0)
 }
 
 /// Φ⁻¹(p) for p in (0, 1): the standard normal quantile, to about 1 part in 10¹⁶ (Wichura 1988,
@@ -132,7 +239,29 @@ impl SplitMix64 {
         #[expect(clippy::cast_precision_loss, reason = "53 bits fit an f64 exactly")]
         let bits = (self.next_u64() >> 11) as f64;
         // The largest value, 2^53 − ½, rounds to 2^53: keep it below 1.
-        ((bits + 0.5) / 9_007_199_254_740_992.0).min(1.0 - f64::EPSILON / 2.0)
+        // Times 2^-53: exact, the same as dividing by 2^53.
+        ((bits + 0.5) * (1.0 / 9_007_199_254_740_992.0)).min(1.0 - f64::EPSILON / 2.0)
+    }
+
+    /// Fills `out` with standard normal draws by Marsaglia's polar method (Marsaglia & Bray 1964,
+    /// SIAM Review 6(3)): two draws from each accepted pair of uniforms on the unit disc.
+    pub(crate) fn normals(&mut self, out: &mut [f64]) {
+        let mut pairs = out.chunks_mut(2);
+        for pair in &mut pairs {
+            let (u, v, s) = loop {
+                let u = self.uniform().mul_add(2.0, -1.0);
+                let v = self.uniform().mul_add(2.0, -1.0);
+                let s = u.mul_add(u, v * v);
+                if s > 0.0 && s < 1.0 {
+                    break (u, v, s);
+                }
+            };
+            let f = (-2.0 * s.ln() / s).sqrt();
+            pair[0] = u * f;
+            if let Some(second) = pair.get_mut(1) {
+                *second = v * f;
+            }
+        }
     }
 
     /// A uniform index below `n` (Lemire 2019, multiply-shift; bias below 2^-32 for n < 2^32).
@@ -157,10 +286,47 @@ mod tests {
     }
 
     #[test]
+    fn ln_gamma_matches_factorials() {
+        for (x, f) in [(1.0, 1.0_f64), (5.0, 24.0), (10.0, 362_880.0)] {
+            assert!((ln_gamma(x) - f.ln()).abs() < 1e-12);
+        }
+        assert!((ln_gamma(0.5) - core::f64::consts::PI.sqrt().ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn gamma_q_matches_chi_square_tails() {
+        // χ²(2) tail is e^{−x/2}; χ²(1) at 3.841459 and 6.634897 is 0.05 and 0.01.
+        for x in [0.1, 1.0, 5.991_464_547_107_979, 20.0] {
+            assert!((gamma_q(1.0, x / 2.0) - (-x / 2.0).exp()).abs() < 1e-14, "{x}");
+        }
+        assert!((gamma_q(0.5, 3.841_458_820_694_124 / 2.0) - 0.05).abs() < 1e-12);
+        assert!((gamma_q(0.5, 6.634_896_601_021_214 / 2.0) - 0.01).abs() < 1e-12);
+        assert!((gamma_q(1.5, 7.814_727_903_251_178 / 2.0) - 0.05).abs() < 1e-12);
+        assert_eq!(gamma_q(3.0, 0.0), 1.0);
+    }
+
+    #[test]
     fn wilson_matches_a_known_value() {
         // 8 of 10: 0.4902 to 0.9433 (Newcombe 1998, Table I, method 3).
         let (lo, hi) = wilson(8, 10);
         assert!((lo - 0.4902).abs() < 1e-4 && (hi - 0.9433).abs() < 1e-4, "{lo} {hi}");
+    }
+
+    #[test]
+    fn normal_cdf_matches_known_values() {
+        // Φ(1), Φ(−1.96), Φ(0.5) from tables (Abramowitz & Stegun 1964, Table 26.1).
+        for (x, p) in [
+            (1.0, 0.841_344_746_068_542_9),
+            (-1.96, 0.024_997_895_148_220_435),
+            (0.5, 0.691_462_461_274_013_1),
+        ] {
+            assert!((normal_cdf(x) - p).abs() < 1e-15, "{x}");
+        }
+        assert!((normal_cdf(0.0) - 0.5).abs() < 1e-16);
+        for p in [0.01, 0.1, 0.37, 0.9, 0.999] {
+            assert!((normal_cdf(normal_quantile(p)) - p).abs() < 1e-14, "{p}");
+        }
+        assert_eq!((normal_cdf(-11.0), normal_cdf(11.0)), (0.0, 1.0));
     }
 
     #[test]

@@ -66,6 +66,14 @@ impl fmt::Debug for Task<'_> {
 }
 
 impl<'a> Task<'a> {
+    /// Whether this task asks for the first differences of the series, the second question of
+    /// [`crate::AskTwice`]: its history is then the differenced history, and the forecast is one of
+    /// increments. A model that cannot answer it returns [`Error::NoForecast`].
+    #[must_use]
+    pub const fn differenced(&self) -> bool {
+        self.replay.differenced
+    }
+
     /// A forecast of day-ahead prices: known is every day up to the one it is issued on, in the
     /// delivery day's time zone, since a day's prices are published the day before.
     ///
@@ -121,7 +129,8 @@ pub enum Cutoff {
     /// Day-ahead prices: the whole day before delivery is known ([`Task::prices`]).
     Prices(i8, i8),
     /// Metered load, wind or solar: known up to the issue time ([`Task::metered`]).
-    /// Use [`crate::Baseline::METERED`]. Both naive-day and blend need the rest of yesterday.
+    /// Its baselines are [`crate::Baseline::METERED`]: naive-day and blend need the rest of
+    /// yesterday.
     Metered(i8, i8),
 }
 
@@ -221,8 +230,8 @@ impl fmt::Display for Cutoff {
 ///
 /// let prices = vec![95.0; day.len()];
 /// let history = Series::new(day.start(), 15, &prices)?;
-/// let mut board = Board::new();
-/// board.run("DE-LU", &[&vendor], history, &[day.clone()], &Levels::deciles(), Cutoff::Prices(11, 30))?;
+/// let mut board = Board::new(Cutoff::Prices(11, 30));
+/// board.run("DE-LU", &[&vendor], history, &[day.clone()], &Levels::deciles())?;
 /// assert_eq!(board.get("DE-LU", "vendor", day.date()).unwrap().median.unwrap().mae, 15.0);
 /// # Ok::<(), probcast::Error>(())
 /// ```
@@ -324,9 +333,17 @@ impl Forecaster for Archive {
     }
 
     /// # Errors
-    /// [`Error::NoForecast`] without a version received in time; [`Error::LevelsDiffer`] when it has
-    /// other levels than the task.
+    /// [`Error::NoForecast`] without a version received in time, or when asked for the increments
+    /// of the series ([`crate::AskTwice`]); [`Error::LevelsDiffer`] when it has other levels than
+    /// the task.
     fn forecast(&self, task: &Task<'_>) -> Result<Quantiles> {
+        if task.replay.differenced {
+            return Err(Error::no_forecast(
+                &self.name,
+                task.day,
+                "an archive holds forecasts of the series, not of its increments, so it cannot be asked twice",
+            ));
+        }
         let (_, forecast) = self.select(task.day, task.issued_at)?;
         if forecast.levels() != task.levels {
             return Err(Error::LevelsDiffer {

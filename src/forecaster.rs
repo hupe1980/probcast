@@ -88,7 +88,7 @@ pub trait Forecaster {
 pub enum Baseline {
     /// The value at the same local time one day earlier.
     NaiveDay,
-    /// The same local time one week earlier. The default reference for comparisons.
+    /// The same local time one week earlier.
     NaiveWeek,
     /// The mean of the one-day and one-week forecasts.
     Blend,
@@ -100,10 +100,12 @@ pub enum Baseline {
 }
 
 impl Baseline {
-    /// Models for prices known through the end of the issue day.
+    /// The baselines of [`Cutoff::Prices`](crate::Cutoff::Prices): prices are known through the
+    /// end of the issue day.
     pub const PRICES: [Self; 4] = [Self::NaiveDay, Self::NaiveWeek, Self::Blend, Self::Climatology];
 
-    /// Models that can forecast a full delivery day without the issue day's afternoon.
+    /// The baselines of [`Cutoff::Metered`](crate::Cutoff::Metered): they forecast a full
+    /// delivery day without the issue day's afternoon.
     pub const METERED: [Self; 3] = [Self::NaiveTwoDay, Self::NaiveWeek, Self::Climatology];
 
     /// Every baseline, including those that require the full previous day.
@@ -194,9 +196,9 @@ impl Baseline {
     }
 }
 
-/// Empirical quantiles by local time and caller-defined day kind. Defaults to the last
-/// eight weeks so even one weekday can supply seven samples per slot after the
-/// cutoff. Type 7 quantiles (Hyndman & Fan 1996, §3, definition 7).
+/// Empirical quantiles by local time and caller-defined day kind: type 7 quantiles (Hyndman & Fan
+/// 1996, §3, definition 7) of the same slot on past days of the same kind. By default the previous
+/// 56 days with at least 7 values per slot, so a kind of one weekday still qualifies.
 ///
 /// ```
 /// use probcast::{CalendarClimatology, Forecaster};
@@ -213,7 +215,8 @@ pub struct CalendarClimatology<F> {
 }
 
 impl<F: Fn(Date) -> u8> CalendarClimatology<F> {
-    /// Dates with equal return values share observations. Use local civil dates.
+    /// Climatology grouped by `kind`, which maps a local civil date to its day kind: dates of the
+    /// same kind share observations.
     pub fn new(kind: F) -> Self {
         Self { kind, window_days: 56, min_samples: MIN_DAYS }
     }

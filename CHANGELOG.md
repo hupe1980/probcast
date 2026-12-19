@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.11.0 (2026-12-19)
+
+### Breaking changes
+
+- The gate moves to the board: `Board::new(cutoff)`, `Stress::new(degradation, cutoff)`; `run` and
+  `run_as_of` drop the cutoff. Python: `pc.Board(cutoff, ...)`, `pc.Stress(degradation, cutoff)`,
+  `run()` without `cutoff=`.
+- `Board::add` takes the receipt instant and refuses a forecast received after the issue time with
+  `Error::Late`; `board.cutoff().issued_at(&day)` gives that time. Python: `add(..., received_at=...)`,
+  `board.issued_at(day, tz=...)`.
+- The reference is chosen by default: the gate baseline with the lowest loss on the first 28 dates
+  (`Board::with_validation`), left out of the ranking; too few dates is an error. Keep the previous
+  behaviour with `Board::with_reference`. `Board::reference()` returns `Option<&str>`.
+- `Ranking::reference` is a `Reference` (model and `Choice`); `Ranking::gate` added. Python:
+  `ranking.reference` stays the name; `ranking.gate` and `ranking.reference_choice` added.
+- `Row::skill` is the skill score `1 − relative` as an `Estimate`; Cramer et al.'s pairwise relative
+  skill moves to `Row::pairwise`. Python rows add `skill_low`, `skill_high`, `pairwise`.
+- `Coverage` is `#[non_exhaustive]` and no longer `Copy`; it gains `worst`, `hours`, `months`,
+  `windows`, `tests` and `per_series`. Use `..` in patterns.
+- `Metric`, `PathScores`, `Scores`, `Row` and `Ranking` gain variants and fields (see Added); exhaustive
+  matches must change.
+- `Board::with_peak_classification` returns `Result` and must come before the first forecast.
+- `Board` no longer implements `Default`.
+- Python: `pc.read_archives(frame, tz=..., step_minutes=..., columns=pc.Columns())` replaces
+  `archives_from_columns`; `pc.read_history(frame, step_minutes=...)` replaces `history_from_columns`
+  and returns one `History` per series. The delivery column is `slot`. The package depends on
+  narwhals.
+- Seeded paths differ from 0.10: normals are drawn by Marsaglia's polar method (faster).
+
+### Added
+
+- Event scores (Lerch et al. 2017; Allen, Ginsbourger & Ziegel 2023): `Weight::above`/`below`,
+  `tw_crps`, `Quantiles::tw_pinball`, `Paths::tw_crps`, `tw_energy_score`, `tw_variogram_score`.
+- Exceedance: `Limit`, `Quantiles::exceedance`, `Paths::exceedance`, `Exceedance::brier`,
+  `brier_reliability` (Dimitriadis et al. 2021); `Error::Tail` and `Tails::Extrapolated`.
+- `Paths::total_crps`, `ramp_crps` and `minimum_crps` (Pic et al. 2025); `probcast::crps`.
+- `Board::with_events(series, EventScoring)` and `Metric::TwPinball`, `Brier`, `TwCrps`, `Total`,
+  `Ramp`, `Minimum`. Python: `pc.Weight`, `pc.EventScoring`, `pc.Board(events=...)`, `pc.tw_crps`,
+  `pc.tw_pinball`, `pc.exceedance`, `pc.brier`, `pc.brier_reliability`.
+- `AskTwice` and `Copula::implied`: paths from any quantile model (Poludnyakov & Zaytsev 2026).
+  `Board::with_paths(PathScoring)` ranks by `Metric::Crps`, `Maximum` and `Crossing`;
+  `Board::refusals` lists models that cannot be asked. Python: `pc.ask_twice`, `pc.path_scores`,
+  `pc.crps`, `pc.Board(paths=pc.PathScoring(...))`.
+- `Tariff`, `Board::with_tariff` and `Metric::Cost`: cost and regret per day at the Bayes commitment.
+  Python: `pc.Tariff(under, over)`.
+- `Board::with_bounds`, `Row::impossible`, `Quantiles::outside`, `Paths::outside`.
+- Operating coverage: by local hour and month with Wilson intervals
+  (`Board::with_coverage_tolerance`, default `COVERAGE_TOLERANCE` = 0.02), worst window
+  (`Board::with_coverage_window`, default 7 days), share of windows meeting nominal (Sanchela &
+  Anand 2026) and Christoffersen (1998) tests; `probcast::christoffersen`, `chi_square_tail`,
+  `Scores::held`. Python: `pc.Board(coverage_days=7, coverage_tolerance=0.02)`,
+  `pc.christoffersen`, `pc.chi_square_tail`.
+- Python models: a callable or an object with `forecast(task)` runs on a board, in `pc.Stress`,
+  `pc.Conformal` and `pc.ask_twice`, receiving a `pc.Task`; `pc.Model(model, name=...)` names it.
+  Rust: `Task::differenced`, `Task::covariate_names`.
+- Python frames: polars, pandas, pyarrow, duckdb or dicts in; `pc.Columns.nixtla()`,
+  `pc.Columns.hubverse(...)`, `pc.read_publications(frame)`; `board.scores(backend=...)` and
+  `ranking.table(backend=...)` out.
+
 ## 0.10.0 (2026-12-15)
 
 ### Added

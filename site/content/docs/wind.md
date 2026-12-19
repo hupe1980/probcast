@@ -1,21 +1,21 @@
 +++
 title = "Wind forecasts with delayed readings"
-description = "Compare offshore wind forecasts using final readings, published values and simulated receipt delays over 36 British delivery days."
+description = "Does publication delay change a wind forecast backtest? British offshore wind over 36 days, scored on final readings, as-published values and a simulated delay."
 weight = 47
 
 [extra]
 seo_title = "Backtest wind forecasts with delayed observations"
 +++
 
-An interval can end before a meter reading is published. A corrected reading can arrive
-after the forecast is issued. How much does that change a backtest?
+**Does it matter that readings arrive late or get corrected?** In this window, barely: as-published
+inputs raised mean WIS by under 0.1 % and left the ranking unchanged.
 
 We replayed British offshore wind generation for **36 delivery days**, 9 March through
 13 April 2025, including the 46 half-hours on 30 March. Each day we issued forecasts
 at 11:30 Europe/London on the preceding day. All three runs scored against exactly the same
 outcomes, using the nine deciles.
 
-## What changed
+## What changed between latest and as-published data? {#what-changed}
 
 The first run gave each model the latest recorded value for every ended interval.
 The second used the latest publication available at issue time. Across the 36 issues,
@@ -35,7 +35,7 @@ overlap used for relative scores. The lagged models refused days with missing
 values at the local times they repeat. Climatology could still use other days.
 The order stayed the same in this window. A delay can matter more on another feed.
 
-## What if delivery takes another hour?
+## What if delivery takes another hour? {#what-if-delivery-takes-another-hour}
 
 In the third run we simulated receipt exactly 60 minutes after every publication.
 We kept the 11:30 decision time fixed. The independent check filters publications
@@ -44,7 +44,7 @@ to 1,898.1253 for climatology, 2,645.8718 for naive-week and 2,685.9787 for
 naive-two-day. The ranking and refusal counts stayed the same. The source contains
 no operator receipt log, so this scenario measures sensitivity to an assumed delay.
 
-## A correction between two issues
+## How does replay handle a correction between two issues? {#a-correction-between-two-issues}
 
 A separate check uses a known correction outside the evaluation window.
 For the half-hour beginning at 10:30 UTC on 4 March, the stream reported
@@ -52,7 +52,7 @@ For the half-hour beginning at 10:30 UTC on 4 March, the stream reported
 first value was available. The [publication replay](@/docs/baselines.md#observation-publications)
 keeps the first value in model history while allowing the later value for scoring.
 
-## Reproduce the comparison
+## How do I reproduce the comparison? {#reproduce-the-comparison}
 
 Download the [Elexon AGPT stream](https://data.elexon.co.uk/bmrs/api/v1/datasets/AGPT/stream?publishDateTimeFrom=2025-02-01T00:00Z&publishDateTimeTo=2025-04-15T00:00Z)
 as JSON outside the checkout. Run from the repository root with Rust, just, uv

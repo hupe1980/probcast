@@ -1,19 +1,20 @@
 +++
 title = "Baselines"
-description = "Choose day-ahead baselines for load and price forecasts. Set a calendar window, group holidays and replay forecasts at the issue cutoff."
+description = "Day-ahead baselines for load and price forecasts: naive, climatology and calendar models, issue-time cutoffs, delayed readings, vendor archives and conformal."
 weight = 30
 
 [extra]
 seo_title = "Energy forecast baselines by cutoff and calendar"
 +++
 
-Choose a reference that can forecast at the actual issue time. The default panels use only the series’ own history. For a weather-aware reference, [fit Vanilla and replay its calibration](@/docs/feeders.md).
+A baseline is a simple reference that forecasts from the series' own history at the real issue
+time. For a weather-aware reference, use [Vanilla](@/docs/feeders.md).
 
 | Baseline | Point forecast | Quantiles |
 |---|---|---|
 | `naive-day` | the value at the same local time one day earlier | point + quantiles of its own past errors |
 | `naive-two-day` | the same local time two civil days earlier | point + quantiles of its own past errors |
-| `naive-week` | the same local time one week earlier (default reference) | point + quantiles of its own past errors |
+| `naive-week` | the same local time one week earlier | point + quantiles of its own past errors |
 | `blend` | the mean of naive-day and naive-week | point + quantiles of its own past errors |
 | `climatology` | — | the empirical quantiles of the same local time over the previous 28 days |
 
@@ -30,11 +31,10 @@ hour's value, and each hourly error counts once.
 A baseline refuses, with the reason, when the history cannot support it: fewer than 24 past
 errors, fewer than 7 days for climatology, or the value it repeats was not observed.
 
-## Issue times: no look-ahead
+## How do I avoid look-ahead in a backtest? {#issue-times-no-look-ahead}
 
-A backtest is honest when each forecast uses only what was known when it was issued. A
-[`Cutoff`](https://docs.rs/probcast/latest/probcast/enum.Cutoff.html) names the issue time, a local
-time on the day before delivery, and the kind of series, which decides what was known by then:
+Give every forecast a [`Cutoff`](https://docs.rs/probcast/latest/probcast/enum.Cutoff.html): the
+local issue time on the day before delivery and the kind of series, which decides what was known.
 
 | Target | Cutoff | As text | Known when issued |
 |---|---|---|---|
@@ -44,27 +44,23 @@ time on the day before delivery, and the kind of series, which decides what was 
 11:30 is EnergyBench's issue time, half an hour before the day-ahead auction closes (arXiv
 2611.07784, §3.2). For any other instant, `Task::prices` and `Task::metered` take one.
 
-**Which baselines work at 10:00?** For metered load, use
-`Cutoff::Metered(10, 0).baselines()` or `pc.baselines("metered@10:00")`.
-Both select two-day, weekly and climatology. Daily and blend need yesterday
-afternoon's readings, which have yet to arrive.
+**Which baselines work at 10:00?** `Cutoff::Metered(10, 0).baselines()` (Python
+`pc.baselines("metered@10:00")`) gives naive-two-day, naive-week and climatology: naive-day and
+blend need yesterday afternoon's readings, which arrive after 10:00. Python boards and stress
+tests default to `pc.METERED_BASELINES` or `pc.PRICE_BASELINES` by cutoff (Rust
+`Baseline::METERED`, `Baseline::PRICES`). Gaps in history can still prevent a forecast.
 
-Python boards and stress tests choose `pc.METERED_BASELINES` or
-`pc.PRICE_BASELINES` by cutoff. Rust exposes `Baseline::METERED` and
-`Baseline::PRICES`. Gaps in history can still prevent a forecast.
+naive-two-day adapts [seasonal naïve forecasting](https://otexts.com/fpp3/simple-methods.html)
+to the last full day known at the issue time; across a clock change the lag is 47 or 49 hours.
+The [annual replay](@/docs/season.md) shows it on a real year.
 
-The two-day lag adapts [seasonal naïve forecasting](https://otexts.com/fpp3/simple-methods.html)
-to the last full day available at this issue time. Across a clock change, the lag
-can be 47 or 49 hours. The weekly baseline remains the default reference.
-See the [annual replay](@/docs/season.md) for missing data and actual comparisons.
+## How do I group holidays and weekends? {#calendar-climatology}
 
-## Calendar climatology
+Use `CalendarClimatology` with a function from the delivery zone's civil date to a day kind,
+0–255; dates of equal kind share quantiles.
 
-Use `CalendarClimatology` to compare like days. Supply a function of the delivery
-zone's civil date. Equal integers from 0 to 255 group dates together. Each slot
-uses empirical type 7 quantiles (Hyndman & Fan 1996, §3, definition 7).
-By default each slot needs seven observations from matching dates in the previous
-56 civil days. Supply your own holidays and group them with similar days.
+Each slot takes empirical type 7 quantiles (Hyndman & Fan 1996, §3, definition 7) and by default
+needs seven observations from matching dates in the previous 56 days. Supply your own holidays.
 
 {% <rust> %}
 ```rust
@@ -81,26 +77,22 @@ assert_eq!(model.name(), "calendar-climatology");
 ```
 {% </rust> %}
 
-Pass `&model` alongside the ordinary climatology to measure the effect on the
-same days. In Python the classifier runs once per local date per model per run,
-including the preceding window.
+Run `&model` beside the ordinary climatology to measure the effect on the same days. In Python
+the function runs once per local date, model and run, including the window.
 
-### Short histories
+### What if the history is short? {#short-histories}
 
-Five weeks can supply five Saturdays. To accept five observations per slot,
-use `model.with_window(56, 5)?` in Rust or `pc.CalendarClimatology(kind, min_samples=5)`
-in Python. Choose `1 <= min_samples <= window_days <= 366` before the backtest.
+Lower the minimum: five weeks hold five Saturdays, so use `model.with_window(56, 5)?` (Python
+`pc.CalendarClimatology(kind, min_samples=5)`), with `1 <= min_samples <= window_days <= 366`.
 
-The window ends the day before delivery. Only readings available at the cutoff
-count. If any slot falls short, the error gives its index and sample count.
-With one sample all quantiles coincide. Check coverage and paired days when
-lowering the minimum, since more dates may enter the comparison.
+The window ends the day before delivery and counts only readings known at the cutoff. A slot that
+falls short is an error naming its index and sample count. With one sample all quantiles coincide;
+a lower minimum also lets more dates into the comparison, so check coverage and paired days.
 
-## Observation publications
+## How do I replay delayed or corrected readings? {#observation-publications}
 
-Ordinary runs assume eligible history is available immediately. If readings arrive
-late or get corrected, give the models a separate stream of observation versions.
-The history argument then supplies the scoring truth and time grid only.
+Pass the readings as `Publications` to `run_as_of`: each model sees only the versions published
+by its issue time, while the history supplies the scoring truth and time grid.
 
 {% <rust> %}
 ```rust
@@ -118,46 +110,42 @@ let releases = Publications::new((0..31 * 24).map(|i| Reading {
     value: 8.0,
 }).collect())?;
 
-let mut board = Board::new();
+let mut board = Board::new(cutoff);
 board.run_as_of("load", &[&Baseline::Climatology], truth, &[day.clone()],
-                &Levels::deciles(), cutoff, &releases)?;
+                &Levels::deciles(), &releases)?;
 let scores = board.get("load", "climatology", day.date()).unwrap();
 assert_eq!(scores.median.unwrap().mae, 12.0);
 # Ok::<(), probcast::Error>(())
 ```
 {% </rust> %}
 
-For each interval, the latest publication received by issue wins. The ordinary
-metered or price cutoff still applies. Unpublished inputs stay missing. A NaN
-withdraws a reading until another publication replaces it. With `Publications::new`, receipt is immediate
-and duplicate interval and publication keys fail validation.
+| Rule | Effect |
+|---|---|
+| latest publication received by issue wins | per interval; the metered or price cutoff still applies |
+| unpublished | missing |
+| NaN | withdraws the reading until another publication replaces it |
+| `Publications::new` | receipt is immediate; duplicate (interval, publication) keys are refused |
+| `Publications::from_receipts(vec![(reading, received_at)])` | logged arrivals: give the first time the model could read the message |
 
-If you log arrivals, use `Publications::from_receipts(vec![(reading, received_at)])`.
-Use the first time the model could read the message. An older publication arriving
-late cannot undo a newer correction. For the same interval and publication,
-identical retries count at the earliest receipt. Conflicting values and arrivals
-before publication fail validation.
-All starts must lie on the supplied history grid, including later updates.
+A late older publication cannot undo a newer correction. Identical retries count at the earliest
+receipt; conflicting values and arrivals before publication are refused. Every start, including
+later updates, must lie on the history grid.
 
-Supply days in increasing issue order with a single zone and step. Construct the
-stream once and reuse it across boards. Sorting costs O(R log R) for R releases.
-Replay consumes each eligible release once and keeps one value per history slot,
-plus an issue instant per day. Missing-hour stress maintains a second masked buffer.
-`Stress::run_as_of` degrades the inputs visible at issue. A late-input stress
-truncates the visible history by elapsed hours. It does not change issue time.
+Supply days in increasing issue order with one zone and step, and build the stream once for all
+boards: sorting costs O(R log R) for R releases, and replay keeps one value per history slot.
+`Stress::run_as_of` degrades what is visible at issue; a late-input stress truncates the visible
+history without moving the issue time. See [Python publications](@/docs/python.md#delayed-and-revised-observations)
+and the [offshore wind replay](@/docs/wind.md).
 
-Use [Python publications](@/docs/python.md#delayed-and-revised-observations)
-or reproduce the [offshore wind example](@/docs/wind.md).
+## How do I backtest vendor or production forecasts? {#forecasts-made-elsewhere}
 
-## Forecasts made elsewhere
+Load them into an [`Archive`](https://docs.rs/probcast/latest/probcast/struct.Archive.html): a
+`Forecaster` that answers with the latest issue received by the cutoff.
 
-An [`Archive`](https://docs.rs/probcast/latest/probcast/struct.Archive.html) holds forecasts with the
-instants they were issued: a vendor's, or your own from production. It is a `Forecaster` that answers
-with the latest issue received by the cutoff. Use `add_received(&day, issued, received, grid)`
-for a complete forecast. Plain `add` assumes immediate receipt. Inspect
-`selected_version(&day, cutoff)` for the two timestamps without copying the grid.
-A version received exactly at the cutoff counts. A level mismatch on the selected
-version fails scoring even if an older version has matching levels.
+`add_received(&day, issued, received, grid)` stores a complete forecast; `add` assumes immediate
+receipt. A version received exactly at the cutoff counts. `selected_version(&day, cutoff)` returns
+the chosen timestamps without copying the grid. A level mismatch on the selected version fails
+scoring, even if an older version matches.
 
 {% <rust> %}
 ```rust
@@ -175,26 +163,27 @@ vendor.add(&day, day.local_time_before(1, 10, 0)?, forecast)?;
 vendor.add(&day, day.local_time_before(1, 18, 0)?, revision)?; // too late for 11:30
 
 let ensemble = Ensemble::new(vec![&vendor, &Baseline::NaiveWeek]);
-let mut board = Board::new();
+let mut board = Board::new(Cutoff::Prices(11, 30));
 let models: [&dyn Forecaster; 3] = [&Baseline::NaiveWeek, &vendor, &ensemble];
-board.run("DE-LU price", &models, history, &[day], &Levels::deciles(), Cutoff::Prices(11, 30))?;
+board.run("DE-LU price", &models, history, &[day], &Levels::deciles())?;
 assert!(board.failures().is_empty());
 # Ok::<(), probcast::Error>(())
 ```
 {% </rust> %}
 
-## The median ensemble
+## How do I combine forecasts? {#the-median-ensemble}
 
-`median_ensemble(&[&a, &b, &c])` takes the median of the members level by level; the
-`Ensemble` forecaster does the same for any `Forecaster`s and needs at least two members to
-succeed on a day. The median is robust to one wild member.
+Take the median level by level, which is robust to one wild member: `median_ensemble(&[&a, &b, &c])`
+for quantiles, or the `Ensemble` forecaster, which needs two members to succeed on a day.
 
-## Any point forecast, made probabilistic
+## How do I make a point forecast probabilistic? {#any-point-forecast-made-probabilistic}
 
-`conformal(centre, day, errors, levels)` gives any point forecast quantiles, the way the naive
-baselines get theirs: `centre` holds one value per interval of the day, `errors` the forecast's
-past errors (observed − forecast, NaN where none). Only the 28 days before the day are used, per
-local hour as above; with fewer than 24 errors it refuses. `Baseline::point` gives a baseline's
+`conformal(centre, day, errors, levels)` adds quantiles of its past errors to any point forecast,
+as the naive baselines do.
+
+`centre` holds one value per interval of the day, `errors` the forecast's past errors
+(observed − forecast, NaN where none). Only the 28 days before the day count, per local hour as
+above; with fewer than 24 errors it refuses. `Baseline::point` gives a baseline's
 point forecast on its own.
 
 {% <rust> %}
@@ -216,10 +205,10 @@ assert_eq!(q.len(), 24);
 To draw scenarios from the quantiles, see [paths](@/docs/paths.md). `Series::lag1` gives the
 persistence of the errors they need; ρ per hour is ρ^¼ per quarter-hour.
 
-## Your own model
+## How do I add my own model? {#your-own-model}
 
-A model is anything that implements
+Implement
 [`Forecaster`](https://docs.rs/probcast/latest/probcast/trait.Forecaster.html): a name and
 `forecast(&task) -> Result<Quantiles>`, such as a wrapper around a gradient boosting model or a
 foundation model behind an API; [getting started](@/docs/getting-started.md#your-own-model) has one.
-Models that live in Python run there: see [Python](@/docs/python.md#compare).
+A Python function is a model too: see [your own Python model](@/docs/python.md#your-own-python-model).

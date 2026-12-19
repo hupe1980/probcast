@@ -225,13 +225,47 @@ def verdict(base, head):
     return f"{'review' if flag else 'ok'}  time {times[0]:+.1%} / {times[1]:+.1%}  RSS {rss}"
 
 
+def frames(smoke):
+    """Time pc.read_archives on a long polars frame: ten models, nine levels, a year of quarter-hours
+    in UTC (3,153,600 cells; two days with --smoke). Prints one JSON line."""
+    import datetime as dt
+
+    import numpy as np
+    import polars as pl
+    import probcast as pc
+
+    days = 2 if smoke else 365
+    start = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+    slots = 96 * days
+    levels = np.round(np.arange(1, 10) / 10, 1)
+    per_model = slots * len(levels)
+    slot = np.repeat(np.arange(slots, dtype=np.int64) * 900, len(levels))
+    issued = (slot // 86400) * 86400 - 13 * 3600 - 1800
+    frame = pl.DataFrame({
+        "series": np.full(per_model * 10, "load"),
+        "model": np.repeat([f"m{i}" for i in range(10)], per_model),
+        "issued_at": np.tile(issued, 10), "slot": np.tile(slot, 10),
+        "level": np.tile(np.tile(levels, slots), 10), "value": np.tile(np.tile(levels, slots), 10) * 100,
+    }).with_columns(pl.from_epoch(pl.col("issued_at", "slot"), time_unit="s").dt.replace_time_zone("UTC"))
+    frame = frame.sample(fraction=1.0, shuffle=True, seed=1)
+    begin = time.perf_counter()
+    batch = pc.read_archives(frame, tz="UTC", step_minutes=15)
+    seconds = time.perf_counter() - begin
+    assert batch.rows == len(frame) and batch.versions == 10 * days, (batch.rows, batch.versions)
+    print(json.dumps({"job": "read_archives", "rows": len(frame), "seconds": round(seconds, 3),
+                      "python": platform.python_version(), "polars": pl.__version__, "start": str(start)}))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", choices=WORK)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--compare", nargs=2)
+    parser.add_argument("--frames", action="store_true", help="time read_archives on 3.15 million cells")
     args = parser.parse_args()
-    if args.worker:
+    if args.frames:
+        frames(args.smoke)
+    elif args.worker:
         worker(args.worker, args.smoke)
     elif args.compare:
         base, head = map(read, args.compare)

@@ -1,5 +1,6 @@
 //! Equally likely trajectories over the same intervals, and the proper scores that judge them.
 
+use crate::events::{Exceedance, Limit, Weight};
 use crate::stats::quantile_sorted;
 use crate::{Error, Levels, Quantiles, Result};
 
@@ -250,6 +251,265 @@ impl Paths {
         Ok(total)
     }
 
+    /// The mean over steps of each step's [`crps`] against `observed`: the CRPS of the paths'
+    /// marginal distributions, in the unit of the forecast. It judges each step alone; the energy
+    /// and variogram scores judge the steps together.
+    ///
+    /// ```
+    /// use probcast::Paths;
+    ///
+    /// // Step 1: samples 0 and 2 against 1 → 1 − 1/2 = 0.5. Step 2: both 3 against 3 → 0.
+    /// let paths = Paths::new(2, vec![0.0, 3.0, 2.0, 3.0])?;
+    /// assert_eq!(paths.crps(&[1.0, 3.0])?, 0.25);
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Paths::energy_score`].
+    pub fn crps(&self, observed: &[f64]) -> Result<f64> {
+        self.check_observed(observed)?;
+        let mut column = Vec::with_capacity(self.len());
+        let mut total = 0.0;
+        for (step, &y) in observed.iter().enumerate() {
+            column.clear();
+            column.extend(self.iter().map(|p| p[step]));
+            total += finite_crps(&mut column, y)?;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "at most MAX_STEPS")]
+        let mean = total / self.steps as f64;
+        if !mean.is_finite() {
+            return Err(Error::Arithmetic { metric: "CRPS", stage: "mean over steps", row: None });
+        }
+        Ok(mean)
+    }
+
+    /// The [`crps`] of the paths' maxima against the observed maximum: how well the paths know the
+    /// day's peak, which per-step quantiles cannot say (Poludnyakov & Zaytsev 2026, arXiv
+    /// 2612.23306, §4.1).
+    ///
+    /// ```
+    /// use probcast::Paths;
+    ///
+    /// let paths = Paths::new(2, vec![1.0, 5.0, 4.0, 2.0])?; // maxima 5 and 4
+    /// assert_eq!(paths.maximum_crps(&[3.0, 4.0])?, 0.25); // (1 + 0)/2 − 1/4
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Paths::energy_score`].
+    pub fn maximum_crps(&self, observed: &[f64]) -> Result<f64> {
+        self.check_observed(observed)?;
+        let mut maxima: Vec<f64> =
+            self.iter().map(|p| p.iter().copied().fold(f64::NEG_INFINITY, f64::max)).collect();
+        finite_crps(&mut maxima, observed.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+    }
+
+    /// The [`crps`] of the first crossing time of `limit`, in minutes from the first step's start:
+    /// the first step at or above `limit`, or the end of the horizon (`steps × step_minutes`) when
+    /// a path or the outcome never reaches it. A limit reached by neither scores 0 (Poludnyakov &
+    /// Zaytsev 2026, §4.1, first-passage time).
+    ///
+    /// ```
+    /// use probcast::Paths;
+    ///
+    /// // Three quarter-hours; one path crosses 10 at the second step, the other never.
+    /// let paths = Paths::new(3, vec![0.0, 12.0, 0.0, 0.0, 0.0, 0.0])?;
+    /// // Outcome crosses at the second step (15 min); samples 15 and 45 (never) → 15 − 30/4.
+    /// assert_eq!(paths.crossing_crps(&[0.0, 11.0, 0.0], 10.0, 15)?, 7.5);
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Paths::energy_score`]; [`Error::Argument`] for a limit that is not finite or a zero
+    /// step.
+    pub fn crossing_crps(&self, observed: &[f64], limit: f64, step_minutes: u16) -> Result<f64> {
+        if !limit.is_finite() {
+            return Err(Error::Argument { what: "the limit", expected: "finite", value: limit });
+        }
+        if step_minutes == 0 {
+            return Err(Error::Argument { what: "the step", expected: "positive minutes", value: 0.0 });
+        }
+        self.check_observed(observed)?;
+        let minutes = |p: &[f64]| {
+            let step = p.iter().position(|&v| v >= limit).unwrap_or(p.len());
+            #[expect(clippy::cast_precision_loss, reason = "at most MAX_STEPS steps")]
+            let at = step as f64 * f64::from(step_minutes);
+            at
+        };
+        let mut times: Vec<f64> = self.iter().map(minutes).collect();
+        finite_crps(&mut times, minutes(observed))
+    }
+
+    /// The mean over steps of the threshold-weighted CRPS: [`Paths::crps`] of the chained paths
+    /// against the chained outcome ([`crate::tw_crps`]; Allen, Ginsbourger & Ziegel 2023).
+    ///
+    /// ```
+    /// use probcast::{Paths, Weight};
+    ///
+    /// let paths = Paths::new(2, vec![0.0, 3.0, 2.0, 3.0])?;
+    /// // Above 2: step 1 chains to 2, 2 against 2 → 0; step 2 is 3, 3 against 3 → 0.
+    /// assert_eq!(paths.tw_crps(&[1.0, 3.0], Weight::above(2.0)?)?, 0.0);
+    /// assert_eq!(paths.tw_crps(&[1.0, 3.0], Weight::above(-9.0)?)?, paths.crps(&[1.0, 3.0])?);
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Paths::energy_score`].
+    pub fn tw_crps(&self, observed: &[f64], weight: Weight) -> Result<f64> {
+        let (paths, observed) = self.chained(observed, weight)?;
+        paths.crps(&observed)
+    }
+
+    /// The threshold-weighted energy score: [`Paths::energy_score`] of the paths and outcome
+    /// chained step by step (Allen, Ginsbourger & Ziegel 2023, threshold-weighted kernel scores
+    /// with a componentwise chaining function).
+    ///
+    /// ```
+    /// use probcast::{Paths, Weight};
+    ///
+    /// let paths = Paths::new(2, vec![3.0, 4.0, 0.0, 0.0])?;
+    /// // Above 0 changes nothing here: the energy score of the energy_score example.
+    /// assert_eq!(paths.tw_energy_score(&[0.0, 0.0], Weight::above(0.0)?)?, 1.25);
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Paths::energy_score`].
+    pub fn tw_energy_score(&self, observed: &[f64], weight: Weight) -> Result<f64> {
+        let (paths, observed) = self.chained(observed, weight)?;
+        paths.energy_score(&observed)
+    }
+
+    /// The threshold-weighted variogram score: [`Paths::variogram_score`] of the chained paths
+    /// and outcome (Allen, Ginsbourger & Ziegel 2023).
+    ///
+    /// ```
+    /// use probcast::{Paths, Weight};
+    ///
+    /// let paths = Paths::new(2, vec![1.0, 1.0, 5.0, 5.0])?;
+    /// // Below 4: the outcome (0, 4) stays, both flat paths stay flat.
+    /// assert_eq!(paths.tw_variogram_score(&[0.0, 4.0], Weight::below(4.0)?, 0.5)?, 8.0);
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Paths::variogram_score`].
+    pub fn tw_variogram_score(&self, observed: &[f64], weight: Weight, p: f64) -> Result<f64> {
+        let (paths, observed) = self.chained(observed, weight)?;
+        paths.variogram_score(&observed, p)
+    }
+
+    fn chained(&self, observed: &[f64], weight: Weight) -> Result<(Self, Vec<f64>)> {
+        self.check_observed(observed)?;
+        let values = self.values.iter().map(|&x| weight.apply(x)).collect();
+        Ok((Self { steps: self.steps, values }, observed.iter().map(|&y| weight.apply(y)).collect()))
+    }
+
+    /// The [`crps`] of the daily total `Σ_t x_t` against the observed total: the energy of the day
+    /// in interval units (multiply by the interval length in hours for energy). A proper univariate
+    /// score of a transformation of the paths is proper for the paths (Pic, Dombry, Naveau &
+    /// Taillardat 2025, "Proper scoring rules for multivariate probabilistic forecasts based on
+    /// aggregation and transformation", Advances in Statistical Climatology, Meteorology and
+    /// Oceanography 11, 23–58, §3, Proposition 1; §4.2 for totals and extremes). It is not
+    /// strictly proper: paths with the same totals score alike.
+    ///
+    /// ```
+    /// let paths = probcast::Paths::new(2, vec![1.0, 2.0, 3.0, 4.0])?; // totals 3 and 7
+    /// assert_eq!(paths.total_crps(&[2.0, 3.0])?, 1.0); // outcome 5: (2 + 2)/2 − ½ · 8/4
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Paths::energy_score`].
+    pub fn total_crps(&self, observed: &[f64]) -> Result<f64> {
+        self.transformed_crps(observed, |p| p.iter().sum())
+    }
+
+    /// The [`crps`] of the largest absolute change between consecutive steps, the day's steepest
+    /// ramp (Pic et al. 2025, as [`Paths::total_crps`]).
+    ///
+    /// ```
+    /// let paths = probcast::Paths::new(3, vec![0.0, 5.0, 4.0, 0.0, 1.0, 3.0])?; // ramps 5 and 2
+    /// assert_eq!(paths.ramp_crps(&[0.0, 2.0, 6.0])?, 0.75); // outcome 4: (1 + 2)/2 − 3/4
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Paths::energy_score`]; [`Error::TooFew`] for a single step, which has no ramp.
+    pub fn ramp_crps(&self, observed: &[f64]) -> Result<f64> {
+        if self.steps < 2 {
+            return Err(Error::TooFew { what: "steps for a ramp".to_owned(), needed: 2, found: self.steps });
+        }
+        self.transformed_crps(observed, |p| p.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max))
+    }
+
+    /// The [`crps`] of the daily minimum (Pic et al. 2025, as [`Paths::total_crps`]): the night
+    /// trough of load or the lowest price.
+    ///
+    /// ```
+    /// let paths = probcast::Paths::new(2, vec![1.0, 5.0, 4.0, 2.0])?; // minima 1 and 2
+    /// assert_eq!(paths.minimum_crps(&[3.0, 2.0])?, 0.25); // (1 + 0)/2 − 1/4
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Paths::energy_score`].
+    pub fn minimum_crps(&self, observed: &[f64]) -> Result<f64> {
+        self.transformed_crps(observed, |p| p.iter().copied().fold(f64::INFINITY, f64::min))
+    }
+
+    fn transformed_crps(&self, observed: &[f64], transform: impl Fn(&[f64]) -> f64) -> Result<f64> {
+        self.check_observed(observed)?;
+        let mut values: Vec<f64> = self.iter().map(&transform).collect();
+        let y = transform(observed);
+        if let Some(&value) = values.iter().chain([&y]).find(|v| !v.is_finite()) {
+            return Err(Error::NotFinite { what: "a transformed path", row: 0, level: None, value });
+        }
+        finite_crps(&mut values, y)
+    }
+
+    /// The probability of exceeding `limit` in each step: the share of paths strictly above it.
+    ///
+    /// ```
+    /// use probcast::{Limit, Paths};
+    ///
+    /// let paths = Paths::new(2, vec![1.0, 5.0, 4.0, 2.0, 3.0, 3.0, 0.0, 9.0])?;
+    /// let p = paths.exceedance(&Limit::constant(3.0)?)?;
+    /// assert_eq!(p.probabilities(), [0.25, 0.5]); // 3 is not above 3
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// [`Error::Length`] for a per-interval limit of another length than the steps.
+    pub fn exceedance(&self, limit: &Limit) -> Result<Exceedance> {
+        limit.check(self.steps)?;
+        #[expect(clippy::cast_precision_loss, reason = "at most MAX_PATHS")]
+        let m = self.len() as f64;
+        let mut above = vec![0_usize; self.steps];
+        for path in self {
+            for (step, (count, &x)) in above.iter_mut().zip(path).enumerate() {
+                *count += usize::from(x > limit.at(step));
+            }
+        }
+        #[expect(clippy::cast_precision_loss, reason = "at most MAX_PATHS")]
+        let probabilities = above.into_iter().map(|c| c as f64 / m).collect();
+        Ok(Exceedance::new(probabilities, limit, false))
+    }
+
+    /// How many values lie outside `[low, high]`: physically impossible samples, such as negative
+    /// solar power (Siwek 2026, arXiv 2612.01749, found 27–32 % of an unbounded model's PV samples
+    /// below zero).
+    ///
+    /// ```
+    /// let paths = probcast::Paths::new(2, vec![-1.0, 2.0, 0.0, 3.0])?;
+    /// assert_eq!(paths.outside(0.0, f64::INFINITY), 1);
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    #[must_use]
+    pub fn outside(&self, low: f64, high: f64) -> usize {
+        self.values.iter().filter(|&&v| v < low || v > high).count()
+    }
+
     fn check_observed(&self, observed: &[f64]) -> Result<()> {
         if observed.len() != self.steps {
             return Err(Error::Length { what: "observations", expected: self.steps, found: observed.len() });
@@ -268,6 +528,59 @@ impl<'a> IntoIterator for &'a Paths {
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
+}
+
+/// The continuous ranked probability score of the equally weighted samples `samples` against
+/// `observed`: `E|X − y| − ½·E|X − X′|` over the samples, the energy score of Gneiting & Raftery
+/// (2007, JASA 102(477), §4.3, eq. 22, β = 1) in one dimension. Computed after sorting as
+/// `2/m² · Σ_i (x₍ᵢ₎ − y)(m·1{y < x₍ᵢ₎} − i + ½)` (Jordan, Krüger & Lerch 2019, Journal of
+/// Statistical Software 90(12), §3), whose terms are all non-negative: O(m log m), no cancellation.
+///
+/// ```
+/// // Samples 0 and 2, outcome 1: E|X − 1| = 1, ½·E|X − X′| = ½ · 2 · 2/4 = 0.5.
+/// assert_eq!(probcast::crps(&[0.0, 2.0], 1.0)?, 0.5);
+/// # Ok::<(), probcast::Error>(())
+/// ```
+///
+/// # Errors
+/// [`Error::Empty`] without samples, [`Error::NotFinite`] for a NaN or infinite sample or outcome,
+/// [`Error::Arithmetic`] for an unrepresentable sum.
+pub fn crps(samples: &[f64], observed: f64) -> Result<f64> {
+    crps_in_place(&mut samples.to_vec(), observed)
+}
+
+/// [`crps`], sorting `samples` in place.
+fn crps_in_place(samples: &mut [f64], observed: f64) -> Result<f64> {
+    if samples.is_empty() {
+        return Err(Error::Empty { what: "the samples" });
+    }
+    if !observed.is_finite() {
+        return Err(Error::NotFinite { what: "the observation", row: 0, level: None, value: observed });
+    }
+    if let Some((row, &value)) = samples.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(Error::NotFinite { what: "a sample", row, level: None, value });
+    }
+    finite_crps(samples, observed)
+}
+
+/// [`crps`] of samples and an outcome known to be finite, sorting `samples` in place.
+fn finite_crps(samples: &mut [f64], observed: f64) -> Result<f64> {
+    samples.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    let sorted = &*samples;
+    #[expect(clippy::cast_precision_loss, reason = "sample counts below 2^53")]
+    let m = sorted.len() as f64;
+    let mut total = 0.0;
+    for (i, &x) in sorted.iter().enumerate() {
+        #[expect(clippy::cast_precision_loss, reason = "sample counts below 2^53")]
+        let rank = i as f64 + 1.0;
+        let above = if observed < x { m } else { 0.0 };
+        total += (x - observed) * (above - rank + 0.5);
+    }
+    let score = 2.0 * total / (m * m);
+    if !score.is_finite() {
+        return Err(Error::Arithmetic { metric: "CRPS", stage: "sorted sum", row: None });
+    }
+    Ok(score)
 }
 
 pub(crate) fn check_steps(steps: usize) -> Result<()> {

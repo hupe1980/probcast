@@ -1,6 +1,7 @@
 //! Tests of equal predictive ability: Diebold–Mariano with the Harvey–Leybourne–Newbold
 //! correction, and the Giacomini–White conditional test.
 
+use crate::stats::ln_gamma;
 use crate::{Error, Result};
 
 /// The result of [`diebold_mariano`].
@@ -160,36 +161,6 @@ pub fn giacomini_white(differences: &[f64]) -> Result<GiacominiWhite> {
     Ok(GiacominiWhite { statistic, p_value: (-statistic / 2.0).exp(), n: len, mean })
 }
 
-/// ln Γ(x) for x > 0 by the Lanczos approximation, g = 7, nine coefficients (Press, Teukolsky,
-/// Vetterling & Flannery 2007, Numerical Recipes 3rd ed., §6.1; coefficients of Godfrey).
-fn ln_gamma(x: f64) -> f64 {
-    const G: f64 = 7.0;
-    const C: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if x < 0.5 {
-        // Reflection: Γ(x)Γ(1 − x) = π / sin(πx).
-        return (core::f64::consts::PI / (core::f64::consts::PI * x).sin()).ln() - ln_gamma(1.0 - x);
-    }
-    let x = x - 1.0;
-    let mut a = C[0];
-    let t = x + G + 0.5;
-    for (i, c) in C.iter().enumerate().skip(1) {
-        #[expect(clippy::cast_precision_loss, reason = "i < 9")]
-        let i = i as f64;
-        a += c / (x + i);
-    }
-    0.5 * (2.0 * core::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
-}
-
 /// The regularized incomplete beta function `I_x(a, b)` (Press et al. 2007, §6.4, eqs. 6.4.5–6),
 /// its continued fraction evaluated by the modified Lentz method (§5.2).
 fn beta_regularized(x: f64, a: f64, b: f64) -> f64 {
@@ -260,13 +231,5 @@ mod tests {
             assert!((p(t, nu) - alpha).abs() < 2e-4, "t={t} nu={nu}: {}", p(t, nu));
         }
         assert!((p(0.0, 5.0) - 1.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn ln_gamma_matches_factorials() {
-        for (x, f) in [(1.0, 1.0_f64), (5.0, 24.0), (10.0, 362_880.0)] {
-            assert!((ln_gamma(x) - f.ln()).abs() < 1e-12);
-        }
-        assert!((ln_gamma(0.5) - core::f64::consts::PI.sqrt().ln()).abs() < 1e-12);
     }
 }

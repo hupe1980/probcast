@@ -148,6 +148,18 @@ pub enum Error {
         /// The issue time.
         issued_at: String,
     },
+    /// A forecast received after its issue time under the board's cutoff: it could not have been
+    /// used, so scoring it would leak the future into the ranking.
+    Late {
+        /// The model.
+        model: String,
+        /// The delivery day.
+        day: String,
+        /// When the forecast was received.
+        received_at: String,
+        /// When the board's cutoff issues the day.
+        issued_at: String,
+    },
     /// The same (series, model, day) scored twice.
     Duplicate {
         /// The series.
@@ -181,6 +193,18 @@ pub enum Error {
         needed: usize,
         /// How many were given.
         found: usize,
+    },
+    /// A limit beyond a quantile forecast's outermost quantile: the forecast bounds the
+    /// probability of exceeding it but does not give it ([`crate::Tails`]).
+    Tail {
+        /// The interval.
+        row: usize,
+        /// The limit in that interval.
+        limit: f64,
+        /// The outermost level on the limit's side.
+        level: f64,
+        /// Its quantile.
+        quantile: f64,
     },
     /// An argument outside its domain (a level, a seed count, a horizon).
     Argument {
@@ -278,12 +302,23 @@ impl fmt::Display for Error {
             Self::DuplicateVersion { model, day, issued_at } => {
                 write!(f, "{model} already has a forecast of {day} issued at {issued_at}")
             }
+            Self::Late { model, day, received_at, issued_at } => write!(
+                f,
+                "{model} on {day} was received at {received_at}, after the issue time {issued_at}: \
+                 a forecast must be received by the board's cutoff"
+            ),
             Self::Duplicate { series, model, day } => {
                 write!(f, "{model} on {day} in series {series:?} is already scored")
             }
             Self::UnknownName { what, name, known } => {
                 write!(f, "unknown {what} {name:?}: expected one of {known}")
             }
+            Self::Tail { row, limit, level, quantile } => write!(
+                f,
+                "row {row}: the limit {limit} lies beyond the outermost quantile {quantile} (level {level}), \
+                 so the forecast only bounds the probability of exceeding it; add outer levels such as \
+                 0.01 and 0.99, score paths, or choose Tails::Extrapolated"
+            ),
             Self::Argument { what, expected, value } => {
                 write!(f, "{what} is {value}: it must be {expected}")
             }

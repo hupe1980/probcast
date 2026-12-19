@@ -70,6 +70,23 @@ impl<'a> Task<'a> {
         self
     }
 
+    /// The names of the inputs [`Self::covariate`] can answer: none when the task withholds
+    /// covariates or has none attached.
+    ///
+    /// ```
+    /// use probcast::{Day, Levels, Series, Task, jiff::{Timestamp, civil::date}};
+    ///
+    /// let day = Day::berlin(date(2026, 3, 2))?;
+    /// let levels = Levels::deciles();
+    /// let history = Series::new(day.start(), 15, &[])?;
+    /// let task = Task::metered(history, &day, &levels, day.start());
+    /// assert_eq!(task.covariate_names().count(), 0);
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    pub fn covariate_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.inputs.filter(|_| self.covariates).into_iter().flat_map(|c| c.0.keys().map(String::as_str))
+    }
+
     /// Latest value available by issue at this exact target start, or `None`
     /// if withheld, missing, withdrawn or late. See [`Covariates`].
     pub fn covariate(&self, name: &str, start: Timestamp) -> Option<f64> {

@@ -1,17 +1,21 @@
 +++
 title = "Diagnostics"
-description = "Why a forecast scores as it does: CORP reliability diagrams, the MCB/DSC/UNC split of the pinball loss, Murphy diagrams, and conformal recalibration."
+description = "Why a quantile forecast scores as it does: CORP reliability diagrams, the MCB/DSC/UNC pinball loss decomposition, Murphy diagrams and conformal recalibration."
 weight = 25
 
 [extra]
 seo_title = "Reliability and Murphy diagrams for quantiles"
 +++
 
-A score says how good a forecast is, not why. Two diagnostics answer that.
+A score says how good a forecast is; reliability and Murphy diagrams say why, and recalibration
+repairs what they find.
 
-## Reliability and the score decomposition
+## Is my forecast miscalibrated or just uninformative? {#reliability-and-the-score-decomposition}
 
-`quantiles.reliability(&observed)` recalibrates each level: the isotonic regression of the
+Split the pinball loss into miscalibration (MCB), discrimination (DSC) and uncertainty (UNC) with
+`quantiles.reliability(&observed)`.
+
+It recalibrates each level: the isotonic regression of the
 outcomes' quantile on the forecast, the best nondecreasing map from forecast to outcome under
 the pinball loss (pool-adjacent-violators, equal forecasts pooled; Jordan, Mühlemann & Ziegel
 2022). Three mean scores follow, for the forecast, its recalibration and the climatology (the
@@ -60,7 +64,10 @@ CORP decomposition of the pinball loss: score = MCB − DSC + UNC
 The **reliability diagram** plots `diagram`: the forecast on the x-axis, its recalibrated value
 on the y-axis. On the diagonal the level is calibrated; below it the forecast is too high.
 
-## Murphy diagrams
+## Is one forecast better under every scoring function? {#murphy-diagrams}
+
+Compare Murphy diagrams: if one curve is nowhere above the other, it wins for every consistent
+scoring function of that quantile.
 
 Every consistent scoring function for a quantile is a mixture of elementary scores, one per
 threshold θ (Ehm, Gneiting, Jordan & Krüger 2016, *JRSSB* 78(3)). `quantiles.murphy(&observed,
@@ -81,26 +88,23 @@ assert_eq!(flat.first_violation(&sharp)?, Some(3.5));
 ```
 {% </rust> %}
 
-At 3.5 the first sharp forecast stops incurring loss. The flat forecast still incurs
-loss, so this is the first threshold where it does worse. A result of `None` means the
-first curve is nowhere above the second. It can tie the second everywhere. If both
-directions have a violation, the preferred model depends on the scoring function.
+At 3.5 the sharp forecast stops incurring loss while the flat one still does: the first threshold
+where the flat forecast is worse. `None` means the first curve is nowhere above the second (it may
+tie). If both directions have a violation, the better model depends on the scoring function.
 
-Each diagram retains one copy of the observations. Comparisons require equal quantile
-levels and identical outcomes in order. Align timestamps before construction, since
-equal values alone cannot establish time alignment. The comparison scans both curves
-once with constant extra space. The area uses the checked mean pinball loss. A range
-error in a loss or its reduction stops the calculation.
+Comparisons need equal levels and identical outcomes in order; align timestamps first, since equal
+values do not prove alignment. A floating-point range error stops the calculation.
 
-## Repairing miscalibration
+## How do I repair miscalibration? {#repairing-miscalibration}
 
-When the reliability diagram shows a level off, `forecast.recalibrated(&past, &observed)` shifts
-each level by a quantile of the model's past residuals `y − q`: conformalized quantile
-regression (Romano, Patterson & Candès 2019, *NeurIPS* 32, §4), level by level. For level τ the
-shift is the ⌈τ(n+1)⌉-th smallest of the n past residuals, so a new outcome falls at or below the
-shifted quantile with probability at least τ before rearrangement, provided past and new cases are exchangeable.
-That exact order statistic needs n ≥ τ/(1−τ) observed cases (9 for 0.9, 99 for 0.99); with fewer,
-it refuses rather than guess.
+Shift each level by a quantile of the model's past residuals `y − q` with
+`forecast.recalibrated(&past, &observed)`: conformalized quantile regression (Romano, Patterson &
+Candès 2019, *NeurIPS* 32, §4), level by level.
+
+For level τ the shift is the ⌈τ(n+1)⌉-th smallest of the n past residuals, so a new outcome falls
+at or below the shifted quantile with probability at least τ before rearrangement, provided past
+and new cases are exchangeable. That order statistic needs n ≥ τ/(1−τ) observed cases (9 for 0.9,
+99 for 0.99); with fewer, it refuses.
 
 {% <rust> %}
 ```rust
@@ -124,10 +128,10 @@ it local. Shifting levels separately can cross a row; crossed rows are sorted, w
 raises the pinball loss (Chernozhukov, Fernández-Val & Galichon 2010). Score the result on
 cases the recalibration has not seen: in-sample it looks better than it is.
 
-### When the errors drift
+### What if the errors drift? {#when-the-errors-drift}
 
-Exchangeable means the past looks like tomorrow. When a season or a market changes, it does not.
-`forecast.tracked(past_days, rate)` follows the drift: day after day, a level that covered too few
+Use `forecast.tracked(past_days, rate)`: it needs no exchangeability, which a change of season or
+market breaks, and follows the drift: day after day, a level that covered too few
 outcomes moves up and one that covered too many moves down (quantile tracking; Angelopoulos, Candès &
 Tibshirani 2023, *NeurIPS* 36, §2.1).
 

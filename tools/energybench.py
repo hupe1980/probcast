@@ -168,9 +168,10 @@ def ranking(table: pd.DataFrame) -> str:
     out = []
     for target in TARGETS:
         rows = table[table["target"] == target]
-        board = pc.Board(reference=REFERENCE)
+        # EnergyBench publishes no receipt times: each forecast counts as received at its issue.
+        board = pc.Board("metered@11:30", reference=REFERENCE)
         for r in rows.itertuples():
-            board.add(r.zone, r.model, r.day, r.q, r.y)
+            board.add(r.zone, r.model, r.day, r.q, r.y, received_at=board.issued_at(r.day))
         ranked = board.rank("wis")
         shown = [r for i, r in enumerate(ranked.rows) if i < TOP or r["model"] == REFERENCE]
         out.append(f"### {target.capitalize()}\n")

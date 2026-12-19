@@ -33,15 +33,15 @@ fn release_boundary_and_withdrawal() {
     let truth = Series::new(start, 60, &[20.; 120]).unwrap();
     let levels = Levels::new(&[0.5]).unwrap();
     let model = First(start);
-    let mut b = Board::new();
-    b.run_as_of("load", &[&model], truth, &days, &levels, cutoff, &releases).unwrap();
+    let mut b = Board::new(cutoff);
+    b.run_as_of("load", &[&model], truth, &days, &levels, &releases).unwrap();
     for (day, want) in days.iter().zip([12., 8., 20., 20.]) {
         let s = b.get("load", "first", day.date()).unwrap();
         assert_eq!(s.cases, day.len());
         assert!((s.median.unwrap().mae - want).abs() < 1e-12);
     }
-    let mut stress = Stress::new(Degradation::without_covariates());
-    stress.run_as_of("load", &[&model], truth, &days, &levels, cutoff, &releases).unwrap();
+    let mut stress = Stress::new(Degradation::without_covariates(), cutoff);
+    stress.run_as_of("load", &[&model], truth, &days, &levels, &releases).unwrap();
     assert_eq!(stress.complete().rank(Metric::Mae), b.rank(Metric::Mae));
     assert_eq!(stress.degraded().rank(Metric::Mae), b.rank(Metric::Mae));
 }
@@ -53,7 +53,7 @@ fn reject_before_insertion() {
     let r = Reading { start, published_at: start, value: 2. };
     assert!(Publications::new(vec![r, r]).is_err());
     assert!(Publications::new(vec![Reading { value: f64::INFINITY, ..r }]).is_err());
-    let mut b = Board::new();
+    let mut b = Board::new(Cutoff::Prices(11, 30));
     let truth = Series::new(start, 60, &[7.; 96]).unwrap();
     let l = Levels::deciles();
     for t in [
@@ -63,14 +63,14 @@ fn reject_before_insertion() {
         truth.end(),
     ] {
         let p = Publications::new(vec![r, Reading { start: t, published_at: Timestamp::MAX, ..r }]).unwrap();
-        assert!(b.run_as_of("s", &[&First(start)], truth, &days, &l, Cutoff::Prices(11, 30), &p).is_err());
+        assert!(b.run_as_of("s", &[&First(start)], truth, &days, &l, &p).is_err());
     }
     let p = Publications::new(vec![r]).unwrap();
     let mixed = [days[0].clone(), Day::new(days[1].date(), TimeZone::UTC, 30).unwrap()];
-    assert!(b.run_as_of("s", &[&First(start)], truth, &mixed, &l, Cutoff::Prices(11, 30), &p).is_err());
+    assert!(b.run_as_of("s", &[&First(start)], truth, &mixed, &l, &p).is_err());
     let mut reversed = days.clone();
     reversed.reverse();
-    assert!(b.run_as_of("s", &[&First(start)], truth, &reversed, &l, Cutoff::Prices(11, 30), &p).is_err());
+    assert!(b.run_as_of("s", &[&First(start)], truth, &reversed, &l, &p).is_err());
     assert_eq!(b.rank(Metric::Mae).unwrap().rows.len(), 0);
 }
 
@@ -91,8 +91,8 @@ fn early_publication_respects_physical_cutoff() {
         (Cutoff::Metered(11, 30), t, 10.),
         (Cutoff::Prices(11, 30), d.start(), 10.),
     ] {
-        let mut b = Board::new();
-        b.run_as_of("s", &[&First(probe)], truth, std::slice::from_ref(&d), &l, cut, &p).unwrap();
+        let mut b = Board::new(cut);
+        b.run_as_of("s", &[&First(probe)], truth, std::slice::from_ref(&d), &l, &p).unwrap();
         assert!((b.get("s", "first", d.date()).unwrap().median.unwrap().mae - expected).abs() < 1e-12);
     }
 }
@@ -115,8 +115,8 @@ fn masked_replay_matches_individual_snapshots() {
     let mask = Degradation::missing(0.25).unwrap();
     for i in [0, 1, 25, 26, 27, 45, 57] {
         let t = start + SignedDuration::from_hours(i);
-        let mut s = Stress::new(mask);
-        s.run_as_of("load", &[&First(t)], truth, &days, &levels, cut, &p).unwrap();
+        let mut s = Stress::new(mask, cut);
+        s.run_as_of("load", &[&First(t)], truth, &days, &levels, &p).unwrap();
         for day in &days {
             let mut view = [1.; 121];
             if day.date() != days[0].date() {
@@ -154,9 +154,8 @@ fn receipt_order() {
     for _ in 0..log.len() {
         log.rotate_left(1);
         let stream = Publications::from_receipts(log.clone()).unwrap();
-        let mut b = Board::new();
-        b.run_as_of("load", &[&First(start)], truth, &days, &Levels::new(&[0.5]).unwrap(), cutoff, &stream)
-            .unwrap();
+        let mut b = Board::new(cutoff);
+        b.run_as_of("load", &[&First(start)], truth, &days, &Levels::new(&[0.5]).unwrap(), &stream).unwrap();
         for (i, d) in days.iter().enumerate() {
             let expected = log
                 .iter()

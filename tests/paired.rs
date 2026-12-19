@@ -1,5 +1,5 @@
 //! Paired differences in physical units and coverage on common dates.
-use probcast::{Board, Day, Error, Levels, Metric, Quantiles, jiff::civil::date};
+use probcast::{Board, Cutoff, Day, Error, Levels, Metric, Quantiles, jiff::civil::date};
 
 fn add(board: &mut Board, series: &str, model: &str, i: i8, value: f64, cases: usize) {
     let day = Day::berlin(date(2026, 10, i)).unwrap();
@@ -10,12 +10,12 @@ fn add(board: &mut Board, series: &str, model: &str, i: i8, value: f64, cases: u
         vec![[value - 1., value, value + 1.]; day.len()],
     )
     .unwrap();
-    board.add(series, model, &day, &q, &y).unwrap();
+    board.add(series, model, &day, probcast::jiff::Timestamp::MIN, &q, &y).unwrap();
 }
 
 #[test]
 fn staggered_and_perfect() {
-    let mut b = Board::new().with_reference("open");
+    let mut b = Board::new(Cutoff::Metered(11, 30)).with_reference("open");
     add(&mut b, "a", "mine", 23, 90., 96);
     for (i, n, x) in [(24, 96, 1.), (25, 100, 3.)] {
         add(&mut b, "a", "mine", i, x, n);
@@ -37,7 +37,7 @@ fn staggered_and_perfect() {
 
 #[test]
 fn pooled_rmse_and_partial_days() {
-    let mut b = Board::new().with_reference("open");
+    let mut b = Board::new(Cutoff::Metered(11, 30)).with_reference("open");
     for (i, n, x) in [(1, 96, 1.), (2, 32, 3.)] {
         add(&mut b, "a", "mine", i, x, n);
         add(&mut b, "a", "open", i, 4., n);
@@ -55,7 +55,7 @@ fn pooled_rmse_and_partial_days() {
 
 #[test]
 fn checked_pairs() {
-    let mut b = Board::new().with_reference("open");
+    let mut b = Board::new(Cutoff::Metered(11, 30)).with_reference("open");
     add(&mut b, "a", "mine", 1, 2., 96);
     assert!(b.paired("b", "mine", Metric::Wis).is_err());
     assert!(b.paired("a", "unknown", Metric::Wis).is_err());
@@ -70,7 +70,7 @@ fn checked_pairs() {
 
 #[test]
 fn one_day_is_only_a_point() {
-    let mut b = Board::new().with_reference("r");
+    let mut b = Board::new(Cutoff::Metered(11, 30)).with_reference("r");
     add(&mut b, "a", "mine", 1, 2., 96);
     add(&mut b, "a", "r", 1, 4., 96);
     let r = b.rank(Metric::Mae).unwrap();
@@ -81,7 +81,7 @@ fn one_day_is_only_a_point() {
 
 #[test]
 fn shared_large_loss_preserves_small_difference() {
-    let mut b = Board::new().with_reference("open");
+    let mut b = Board::new(Cutoff::Metered(11, 30)).with_reference("open");
     for (i, x, y) in [(1, 1e16, 1e16), (2, 1., 0.)] {
         add(&mut b, "a", "mine", i, x, 96);
         add(&mut b, "a", "open", i, y, 96);
@@ -94,7 +94,7 @@ fn shared_large_loss_preserves_small_difference() {
 
 #[test]
 fn constant_gap_has_no_studentized_test() {
-    let mut b = Board::new().with_reference("open");
+    let mut b = Board::new(Cutoff::Metered(11, 30)).with_reference("open");
     for i in 1..=5 {
         let v = f64::from(i);
         add(&mut b, "a", "mine", i, v, 96);

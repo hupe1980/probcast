@@ -49,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             time(|| paths.energy_score(&[0.; 96]).unwrap() + paths.variogram_score(&[0.; 96], 0.5).unwrap());
         }
         "dense" | "sparse" => {
-            let mut board = Board::new();
+            let mut board = Board::new(Cutoff::Metered(11, 30));
             for (i, d) in
                 Day::range(date(2025, 1, 1), date(2025, 12, 31), &TimeZone::UTC, 60)?.iter().enumerate()
             {
@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Levels::new(&[0.5])?,
                         vec![1. + f64::from(j) + f64::from(d.date().day()); 24],
                     )?;
-                    board.add("s", &model, d, &q, &[0.; 24])?;
+                    board.add("s", &model, d, probcast::jiff::Timestamp::MIN, &q, &[0.; 24])?;
                 }
             }
             time(|| board.rank(Metric::Wis).unwrap().rows.iter().map(|r| r.relative.unwrap().value).sum());
@@ -77,14 +77,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cutoff = Cutoff::Prices(11, 30);
             if job == "board" {
                 time(|| {
-                    let mut b = Board::new();
-                    b.run("s", &models, history, &days, &levels, cutoff).unwrap();
+                    let mut b = Board::new(cutoff);
+                    b.run("s", &models, history, &days, &levels).unwrap();
                     black_box(&b).get("s", "naive-week", days[0].date()).unwrap().wis.unwrap().score
                 });
             } else {
                 time(|| {
-                    let mut s = Stress::new(Degradation::missing(0.1).unwrap());
-                    s.run("s", &models, history, &days, &levels, cutoff).unwrap();
+                    let mut s = Stress::new(Degradation::missing(0.1).unwrap(), cutoff);
+                    s.run("s", &models, history, &days, &levels).unwrap();
                     s.report(Metric::Wis).unwrap().rows.iter().filter_map(|r| r.change.map(|e| e.value)).sum()
                 });
             }

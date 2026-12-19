@@ -227,8 +227,8 @@ impl fmt::Display for Degradation {
 /// let history = Series::new(start, 15, &prices)?;
 ///
 /// let models: [&dyn Forecaster; 2] = [&Baseline::NaiveDay, &Baseline::NaiveWeek];
-/// let mut stress = Stress::new("late:24h".parse()?);
-/// stress.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::Prices(11, 30))?;
+/// let mut stress = Stress::new("late:24h".parse()?, Cutoff::Prices(11, 30));
+/// stress.run("DE-LU price", &models, history, &days, &Levels::deciles())?;
 /// let report = stress.report(Metric::Wis)?;
 /// println!("{report}");
 /// let naive_day = report.row("naive-day").unwrap();
@@ -244,10 +244,11 @@ pub struct Stress {
 }
 
 impl Stress {
-    /// An empty stress test of `degradation`; both boards' reference is `naive-week`.
+    /// An empty stress test of `degradation` behind the gate `cutoff`. Each model is compared
+    /// with itself; the boards choose their reference as [`Board::new`] does.
     #[must_use]
-    pub fn new(degradation: Degradation) -> Self {
-        Self { degradation, complete: Board::new(), degraded: Board::new() }
+    pub fn new(degradation: Degradation, cutoff: Cutoff) -> Self {
+        Self { degradation, complete: Board::new(cutoff), degraded: Board::new(cutoff) }
     }
 
     /// The same test with another reference model on both boards.
@@ -266,7 +267,7 @@ impl Stress {
         self.degradation
     }
 
-    /// As [`Board::run`], each day twice: with the task as `cutoff` makes it, and degraded. Both
+    /// As [`Board::run`], each day twice: with the task as the gate makes it, and degraded. Both
     /// are scored against the complete history.
     ///
     /// # Errors
@@ -278,8 +279,8 @@ impl Stress {
         history: Series<'_>,
         days: &[Day],
         levels: &Levels,
-        cutoff: Cutoff,
     ) -> Result<()> {
+        let cutoff = self.complete.cutoff();
         // Missing hours depend on the hour alone: degrade the whole history once and cut it per day,
         // which gives each day the same task as degrading it after the cut.
         let mut buffer = Vec::new();
@@ -309,7 +310,6 @@ impl Stress {
     ///
     /// # Errors
     /// As [`Self::run`]. Rejects off-grid publications and non-increasing issue times.
-    #[expect(clippy::too_many_arguments, reason = "matches run plus the observation stream")]
     pub fn run_as_of(
         &mut self,
         series: &str,
@@ -317,9 +317,9 @@ impl Stress {
         truth: Series<'_>,
         days: &[Day],
         levels: &Levels,
-        cutoff: Cutoff,
         publications: &crate::Publications,
     ) -> Result<()> {
+        let cutoff = self.complete.cutoff();
         let mut buffer = Vec::new();
         if matches!(self.degradation.0, Kind::Missing(_)) {
             buffer.resize(truth.len(), f64::NAN);
@@ -392,7 +392,7 @@ impl Stress {
                         ..=(series.clone(), row.model.clone(), jiff::civil::Date::MAX),
                 ) {
                     if let Some(degraded) = self.degraded.entries().get(key) {
-                        if metric.is_peak() && full.peaks.is_none() {
+                        if metric.needs_complete_day() && metric.total(full, 1).is_none() {
                             continue;
                         }
                         c.push(full);

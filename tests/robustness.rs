@@ -56,7 +56,7 @@ fn random_forecasts_and_observations_never_panic() {
         Levels::new(&[0.01, 0.1, 0.5, 0.9, 0.99]).unwrap(),
         Levels::new(&[0.2, 0.3]).unwrap(),
     ];
-    let mut board = Board::new();
+    let mut board = Board::new(Cutoff::Metered(11, 30));
     for i in 0..100_000_u32 {
         let levels = level_sets[rng.below(4)].clone();
         let n = rng.below(6) * levels.len() + rng.below(2);
@@ -83,6 +83,7 @@ fn random_forecasts_and_observations_never_panic() {
                         &q.levels().to_string(),
                         ["naive-week", "a", "b"][rng.below(3)],
                         &day,
+                        probcast::jiff::Timestamp::MIN,
                         &forecast,
                         &y,
                     );
@@ -180,8 +181,8 @@ fn hostile_degradations_never_panic() {
         let Ok(history) = Series::new(starts[round % 3], [15, 60, 1][round % 3], &values) else { continue };
         for degradation in degradations {
             let models: [&dyn Forecaster; 2] = [&Baseline::NaiveWeek, &Baseline::Climatology];
-            let mut stress = Stress::new(degradation);
-            let _ = stress.run("s", &models, history, &days, &Levels::deciles(), Cutoff::Metered(11, 30));
+            let mut stress = Stress::new(degradation, Cutoff::Metered(11, 30));
+            let _ = stress.run("s", &models, history, &days, &Levels::deciles());
             for metric in [Metric::Mae, Metric::Wis] {
                 let _ = stress.report(metric).map(|r| r.to_string());
             }

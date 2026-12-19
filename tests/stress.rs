@@ -88,8 +88,8 @@ fn a_model_the_degradation_does_not_touch_keeps_ratio_one_exactly() {
     let v = values(96 * (35 + 60));
     let history = Series::new(start(&days), 15, &v).unwrap();
     let models: [&dyn Forecaster; 3] = [&LastWeek, &Baseline::NaiveDay, &Baseline::NaiveWeek];
-    let mut stress = Stress::new(Degradation::late(24));
-    stress.run("load", &models, history, &days, &Levels::deciles(), Cutoff::Prices(11, 30)).unwrap();
+    let mut stress = Stress::new(Degradation::late(24), Cutoff::Prices(11, 30));
+    stress.run("load", &models, history, &days, &Levels::deciles()).unwrap();
     let report = stress.report(Metric::Wis).unwrap();
     println!("{report}");
 
@@ -132,10 +132,10 @@ fn both_boards_equal_plain_board_runs() {
     let models: [&dyn Forecaster; 2] = [&Baseline::NaiveWeek, &Baseline::Climatology];
     let levels = Levels::deciles();
     let cutoff = Cutoff::Metered(10, 0);
-    let mut stress = Stress::new(Degradation::without_covariates());
-    stress.run("load", &models, history, &days, &levels, cutoff).unwrap();
-    let mut board = Board::new();
-    board.run("load", &models, history, &days, &levels, cutoff).unwrap();
+    let mut stress = Stress::new(Degradation::without_covariates(), cutoff);
+    stress.run("load", &models, history, &days, &levels).unwrap();
+    let mut board = Board::new(cutoff);
+    board.run("load", &models, history, &days, &levels).unwrap();
     let plain = board.rank(Metric::Pinball).unwrap();
     assert_eq!(stress.complete().rank(Metric::Pinball).unwrap(), plain);
     // Baselines use no covariates: the degraded board is the same board.
@@ -151,13 +151,14 @@ fn a_model_without_its_weather_widens_and_the_report_says_so() {
     let days = days();
     let v = values(96 * (35 + 60));
     let history = Series::new(start(&days), 15, &v).unwrap();
-    let mut stress = Stress::new("no-covariates".parse().unwrap()).with_reference("weather");
-    stress.run("load", &[&Weather], history, &days, &Levels::deciles(), Cutoff::Metered(11, 30)).unwrap();
+    let mut stress =
+        Stress::new("no-covariates".parse().unwrap(), Cutoff::Metered(11, 30)).with_reference("weather");
+    stress.run("load", &[&Weather], history, &days, &Levels::deciles()).unwrap();
     let row = stress.report(Metric::Wis).unwrap().rows[0].clone();
     assert!((row.width.unwrap() - 3.0).abs() < 1e-9, "{row:?}");
     // Its band was too narrow for last week's misses: the wider one scores differently, here better.
     assert!((row.change.unwrap().value - 1.0).abs() > 0.01, "{row:?}");
-    assert_eq!(stress.complete().reference(), "weather");
+    assert_eq!(stress.complete().reference(), Some("weather"));
 }
 
 #[test]
@@ -198,8 +199,8 @@ fn missing_hours_are_whole_hours_the_same_on_every_day_and_near_the_share() {
 
     // A stress run gives each model the same gaps as applying it to each task.
     let counter = Counter { seen: Cell::new((0, 0)) };
-    let mut stress = Stress::new(degradation);
-    stress.run("load", &[&counter], history, &days, &levels, Cutoff::Metered(11, 30)).unwrap();
+    let mut stress = Stress::new(degradation, Cutoff::Metered(11, 30));
+    stress.run("load", &[&counter], history, &days, &levels).unwrap();
     let (gaps, all) = counter.seen.get();
     let mut expected = 0;
     for day in &days {
@@ -268,17 +269,8 @@ fn names_cannot_rewrite_the_printed_report() {
     let days = days();
     let v = values(96 * (35 + 60));
     let history = Series::new(start(&days), 15, &v).unwrap();
-    let mut stress = Stress::new(Degradation::late(48));
-    stress
-        .run(
-            "s\u{7}",
-            &[&Evil, &Baseline::NaiveDay],
-            history,
-            &days,
-            &Levels::deciles(),
-            Cutoff::Prices(11, 30),
-        )
-        .unwrap();
+    let mut stress = Stress::new(Degradation::late(48), Cutoff::Prices(11, 30));
+    stress.run("s\u{7}", &[&Evil, &Baseline::NaiveDay], history, &days, &Levels::deciles()).unwrap();
     let table = stress.report(Metric::Mae).unwrap().to_string();
     assert!(!table.contains('\u{1b}') && !table.contains('\u{7}'), "{table}");
     assert!(table.contains("evil\\u{1b}[2K\\nfake 0.1"), "{table}");
@@ -289,8 +281,8 @@ fn paired_blocks_across_clock_change() {
     let days = days();
     let y = values(96 * 96);
     let history = Series::new(start(&days), 15, &y).unwrap();
-    let mut s = Stress::new(Degradation::late(24));
-    s.run("s", &[&LastWeek], history, &days, &Levels::deciles(), Cutoff::Prices(11, 30)).unwrap();
+    let mut s = Stress::new(Degradation::late(24), Cutoff::Prices(11, 30));
+    s.run("s", &[&LastWeek], history, &days, &Levels::deciles()).unwrap();
     let row = s.report(Metric::Wis).unwrap().rows.remove(0);
     for block in [1, 2, 7] {
         let r = s.relative_intervals(Metric::Wis, block).unwrap();

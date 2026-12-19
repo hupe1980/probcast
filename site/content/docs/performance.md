@@ -1,17 +1,19 @@
 +++
 title = "Performance"
-description = "Measure scoring, comparison and Python conversion costs on your own hardware."
+description = "Benchmark probcast on your hardware: time and memory for scoring, rankings, stress tests, paths and Python conversion, and compare two builds for regressions."
 weight = 60
 
 [extra]
 seo_title = "Benchmark forecast scoring in Rust and Python"
 +++
 
-## What does a comparison cost?
+## How do I measure what a comparison costs? {#what-does-a-comparison-cost}
 
-Run from the repository root with Rust, just and uv installed. Build the Python extension
-for each revision with `just py`. To check all workloads once without timing gates, run
-`python/.venv/bin/python tools/bench.py --smoke`.
+Run `just bench` from the repository root with Rust, just and uv installed; it writes one JSON
+record per workload.
+
+Build the Python extension for each revision with `just py`. To run every workload once without
+timing, use `python/.venv/bin/python tools/bench.py --smoke`.
 
 ```bash
 just bench > run.jsonl
@@ -25,16 +27,15 @@ just bench > run.jsonl
 | paths | Energy and variogram scores for 200 paths of 96 steps |
 | convert, python | NumPy normalization alone and the full scoring call on contiguous doubles, float32 and strided input |
 
-Each workload runs in its own process. Records contain the output check, batch size, five
-warmups, 30 measured samples in nanoseconds per call, median and nearest-rank p95.
-Peak resident memory includes setup and the interpreter for Python. It is measured in bytes
-on Linux and macOS and unavailable on other platforms. Check build flags and dirty state.
-Keep reports local.
+Each workload runs in its own process. A record holds the output check, batch size, five warmups,
+30 samples in nanoseconds per call, the median and the nearest-rank p95. Peak resident memory, in
+bytes on Linux and macOS, includes setup and, for Python, the interpreter. Records name build
+flags and dirty state; keep reports local.
 
-## Compare changes
+## How do I check a change for regressions? {#compare-changes}
 
-Use the same idle machine, power mode, build flags and toolchains. Run A, B, B, A.
-Save all four reports separately, then combine the two for each build.
+Run A, B, B, A on the same idle machine, power mode, build flags and toolchains, then combine the
+two reports of each build.
 
 ```bash
 cat a1.jsonl a2.jsonl > base.jsonl
@@ -42,7 +43,6 @@ cat b1.jsonl b2.jsonl > head.jsonl
 just bench-compare base.jsonl head.jsonl
 ```
 
-Investigate output mismatches first. A median slowdown over 10% or memory growth over 15%
-in both pairs triggers review. Different environments and median absolute deviations
-over 5% of the median make the comparison inconclusive. These are review thresholds.
-CI checks results without relying on runner speed.
+Investigate output mismatches first. A median slowdown over 10 % or memory growth over 15 % in both
+pairs calls for review; different environments, or a median absolute deviation over 5 % of the
+median, make the comparison inconclusive. CI checks results, not runner speed.

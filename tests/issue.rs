@@ -79,10 +79,8 @@ fn the_latest_version_issued_in_time_counts_alone_and_in_an_ensemble() {
     let task = Cutoff::Prices(18, 0).task(series, &day, &levels).unwrap();
     assert_eq!(a.forecast(&task).unwrap(), flat(&day, 1e9));
 
-    let mut board = Board::new();
-    board
-        .run("s", &[&a, &both], series, std::slice::from_ref(&day), &levels, Cutoff::Prices(11, 30))
-        .unwrap();
+    let mut board = Board::new(Cutoff::Prices(11, 30));
+    board.run("s", &[&a, &both], series, std::slice::from_ref(&day), &levels).unwrap();
     assert_eq!(board.failures(), []);
     assert!(board.get("s", "ensemble", day.date()).unwrap().median.unwrap().mae < 100.0);
 }
@@ -95,8 +93,8 @@ fn a_day_without_a_version_in_time_is_a_failure_with_its_reason() {
     let mut late = Archive::new("late");
     late.add(&day, at(&day, 18), flat(&day, 1.0)).unwrap();
     let days = [day.previous().unwrap(), day.clone()];
-    let mut board = Board::new();
-    board.run("s", &[&late], series, &days, &Levels::deciles(), Cutoff::Prices(11, 30)).unwrap();
+    let mut board = Board::new(Cutoff::Prices(11, 30));
+    board.run("s", &[&late], series, &days, &Levels::deciles()).unwrap();
     let reasons: Vec<String> = board.failures().iter().map(|f| f.error.to_string()).collect();
     assert_eq!(
         reasons,

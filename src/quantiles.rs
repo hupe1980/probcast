@@ -113,6 +113,21 @@ impl Quantiles {
         Some(self.column_at(self.levels.position(level)?))
     }
 
+    /// How many quantile values lie outside `[low, high]`: physically impossible values, such as a
+    /// negative quantile of solar power. A board with bounds reports their share per model
+    /// ([`Board::with_bounds`](crate::Board::with_bounds)).
+    ///
+    /// ```
+    /// use probcast::{Levels, Quantiles};
+    /// let pv = Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?, [[-0.4, 0.0, 0.3], [-0.1, 1.0, 2.0]])?;
+    /// assert_eq!(pv.outside(0.0, f64::INFINITY), 2);
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    #[must_use]
+    pub fn outside(&self, low: f64, high: f64) -> usize {
+        self.values.iter().filter(|&&v| v < low || v > high).count()
+    }
+
     /// The `j`-th level's quantile in each row.
     pub(crate) fn column_at(&self, j: usize) -> Vec<f64> {
         self.rows().map(|r| r[j]).collect()

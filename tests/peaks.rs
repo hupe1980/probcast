@@ -11,7 +11,7 @@ fn curve(values: &[f64]) -> Quantiles {
 
 #[test]
 fn displaced_peaks() {
-    let mut b = Board::new().with_reference("open");
+    let mut b = Board::new(Cutoff::Metered(11, 30)).with_reference("open");
     for i in [24, 25] {
         let d = Day::berlin(date(2026, 10, i)).unwrap();
         let mut y = vec![-10.; d.len()];
@@ -23,8 +23,8 @@ fn displaced_peaks() {
         q[8] = -6.;
         let mut r = vec![-10.; d.len()];
         r[16] = 2.;
-        b.add("s", "mine", &d, &curve(&q), &y).unwrap();
-        b.add("s", "open", &d, &curve(&r), &y).unwrap();
+        b.add("s", "mine", &d, probcast::jiff::Timestamp::MIN, &curve(&q), &y).unwrap();
+        b.add("s", "open", &d, probcast::jiff::Timestamp::MIN, &curve(&r), &y).unwrap();
     }
     for (metric, mean) in
         [(Metric::PeakMagnitude, 2.), (Metric::PeakAtObserved, 4.), (Metric::PeakTiming, 60.)]
@@ -48,7 +48,7 @@ fn displaced_peaks() {
 
 #[test]
 fn incomplete_and_perfect() {
-    let mut b = Board::new().with_reference("open");
+    let mut b = Board::new(Cutoff::Metered(11, 30)).with_reference("open");
     for i in 1..=2 {
         let day = Day::berlin(date(2026, 1, i)).unwrap();
         let mut y = [1.; 96];
@@ -57,7 +57,7 @@ fn incomplete_and_perfect() {
             y[1] = 3.;
         }
         for (m, v) in [("open", 1.), ("mine", 0.)] {
-            b.add("feeder\n\x1b", m, &day, &curve(&[v; 96]), &y).unwrap();
+            b.add("feeder\n\x1b", m, &day, probcast::jiff::Timestamp::MIN, &curve(&[v; 96]), &y).unwrap();
         }
     }
     let rank = b.rank(Metric::PeakMagnitude).unwrap();
@@ -108,12 +108,14 @@ fn calendar_bounds() {
 #[test]
 fn interval_denominators_and_missing_medians() {
     let day = Day::berlin(date(2026, 3, 29)).unwrap();
-    let mut board = Board::new();
+    let mut board = Board::new(Cutoff::Metered(11, 30));
     let narrow =
         Quantiles::from_rows(Levels::new(&[0.1, 0.4, 0.6, 0.9]).unwrap(), [[-1., 0., 1., 2.]; 92]).unwrap();
     for model in ["mine", "naive-week"] {
-        board.add("first", model, &day, &narrow, &[0.; 92]).unwrap();
-        board.add("second", model, &day, &curve(&[0.; 92]), &[2.; 92]).unwrap();
+        board.add("first", model, &day, probcast::jiff::Timestamp::MIN, &narrow, &[0.; 92]).unwrap();
+        board
+            .add("second", model, &day, probcast::jiff::Timestamp::MIN, &curve(&[0.; 92]), &[2.; 92])
+            .unwrap();
     }
     let ranking = board.rank(Metric::PeakTiming).unwrap();
     let row = ranking.row("mine").unwrap();
@@ -127,11 +129,15 @@ fn interval_denominators_and_missing_medians() {
 
 #[test]
 fn one_perfect_day_affects_draws_only() {
-    let mut board = Board::new();
+    let mut board = Board::new(Cutoff::Metered(11, 30));
     for (i, error) in [(1, 0.), (2, 4.)] {
         let day = Day::berlin(date(2026, 5, i)).unwrap();
-        board.add("load", "mine", &day, &curve(&[1.; 96]), &[0.; 96]).unwrap();
-        board.add("load", "naive-week", &day, &curve(&[error; 96]), &[0.; 96]).unwrap();
+        board
+            .add("load", "mine", &day, probcast::jiff::Timestamp::MIN, &curve(&[1.; 96]), &[0.; 96])
+            .unwrap();
+        board
+            .add("load", "naive-week", &day, probcast::jiff::Timestamp::MIN, &curve(&[error; 96]), &[0.; 96])
+            .unwrap();
     }
     let r = board.rank(Metric::PeakMagnitude).unwrap();
     let e = r.row("mine").unwrap().relative.unwrap();

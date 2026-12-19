@@ -5,19 +5,26 @@ build-backend = "maturin"
 [project]
 name = "probcast"
 dynamic = ["version"]
-description = "Score, calibrate and backtest probabilistic energy forecasts with NumPy and Rust. Compare WIS, coverage and peak load alarms."
+description = "Evaluate probabilistic energy forecasts for load, PV, wind and prices: quantile and path scoring (CRPS, WIS), calibration and backtesting, with a Rust core."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
 authors = [{ name = "hupe1980" }]
-keywords = ["forecasting", "energy", "probabilistic", "quantile", "time-series", "scoring", "backtesting", "calibration", "peak load", "load forecasting"]
-dependencies = ["numpy>=1.26"]
+keywords = ["forecasting", "energy", "probabilistic", "quantile", "time-series", "crps", "wis", "scoring-rules", "backtesting", "calibration", "load-forecasting", "solar", "wind"]
+dependencies = ["numpy>=1.26", "narwhals>=2.31,<3"]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Mathematics",
     "Typing :: Typed",
 ]
 
@@ -26,6 +33,9 @@ Homepage = "https://hupe1980.github.io/probcast/"
 Documentation = "https://hupe1980.github.io/probcast/docs/python/"
 Source = "https://github.com/hupe1980/probcast"
 Changelog = "https://github.com/hupe1980/probcast/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+test = ["pytest", "polars", "pandas", "pyarrow", "duckdb"]
 
 [tool.maturin]
 python-source = "src"

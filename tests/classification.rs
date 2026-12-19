@@ -84,15 +84,15 @@ fn cancellation_and_overflow() {
 #[test]
 fn board_spans_midnight_and_dst() {
     let metric = PeakClassification::new(60, 0.4).unwrap().with_tails(0.05, 0.95).unwrap();
-    let mut b = Board::new().with_peak_classification(metric);
+    let mut b = Board::new(Cutoff::Metered(11, 30)).with_peak_classification(metric).unwrap();
     let levels = Levels::new(&[0.05, 0.5, 0.95]).unwrap();
     for i in [29, 28] {
         let d = Day::berlin(date(2026, 3, i)).unwrap();
         let q = Quantiles::from_rows(levels.clone(), vec![[-5., 0., 10.]; d.len()]).unwrap();
         let y = vec![if i == 28 { 10. } else { -10. }; d.len()];
-        b.add("a", "model", &d, &q, &y).unwrap();
+        b.add("a", "model", &d, probcast::jiff::Timestamp::MIN, &q, &y).unwrap();
         if i == 29 {
-            b.add("a", "incomplete", &d, &q, &y).unwrap();
+            b.add("a", "incomplete", &d, probcast::jiff::Timestamp::MIN, &q, &y).unwrap();
         }
     }
     let report = b.peak_classification("a", "model").unwrap();
@@ -108,21 +108,23 @@ fn missing_evidence_preserves_rankings() {
     let d = Day::berlin(date(2026, 1, 1)).unwrap();
     let metric = PeakClassification::new(60, 0.4).unwrap();
     let q = Quantiles::from_rows(Levels::deciles(), [[1.; 9]; 96]).unwrap();
-    let mut b = Board::new().with_peak_classification(metric.with_tails(0.05, 0.95).unwrap());
-    b.add("a", "naive-week", &d, &q, &[2.; 96]).unwrap();
+    let mut b = Board::new(Cutoff::Metered(11, 30))
+        .with_peak_classification(metric.with_tails(0.05, 0.95).unwrap())
+        .unwrap();
+    b.add("a", "naive-week", &d, probcast::jiff::Timestamp::MIN, &q, &[2.; 96]).unwrap();
     assert!(b.rank(Metric::Wis).is_ok());
     assert_eq!(b.median_peak_classification("a", "naive-week").unwrap().consumer.tp, 93);
     assert!(b.peak_classification("a", "naive-week").unwrap_err().to_string().contains("0.95"));
-    let mut b = Board::new();
+    let mut b = Board::new(Cutoff::Metered(11, 30));
     assert!(b.peak_classification("a", "model").is_err());
-    b = b.with_peak_classification(metric);
+    b = b.with_peak_classification(metric).unwrap();
     let mut y = [2.; 96];
     y[10] = f64::NAN;
-    b.add("a", "model", &d, &q, &y).unwrap();
+    b.add("a", "model", &d, probcast::jiff::Timestamp::MIN, &q, &y).unwrap();
     let report = b.peak_classification("a", "model").unwrap();
     assert_eq!((report.windows, report.skipped_windows), (89, 4));
     for day in [d.clone(), d.next().unwrap().next().unwrap()] {
-        b.add("b", "model", &day, &q, &[1.; 96]).unwrap();
+        b.add("b", "model", &day, probcast::jiff::Timestamp::MIN, &q, &[1.; 96]).unwrap();
     }
     assert!(b.peak_classification("b", "model").unwrap_err().to_string().contains("missing day"));
 }
@@ -133,8 +135,10 @@ fn board_run_keeps_selected_columns() {
     let y = vec![1.; 96 * 60];
     let start = Day::berlin(date(2026, 1, 5)).unwrap().start();
     let history = Series::new(start, 15, &y).unwrap();
-    let mut b = Board::new().with_peak_classification(PeakClassification::new(60, 0.4).unwrap());
-    b.run("s", &[&Baseline::NaiveWeek], history, &[d], &Levels::deciles(), Cutoff::Metered(10, 0)).unwrap();
+    let mut b = Board::new(Cutoff::Metered(10, 0))
+        .with_peak_classification(PeakClassification::new(60, 0.4).unwrap())
+        .unwrap();
+    b.run("s", &[&Baseline::NaiveWeek], history, &[d], &Levels::deciles()).unwrap();
     assert_eq!(b.peak_classification("s", "naive-week").unwrap().consumer.tp, 93);
 }
 
@@ -191,7 +195,7 @@ fn gaps_exclude_whole_windows_without_bridging() {
 #[test]
 fn midnight_gap_excludes_the_same_median_and_tail_windows() {
     let metric = PeakClassification::new(60, 0.4).unwrap().with_tails(0.1, 0.9).unwrap();
-    let mut board = Board::new().with_peak_classification(metric);
+    let mut board = Board::new(Cutoff::Metered(11, 30)).with_peak_classification(metric).unwrap();
     for date in [date(2026, 3, 28), date(2026, 3, 29)] {
         let day = Day::berlin(date).unwrap();
         let mut y = vec![10.; day.len()];
@@ -201,7 +205,7 @@ fn midnight_gap_excludes_the_same_median_and_tail_windows() {
         let q =
             Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9]).unwrap(), vec![[-10., 0., 10.]; day.len()])
                 .unwrap();
-        board.add("a", "m", &day, &q, &y).unwrap();
+        board.add("a", "m", &day, probcast::jiff::Timestamp::MIN, &q, &y).unwrap();
     }
     let tails = board.peak_classification("a", "m").unwrap();
     let median = board.median_peak_classification("a", "m").unwrap();

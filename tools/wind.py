@@ -106,7 +106,7 @@ def replay(rows):
     )
     runs = []
     for policy, stream in [("latest", None), ("published", versions), ("simulated +60 min", delayed)]:
-        board = pc.Board()
+        board = pc.Board("metered@11:30", reference="naive-week")
         board.run(
             "wind",
             observed,
@@ -114,7 +114,6 @@ def replay(rows):
             start=START,
             step_minutes=30,
             tz=LONDON.key,
-            cutoff="metered@11:30",
             first=first,
             last=last,
         )
@@ -145,7 +144,7 @@ def replay(rows):
     issue = datetime(2025, 3, 4, 11, 45, tzinfo=UTC)
     revised = datetime(2025, 3, 4, 10, 30, tzinfo=UTC)
     current = snapshot(rows, issue)
-    probe = pc.Board()
+    probe = pc.Board("metered@11:45", reference="naive-week")
     probe.run(
         "wind",
         observed,
@@ -153,7 +152,6 @@ def replay(rows):
         start=START,
         step_minutes=30,
         tz=LONDON.key,
-        cutoff="metered@11:45",
         first=day,
         last=day,
     )

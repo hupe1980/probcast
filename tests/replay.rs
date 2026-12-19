@@ -78,28 +78,12 @@ fn historical_receipts_are_replayed_and_not_replaced_with_revisions() -> Result<
     let model = Probe::default();
     let wrapper = Conformal::new(&model, 1)?;
     let levels = Levels::new(&[0.5])?;
-    let mut board = Board::new();
-    board.run_as_of(
-        "load",
-        &[&wrapper],
-        truth,
-        std::slice::from_ref(&day),
-        &levels,
-        cutoff,
-        &publications,
-    )?;
+    let mut board = Board::new(cutoff);
+    board.run_as_of("load", &[&wrapper], truth, std::slice::from_ref(&day), &levels, &publications)?;
     let error = board.get("load", wrapper.name(), day.date()).unwrap().median.as_ref().unwrap().mae;
     assert!(error.abs() < f64::EPSILON);
-    let mut stress = Stress::new(Degradation::late(1));
-    stress.run_as_of(
-        "load",
-        &[&wrapper],
-        truth,
-        std::slice::from_ref(&day),
-        &levels,
-        cutoff,
-        &publications,
-    )?;
+    let mut stress = Stress::new(Degradation::late(1), cutoff);
+    stress.run_as_of("load", &[&wrapper], truth, std::slice::from_ref(&day), &levels, &publications)?;
     assert_eq!(
         board.get("load", wrapper.name(), day.date()),
         stress.degraded().get("load", wrapper.name(), day.date())
@@ -128,8 +112,8 @@ fn weather_obeys_each_issue_and_stress() -> Result<()> {
     let model = Probe::default();
     let wrapper = Conformal::new(&model, 1)?;
     let bound = weather.bind(&wrapper);
-    let mut stress = Stress::new(Degradation::without_covariates());
-    stress.run("load", &[&bound], truth, &[target], &Levels::deciles(), cutoff)?;
+    let mut stress = Stress::new(Degradation::without_covariates(), cutoff);
+    stress.run("load", &[&bound], truth, &[target], &Levels::deciles())?;
     let seen = model.seen.take();
     assert_eq!(seen, [(then, then, Some(2.)), (now, now, Some(8.)), (then, then, None), (now, now, None)]);
     Ok(())

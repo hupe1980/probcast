@@ -5,9 +5,13 @@ import pytest
 
 import probcast as pc
 
+import datetime as _dtm
+
+EARLY = _dtm.datetime(2000, 1, 1, tzinfo=_dtm.timezone.utc)  # before any gate
+
 
 def test_peak_ranking():
-    board = pc.Board(reference="open")
+    board = pc.Board("metered@10:00", reference="open")
     day = dt.date(2026, 10, 25)
     y = np.zeros(100)
     y[8:10] = 10
@@ -16,7 +20,7 @@ def test_peak_ranking():
     q[8] = 4
     for name, median in [("mine", q), ("open", y)]:
         board.add("load", name, day, np.column_stack([median - 1, median, median + 1]),
-                  y, levels=[.1, .5, .9], step_minutes=15)
+                  y, received_at=EARLY, levels=[.1, .5, .9], step_minutes=15)
     assert board.get("load", "mine", day).peaks == {
         "magnitude": 2, "at_observed": 6, "timing_steps": 4,
     }
@@ -29,7 +33,10 @@ def test_peak_ranking():
         assert "calib." in board.rank().summary()
         assert row["mean"] == mean
         assert row["relative"] is None
-        assert row["coverage"] == [{"nominal": .8, "coverage": .96, "hits": 96, "cases": 100}]
+        [c] = row["coverage"]
+        assert {k: c[k] for k in ("nominal", "coverage", "hits", "cases", "worst")} == {
+            "nominal": .8, "coverage": .96, "hits": 96, "cases": 100, "worst": None,
+        }
         assert "mine on load against open: zero reference loss (paired days = 1)" in str(ranking)
 
 
@@ -45,9 +52,9 @@ def test_calendar():
     model = pc.CalendarClimatology(lambda d: calls.append(d) or d.weekday())
     assert np.all(pc.forecast(model, values, day=first, **kwargs) == 0)
     calls.clear()
-    board = pc.Board()
+    board = pc.Board("metered@10:00", reference="naive-week")
     board.run("load", values, first=first, last=first + dt.timedelta(days=1),
-              models=model, cutoff="metered@10:00", **kwargs)
+              models=model, **kwargs)
     assert len(set(calls)) == len(calls) == 58
     assert board.get("load", "calendar-climatology", first).mae == 0
     with pytest.raises(ValueError, match="day kind"):
@@ -61,10 +68,9 @@ def test_calendar_stress_and_missing_peak():
     values = np.ones(58 * 24)
     values[-48] = np.nan
     values[-1] = 4
-    stress = pc.Stress("no-covariates")
+    stress = pc.Stress("no-covariates", "metered@10:00", reference="naive-week")
     stress.run("s", values, start=dt.datetime(2026, 1, 5, tzinfo=dt.timezone.utc),
-               step_minutes=60, tz="UTC", first=first, last=first + dt.timedelta(days=1),
-               cutoff="metered@10:00", models=pc.CalendarClimatology(dt.date.weekday, window_days=35, min_samples=5))
+               step_minutes=60, tz="UTC", first=first, last=first + dt.timedelta(days=1), models=pc.CalendarClimatology(dt.date.weekday, window_days=35, min_samples=5))
     assert stress.complete.get("s", "calendar-climatology", first).peaks is None
     r = stress.report("peak-magnitude").rows[0]
     assert r["days"] == r["audit"][0]["paired_days"] == 1
@@ -85,12 +91,12 @@ def test_calendar_respects_metered_boundary():
 
 
 def test_paired_feeder():
-    board = pc.Board(reference="open")
+    board = pc.Board("metered@10:00", reference="open")
     for day in (24, 25):
         n = 96 if day == 24 else 100
         for model, error in [("open", 0), ("mine", day - 23)]:
             q = np.tile([error - 1, error, error + 1], (n, 1))
-            board.add("a", model, dt.date(2026, 10, day), q, np.zeros(n), levels=[.1, .5, .9])
+            board.add("a", model, dt.date(2026, 10, day), q, np.zeros(n), received_at=EARLY, levels=[.1, .5, .9])
     p = board.paired("a", "mine", "peak-magnitude")
     assert (p["difference"], p["difference_low"], p["difference_high"]) == (1.5, 1, 2)
     assert p["reference_mean"] == 0 and p["mean"] == 1.5
@@ -107,10 +113,10 @@ def test_paired_feeder():
 
 
 def test_constant_gap_is_not_a_tie():
-    board = pc.Board()
+    board = pc.Board("metered@10:00", reference="naive-week")
     for i in range(1, 4):
         for model, error in [("mine", 1), ("naive-week", 2)]:
-            board.add("a", model, dt.date(2026, 1, i), [error] * 96, [0] * 96, levels=[.5])
+            board.add("a", model, dt.date(2026, 1, i), [error] * 96, [0] * 96, received_at=EARLY, levels=[.5])
     rank = board.rank("mae")
     assert all(r["mcs"] is None for r in rank.rows)
     assert "zero variance" in rank.mcs_reason
@@ -136,9 +142,8 @@ def test_short_calendar():
     assert np.all(pc.forecast(model, values, day=first, **kwargs)[:, 4] == 14)
     assert len(calls) == 36 and calls[0] == start.date() and calls[-1] == first
     values[3] = np.nan
-    board = pc.Board(reference="calendar-climatology")
-    board.run("load", values, first=first, last=first, models=[model, "climatology"],
-              cutoff="metered@10:00", **kwargs)
+    board = pc.Board("metered@10:00", reference="calendar-climatology")
+    board.run("load", values, first=first, last=first, models=[model, "climatology"], **kwargs)
     ranking = board.rank()
     assert "slot 3 has 4 values, fewer than 5" in str(ranking)
     assert "previous 35 days" in str(ranking)

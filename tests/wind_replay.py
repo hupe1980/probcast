@@ -53,7 +53,7 @@ def test_daily_oracle_detects_leakage():
     issue = datetime(2025, 3, 29, 11, 30, tzinfo=UTC)
     truth = dict.fromkeys(wind.GRID, 20.0)
     inputs = dict.fromkeys(wind.GRID, 8.0)
-    board = wind.pc.Board()
+    board = wind.pc.Board("metered@11:30", reference="naive-week")
     releases = wind.pc.Publications(
         start=wind.GRID, published_at=[issue] * len(inputs), value=list(inputs.values())
     )
@@ -63,7 +63,6 @@ def test_daily_oracle_detects_leakage():
         start=wind.START,
         step_minutes=30,
         tz=wind.LONDON.key,
-        cutoff="metered@11:30",
         first=day,
         last=day,
         publications=releases,

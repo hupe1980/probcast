@@ -123,7 +123,7 @@ fn paired_means(metric: Metric, x: &LossSum, y: &LossSum, n: usize) -> Result<(f
 }
 
 impl Board {
-    /// Compare one model with the board reference on a single series, without
+    /// Compare one model with the reference [`Board::rank`] would use on a single series, without
     /// refitting models or computing ratings. A perfect reference still permits
     /// a difference. Missing overlap leaves the means and difference absent.
     ///
@@ -132,12 +132,13 @@ impl Board {
     /// The 95% interval requires two paired dates and all draws to be valid.
     ///
     /// ```
-    /// use probcast::{Board, Day, Levels, Metric, Quantiles, jiff::civil::date};
+    /// use probcast::{Board, Cutoff, Day, Levels, Metric, Quantiles, jiff::civil::date};
     /// let day = Day::berlin(date(2026, 6, 1))?;
-    /// let mut board = Board::new().with_reference("open");
+    /// let mut board = Board::new(Cutoff::Metered(10, 0)).with_reference("open");
+    /// let received = board.cutoff().issued_at(&day)?;
     /// for (name, value) in [("mine", 3.), ("open", 0.)] {
     ///     let q = Quantiles::from_rows(Levels::new(&[0.5])?, [[value]; 96])?;
-    ///     board.add("feeder", name, &day, &q, &[0.; 96])?;
+    ///     board.add("feeder", name, &day, received, &q, &[0.; 96])?;
     /// }
     /// let pair = board.paired("feeder", "mine", Metric::PeakMagnitude)?;
     /// assert_eq!(pair.difference.unwrap().value, 3.);
@@ -146,9 +147,13 @@ impl Board {
     /// ```
     ///
     /// # Errors
-    /// Refuses unknown series or candidate names, more than 100,000 dates
-    /// and unrepresentable arithmetic.
+    /// Refuses unknown series or candidate names, more than 100,000 dates,
+    /// unrepresentable arithmetic and a reference choice without validation days to spare.
     pub fn paired(&self, series: &str, model: &str, metric: Metric) -> Result<Paired> {
+        self.view(metric)?.0.paired_here(series, model, metric)
+    }
+
+    fn paired_here(&self, series: &str, model: &str, metric: Metric) -> Result<Paired> {
         let truth = self.truth.get(series).ok_or_else(|| invalid(&format!("unknown series {series:?}")))?;
         if !self.models.contains(model) {
             return Err(invalid(&format!("unknown candidate {model:?}")));
@@ -167,7 +172,7 @@ impl Board {
         let mut result = Paired {
             metric,
             model: model.into(),
-            reference: self.reference().into(),
+            reference: self.reference_name().into(),
             coverage: coverage(&candidate),
             reference_coverage: coverage(&reference),
             audit: pair.audit,
@@ -183,7 +188,7 @@ impl Board {
             for (&(i, a, b), scores) in pair.totals.iter().zip(&candidate) {
                 x.add(a * f64::from(w[i]));
                 y.add(b * f64::from(w[i]));
-                n += w[i] as usize * if metric.is_peak() { 1 } else { scores.cases };
+                n += w[i] as usize * if metric.is_daily() { 1 } else { scores.cases };
             }
             if n == 0 {
                 return Ok(None);
@@ -206,7 +211,7 @@ impl Board {
         Ok(result)
     }
 
-    fn scores_for(&self, series: &str, model: &str) -> impl Iterator<Item = (Date, &Scores)> {
+    pub(crate) fn scores_for(&self, series: &str, model: &str) -> impl Iterator<Item = (Date, &Scores)> {
         let key = |date| (series.to_owned(), model.to_owned(), date);
         self.entries().range(key(Date::MIN)..=key(Date::MAX)).map(|((_, _, date), s)| (*date, s))
     }
@@ -253,7 +258,7 @@ impl<'a> Panel<'a> {
         mut matched: impl FnMut(&'a Scores, &'a Scores),
     ) -> Result<Pair> {
         let reference = self.reference.unwrap_or(self.candidate);
-        let reference_model = if self.reference.is_some() { model } else { reference.reference() };
+        let reference_model = if self.reference.is_some() { model } else { reference.reference_name() };
         let truth = &self.candidate.truth[series];
         let mut audit = Audit { series: series.into(), ..Audit::default() };
         let mut totals = Vec::new();
@@ -265,7 +270,7 @@ impl<'a> Panel<'a> {
             let Some(y) = truth.days.get(&day) else { continue };
             let a = left.next_if(|(d, _)| *d == day).map(|(_, s)| s);
             let b = right.next_if(|(d, _)| *d == day).map(|(_, s)| s);
-            if self.metric.is_peak()
+            if self.metric.needs_complete_day()
                 && a.or(b).map_or_else(|| y.iter().any(|v| v.is_nan()), |s| s.missing > 0)
             {
                 if y.iter().all(|v| v.is_nan()) {
@@ -414,7 +419,7 @@ fn weights(w: &mut [u32], len: usize, mut start: impl FnMut() -> usize) {
     }
 }
 
-fn estimate(value: f64, samples: Vec<f64>, enough_days: bool) -> Estimate {
+pub(crate) fn estimate(value: f64, samples: Vec<f64>, enough_days: bool) -> Estimate {
     let valid_draws = samples.len();
     let bounds = (enough_days && valid_draws == RESAMPLES).then(|| percentiles(samples));
     Estimate { value, valid_draws, low: bounds.map(|b| b.0), high: bounds.map(|b| b.1) }
@@ -465,10 +470,10 @@ mod tests {
     #[test]
     fn oversized_series_refused_before_sampling() {
         use crate::{Day, Levels, Quantiles};
-        let mut b = Board::new();
+        let mut b = Board::new(crate::Cutoff::Metered(11, 30));
         let day = Day::berlin(Date::constant(2026, 1, 1)).unwrap();
         let q = Quantiles::new(Levels::new(&[0.5]).unwrap(), vec![1.; 96]).unwrap();
-        b.add("a", "mine", &day, &q, &[0.; 96]).unwrap();
+        b.add("a", "mine", &day, jiff::Timestamp::MIN, &q, &[0.; 96]).unwrap();
         let days = &mut b.truth.get_mut("a").unwrap().days;
         let mut d = day.date();
         for _ in 0..MAX_DATES {

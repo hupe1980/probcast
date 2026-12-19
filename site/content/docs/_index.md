@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "Learn to score quantile forecasts, choose energy baselines and compare models on shared observations in Rust and Python."
+description = "Guides to probabilistic energy forecast evaluation in Rust and Python: score load, PV, wind and price quantiles by CRPS and WIS, and backtest models fairly."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"
@@ -8,15 +8,32 @@ page_template = "page.html"
 
 Start with a working example in [Rust](@/docs/getting-started.md) or [Python](@/docs/python.md).
 
-- [Score quantiles](@/docs/scores.md) and [check calibration](@/docs/diagnostics.md).
-- [Choose a calendar baseline](@/docs/baselines.md#calendar-climatology) or [run a year of load and price backtests](@/docs/season.md).
-- [Backtest a vendor forecast](@/docs/baselines.md#forecasts-made-elsewhere) and [compare models](@/docs/comparison.md).
-- [Compare weather baselines and score peak alarms with missing readings](@/docs/feeders.md).
-- [Measure daily load peaks](@/docs/comparison.md#daily-peaks-and-coverage) and [compare models on shared dates](@/docs/comparison.md#compare-one-feeder-on-shared-dates).
-- [Evaluate scenarios](@/docs/paths.md) across multiple intervals.
+- How do I score a quantile forecast? [Pinball loss, WIS and coverage](@/docs/scores.md).
+- Is my forecast calibrated? [Reliability, Murphy diagrams and recalibration](@/docs/diagnostics.md).
+- Which baseline should I beat? [Baselines by cutoff and calendar](@/docs/baselines.md).
+- How do I rank models fairly? [The gate, the reference and the ranking](@/docs/comparison.md).
+- How do I score peaks and overloads? [Daily peaks](@/docs/comparison.md#daily-peaks-and-coverage) and [peak alarms](@/docs/feeders.md#count-overloads).
+- How do I backtest load with weather and missing readings? [Feeder forecasts](@/docs/feeders.md).
+- How do I evaluate scenarios? [Paths from any quantile model](@/docs/paths.md).
+- How do I backtest a vendor forecast? [Forecasts made elsewhere](@/docs/baselines.md#forecasts-made-elsewhere).
 
-The [Rust API reference](https://docs.rs/probcast) cites the methods used in each calculation.
+The [Rust API reference](https://docs.rs/probcast) cites the source of every method.
+
+## Status
+
+Before 1.0 the API can change between minor versions; the
+[changelog](https://github.com/hupe1980/probcast/blob/main/CHANGELOG.md) records each change.
+
+**Checked.** Every score is tested against hand computations or closed forms, and an input a score
+cannot use is refused with a reason. Rankings refuse late forecasts, choose the reference before
+the ranked days and give each ratio a paired day-bootstrap interval. Scores of 17,230
+[EnergyBench](@/docs/energybench.md) forecast days agree with the published ones within 1e-9.
+
+**Not claimed.** probcast measures models; its baselines are not competitive forecasters. Paths
+asked twice chain Gaussian steps, not the paper's Student copula. Tariffs are linear with constant
+prices. Python models run one day at a time with the interpreter lock held.
 
 ## Citing probcast
 
-Use [CITATION.cff](https://github.com/hupe1980/probcast/blob/main/CITATION.cff) for the software citation. Include the version or commit and cite the methods used in your analysis.
+Cite [CITATION.cff](https://github.com/hupe1980/probcast/blob/main/CITATION.cff) with the version or
+commit you ran, and the methods you used.

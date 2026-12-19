@@ -82,12 +82,11 @@ def replay(rows):
         ("load", load, "metered@11:30"),
         ("price", price, "prices@11:30"),
     ]:
-        h = pc.history_from_columns(start=starts, value=values, step_minutes=60)
-        board = pc.Board()
+        h = pc.read_history({"time": starts, "value": values}, step_minutes=60, series=None)
+        board = pc.Board(cutoff, reference="naive-week")
         options = dict(
             start=h.start,
             step_minutes=h.step_minutes,
-            cutoff=cutoff,
             first=date(2019, 1, 1),
             last=date(2019, 12, 31),
             tz="Europe/Berlin",
@@ -123,7 +122,7 @@ def replay(rows):
                     )
         else:
             # Their ratios against the weekly reference cover different days.
-            direct = pc.Board(reference="climatology")
+            direct = pc.Board(cutoff, reference="climatology")
             direct.run(name, h.values, models=["blend", "climatology"], **options)
             print("Price comparison on blend's shared days")
             print(direct.rank("wis"))

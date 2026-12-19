@@ -6,17 +6,22 @@ import pytest
 
 import probcast as pc
 
+import datetime as _dtm
+
+EARLY = _dtm.datetime(2000, 1, 1, tzinfo=_dtm.timezone.utc)  # before any gate
+
 START = dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)
 DAY = dt.date(2025, 2, 28)
 GRID = dict(start=START, step_minutes=60, tz="UTC", cutoff="metered@10:00", levels=[.05, .5, .95])
+RUN = {k: v for k, v in GRID.items() if k != "cutoff"}
 
 
 def test_classification():
     peaks = pc.PeakClassification(tails=(.05, .95))
-    board = pc.Board(peaks=peaks)
+    board = pc.Board(GRID["cutoff"], reference="naive-week", peaks=peaks)
     y = np.repeat([3., -3., 0.], 8)
     q = np.column_stack((y - .5, y, y + .5))
-    board.add("load", "model", DAY, q, y, step_minutes=60, tz="UTC", levels=GRID["levels"])
+    board.add("load", "model", DAY, q, y, received_at=EARLY, step_minutes=60, tz="UTC", levels=GRID["levels"])
     report = board.peak_classification("load", "model")
     assert report == peaks.score(q, y, levels=GRID["levels"], step_minutes=60)
     assert board.peak_classification("load", "model", median=True) == pc.PeakClassification().point(y, y, step_minutes=60)
@@ -44,8 +49,8 @@ def test_weather():
     assert q.shape == (24, 3) and np.isfinite(q).all()
     with pytest.raises(ValueError, match="temperature"):
         pc.forecast("vanilla", load, day=DAY, **GRID, covariates=inputs(at + dt.timedelta(seconds=1)))
-    stress = pc.Stress("no-covariates")
-    stress.run("load", load, first=DAY, last=DAY, models="vanilla", **GRID, covariates=weather)
+    stress = pc.Stress("no-covariates", GRID["cutoff"], reference="naive-week")
+    stress.run("load", load, first=DAY, last=DAY, models="vanilla", **RUN, covariates=weather)
     assert not stress.complete.failures
     assert "temperature" in stress.degraded.failures[0]["reason"]
 
@@ -57,8 +62,8 @@ def test_replay(rate):
     model = pc.Conformal(raw, 7, rate=rate)
     q = pc.forecast(model, load, day=DAY, **GRID)
     name = "conformal(calendar-climatology,7)" if rate is None else "tracked(calendar-climatology,7,0.1)"
-    board = pc.Board()
-    board.run("load", load, first=DAY, last=DAY, models=[raw,model], **GRID)
+    board = pc.Board(GRID["cutoff"], reference="naive-week")
+    board.run("load", load, first=DAY, last=DAY, models=[raw,model], **RUN)
     assert not board.failures
     assert board.get("load", name, DAY).mae == pc.score(q, load[-24:], levels=GRID["levels"]).mae
     with pytest.raises(ValueError, match="cutoff"):
@@ -71,9 +76,9 @@ def test_replay(rate):
 
 def test_calendar_replay_under_delay():
     raw = pc.CalendarClimatology(dt.date.weekday, window_days=28, min_samples=3)
-    stress = pc.Stress("late:48h")
+    stress = pc.Stress("late:48h", GRID["cutoff"], reference="naive-week")
     stress.run("load", np.sin(np.arange(59*24)), first=DAY, last=DAY,
-               models=pc.Conformal(raw, 7), **GRID)
+               models=pc.Conformal(raw, 7), **RUN)
     assert not stress.complete.failures
     assert not stress.degraded.failures
 
@@ -110,11 +115,11 @@ def test_bounded_calibration():
 
 def test_gap_accounting():
     peaks = pc.PeakClassification(tails=(.05, .95))
-    board = pc.Board(peaks=peaks)
+    board = pc.Board(GRID["cutoff"], reference="naive-week", peaks=peaks)
     y = np.ones(96)
     y[10:12] = np.nan
     q = np.tile([0., 1., 2.], (96, 1))
-    board.add("load", "model", DAY, q, y, levels=GRID["levels"])
+    board.add("load", "model", DAY, q, y, received_at=EARLY, levels=GRID["levels"])
     report = board.peak_classification("load", "model")
     assert report == peaks.score(q, y, levels=GRID["levels"], step_minutes=15)
     assert (report["windows"], report["skipped_windows"]) == (88, 5)
@@ -155,10 +160,10 @@ def test_month_boundary_paired_support():
     t = np.sin(i * .123) * 10
     load = 40 + t**2 + np.sin(i)
     weather = pc.Publications(start=starts, published_at=[START]*len(i), value=t)
-    board = pc.Board(reference="vanilla")
+    board = pc.Board(GRID["cutoff"], reference="vanilla")
     board.run("load", load, first=dt.date(2025, 2, 1), last=dt.date(2025, 2, 4),
               models=["vanilla", "pooled-vanilla", pc.Conformal("pooled-vanilla", 3)],
-              covariates=pc.Covariates(temperature=weather), **GRID)
+              covariates=pc.Covariates(temperature=weather), **RUN)
     assert [(f["model"], f["day"]) for f in board.failures] == [("vanilla", dt.date(2025, 2, 1))]
     for model in ["pooled-vanilla", "conformal(pooled-vanilla,3)"]:
         assert board.paired("load", model)["audit"]["paired_days"] == 3
@@ -180,8 +185,8 @@ def test_sparse_replay_uses_aligned_observations(rate):
     sparse = pc.Conformal(model, 2, rate=rate, lookback=3, min_observed=.95)
     forecast = pc.forecast(sparse, load, day=DAY, **GRID)
     np.testing.assert_array_equal(forecast, np.repeat(np.arange(24)[:, None], 3, axis=1))
-    board = pc.Board(reference="external")
-    board.run("load", load, first=DAY, last=DAY, models=[model, sparse], **GRID)
+    board = pc.Board(GRID["cutoff"], reference="external")
+    board.run("load", load, first=DAY, last=DAY, models=[model, sparse], **RUN)
     assert not board.failures
     assert any("min=0.95" in r["model"] for r in board.rank().rows)
 
@@ -193,9 +198,9 @@ def test_invalid_observed_fraction(share):
 
 
 def test_absent_feeder_audit():
-    board = pc.Board(reference="open")
+    board = pc.Board(GRID["cutoff"], reference="open")
     for series, model in [("A", "open"), ("A", "mine"), ("B", "open"), ("C", "mine")]:
-        board.add(series, model, DAY, np.ones((24, 3)), np.zeros(24),
+        board.add(series, model, DAY, np.ones((24, 3)), np.zeros(24), received_at=EARLY,
                   step_minutes=60, tz="UTC", levels=GRID["levels"])
     row = next(r for r in board.rank().rows if r["model"] == "mine")
     assert row["relative"] is row["skill"] is None

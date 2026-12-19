@@ -17,7 +17,6 @@ ARGS = dict(
     first=DAY,
     last=DAY,
     tz="UTC",
-    cutoff="metered@11:30",
     models=["climatology"],
     levels=[0.5],
 )
@@ -32,15 +31,15 @@ def test_as_of_scores():
         value=[999] * n + [8] * n,
     )
     truth = np.full(32 * 24, 20.0)
-    board = pc.Board()
+    board = pc.Board("metered@11:30", reference="naive-week")
     board.run("load", truth, publications=releases, **ARGS)
     assert board.get("load", "climatology", DAY).mae == 12
     assert board.get("load", "unknown", DAY) is None
-    stress = pc.Stress("late:24h")
+    stress = pc.Stress("late:24h", "metered@11:30", reference="naive-week")
     stress.run("load", truth, publications=releases, **ARGS)
     for result in (stress.complete, stress.degraded):
         assert result.get("load", "climatology", DAY).mae == 12
-    plain = pc.Board()
+    plain = pc.Board("metered@11:30", reference="naive-week")
     plain.run("load", truth, **ARGS)
     assert plain.get("load", "climatology", DAY).mae == 0
 
@@ -56,7 +55,7 @@ def test_publication_refusals():
         )
     with pytest.raises(ValueError, match="row 0"):
         pc.Publications(start=[START], published_at=[ISSUE], value=[np.inf])
-    b = pc.Board()
+    b = pc.Board("metered@11:30", reference="naive-week")
     with pytest.raises(ValueError, match="grid"):
         b.run(
             "load",
@@ -78,7 +77,7 @@ def test_publication_refusals():
 
 def test_reversed_calendar():
     with pytest.raises(ValueError, match="precedes first"):
-        pc.Board().run(
+        pc.Board("metered@11:30", reference="naive-week").run(
             "load", np.ones(768), **(ARGS | {"last": DAY - timedelta(days=1)})
         )
 
@@ -88,7 +87,7 @@ def test_receipts():
     args = dict(start=times, published_at=[ISSUE] * len(times), value=[8] * len(times))
     for delay in (0, 1):
         stream = pc.Publications(**args, received_at=[ISSUE + timedelta(seconds=delay)] * len(times))
-        stress = pc.Stress("late:24h")
+        stress = pc.Stress("late:24h", "metered@11:30", reference="naive-week")
         stress.run("load", np.full(768, 20.), publications=stream, **ARGS)
         for b in (stress.complete, stress.degraded):
             if delay:

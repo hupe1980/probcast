@@ -14,12 +14,15 @@ import datetime as _dt
 import math
 from dataclasses import KW_ONLY, dataclass
 from collections.abc import Callable, Sequence
+from typing import Any
 from importlib.metadata import version as _version
 
 import numpy as np
 from numpy.typing import ArrayLike
 
-from probcast import _probcast
+from probcast import _frames, _probcast
+from probcast._frames import Columns
+from probcast._frames import seconds as _seconds
 from probcast._probcast import Archive as _Archive
 from probcast._probcast import Board as _Board
 from probcast._probcast import Copula as _Copula
@@ -49,10 +52,29 @@ __all__ = [
     "ForecastVersion",
     "Publications",
     "History",
-    "history_from_columns",
-    "archives_from_columns",
+    "Model",
+    "Task",
+    "christoffersen",
+    "chi_square_tail",
+    "Columns",
+    "read_history",
+    "read_archives",
+    "read_publications",
     "Board",
     "Copula",
+    "PathScoring",
+    "Tariff",
+    "Weight",
+    "EventScoring",
+    "Exceedance",
+    "tw_crps",
+    "tw_pinball",
+    "exceedance",
+    "brier",
+    "brier_reliability",
+    "ask_twice",
+    "crps",
+    "path_scores",
     "DieboldMariano",
     "GiacominiWhite",
     "Murphy",
@@ -89,7 +111,10 @@ BASELINES: tuple[str, ...] = tuple(_probcast.BASELINES)
 
 
 PRICE_BASELINES: tuple[str, ...] = tuple(_probcast.PRICE_BASELINES)
+"""The baselines of a ``prices@HH:MM`` cutoff."""
+
 METERED_BASELINES: tuple[str, ...] = tuple(_probcast.METERED_BASELINES)
+"""The baselines of a ``metered@HH:MM`` cutoff: none needs the rest of the issue day."""
 
 
 def _array(value: ArrayLike, name: str, ndim: int) -> np.ndarray:
@@ -107,52 +132,59 @@ def _array(value: ArrayLike, name: str, ndim: int) -> np.ndarray:
     return a
 
 
-def _seconds(value: _dt.datetime, field: str) -> int:
-    """Reject imaginary wall times and subsecond instants before grouping."""
-    if not isinstance(value, _dt.datetime) or value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(f"{field} must be timezone-aware")
-    if value.microsecond or getattr(value, "nanosecond", 0):
-        raise ValueError(f"{field} must fall on a whole second")
-    try:
-        utc = value.astimezone(_dt.timezone.utc)
-        wall = utc.astimezone(value.tzinfo).replace(tzinfo=None)
-    except OverflowError:
-        raise ValueError(f"{field} is outside the UTC datetime range") from None
-    if wall != value.replace(tzinfo=None):
-        raise ValueError(f"{field} is a nonexistent local time")
-    delta = utc - _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
-    if delta.microseconds:
-        raise ValueError(f"{field} must fall on a whole second")
-    return delta.days * 86400 + delta.seconds
-
-
 @dataclass(frozen=True, eq=False)
 class History:
-    """UTC grid and observations from ``history_from_columns``."""
+    """UTC grid and observations from ``read_history``."""
 
     start: _dt.datetime
     step_minutes: int
     values: np.ndarray
 
 
-def history_from_columns(
-    *, start: Sequence[_dt.datetime], value: ArrayLike, step_minutes: int
-) -> History:
-    """Check ordered interval starts without filling gaps or inferring the step.
+def read_history(
+    frame: Any, *, step_minutes: int, series: str | None = "series", time: str = "time", value: str = "value"
+) -> dict[str, History] | History:
+    """Observations from a data frame (polars, pandas, pyarrow, a lazy frame or a duckdb
+    relation) or a mapping of columns: one row per series and interval start, in any order.
 
-    Include the timestamp and a NaN for each missing reading. Timestamps are
-    timezone-aware whole seconds. A clock change does not change physical spacing.
+    ``time`` holds aware whole-second instants, ``value`` the observation (null or NaN: missing).
+    Rows are matched by time, never by position: each series must cover its interval starts
+    without a gap or a repeat; write a NaN for a missing reading. Returns one ``History`` per
+    series, or with ``series=None`` the one series' ``History``.
+
+    >>> h = read_history({"time": [_dt.datetime(2026, 1, 1, h, tzinfo=_dt.timezone.utc) for h in (1, 0)],
+    ...                   "value": [2.0, 1.0]}, step_minutes=60, series=None)
+    >>> h.start.hour, h.values.tolist()
+    (0, [1.0, 2.0])
     """
-    values = _array(value, "value", 1)
-    if not len(start) or len(start) != len(values):
-        raise ValueError("start and value must be nonempty and have equal lengths")
     if (isinstance(step_minutes, bool) or not isinstance(step_minutes, (int, np.integer))
             or not 1 <= step_minutes <= 60):
         raise ValueError("step_minutes must be a positive divisor of 60")
-    seconds = [_seconds(t, f"start row {i}") for i, t in enumerate(start)]
-    _probcast.validate_history(seconds, int(step_minutes), values)
-    first = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc) + _dt.timedelta(seconds=seconds[0])
-    return History(first, int(step_minutes), values)
+    table = _frames._Frame(frame)
+    if not table.rows:
+        raise ValueError("the frame has no rows")
+    seconds = table.instants(time)
+    values = table.numbers(value, missing=True)
+    if series is None:
+        names, codes = np.array([""]), np.zeros(table.rows, dtype=np.intp)
+    else:
+        names, codes = table.names_of(series)
+    out = {}
+    for code, name in enumerate(names):
+        rows = np.flatnonzero(codes == code)
+        rows = rows[np.argsort(seconds[rows], kind="stable")]
+        repeated = np.flatnonzero(seconds[rows][1:] == seconds[rows][:-1])
+        if len(repeated):
+            j = repeated[0]
+            raise ValueError(f"rows {rows[j]} and {rows[j + 1]}: {time} repeats an instant"
+                             + (f" of series {name!r}" if series is not None else ""))
+        try:
+            _probcast.validate_history(seconds[rows].tolist(), int(step_minutes), values[rows])
+        except ValueError as error:
+            raise ValueError(f"series {name!r}: {error}" if series is not None else str(error)) from error
+        first = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc) + _dt.timedelta(seconds=int(seconds[rows[0]]))
+        out[str(name)] = History(first, int(step_minutes), values[rows])
+    return out[""] if series is None else out
 
 
 def _day(day: _dt.date) -> str:
@@ -197,7 +229,8 @@ def murphy(forecast: ArrayLike, observed: ArrayLike, level: float, levels: Seque
     """The Murphy diagram of ``level``: the mean elementary score at each threshold
     (``theta``, ``value``; Ehm et al. 2016). ``a.dominates(b)``: a is at least as good as b under
     every consistent scoring function for that quantile. Use ``a.first_violation(b)`` for the
-    first threshold where a loses, or None. Both require the same level and ordered outcomes."""
+    first threshold where a loses, or None. Both need the same level and outcomes in the same
+    order."""
     return _probcast.murphy(_forecast2d(forecast), _array(observed, "observed", 1), level, list(levels))
 
 
@@ -251,9 +284,9 @@ def baselines(cutoff: str) -> tuple[str, ...]:
 class CalendarClimatology:
     """Empirical quantiles by local time and day kind.
 
-    Pass a function from datetime.date to an integer in 0..255. Each local
-    interval needs min_samples matching observations within the previous
-    window_days civil dates (up to 366). Defaults to seven in eight weeks.
+    ``kind`` maps a ``datetime.date`` to an integer in 0..255; dates of the same kind share
+    observations. Each local interval needs ``min_samples`` values of the target's kind within the
+    previous ``window_days`` dates (at most 366).
 
     >>> model = CalendarClimatology(_dt.date.weekday, window_days=35, min_samples=5)
     """
@@ -308,17 +341,16 @@ def forecast(
     cutoff: str | None = None,
     covariates: Covariates | None = None,
 ) -> np.ndarray:
-    """A baseline's quantile forecast for the delivery ``day`` in the IANA zone ``tz``.
+    """A model's quantile forecast for the delivery ``day`` in the IANA zone ``tz``: one row per
+    interval (92, 96 or 100 quarter-hours in Berlin) and one column per level.
 
-    ``history`` holds one value every ``step_minutes`` from ``start`` (NaN: not observed). With
-    ``known_until``, only history that had ended by then is used: the issue time of a
-    backtest. Returns an array of one row per interval of the day (92, 96 or 100 quarter-hours
-    in Berlin) and one column per level. Use cutoff="metered@10:00" for historical
-    replay with Conformal. The "vanilla" model fits on complete historical load and
-    temperature pairs and requires temperature for every delivery slot at issue.
-    Use "pooled-vanilla" for the same fit without month-specific terms,
-    including when the delivery month is absent from history.
-    With no issue specified the default is midnight at delivery.
+    ``history`` holds one value every ``step_minutes`` from ``start`` (NaN: not observed). The
+    model sees, with ``cutoff`` (such as ``"metered@10:00"``, required by ``Conformal``), what the
+    gate allows; with ``known_until``, the history that had ended by then; with neither, the
+    history before the day's midnight. ``"vanilla"`` needs ``covariates`` with a ``temperature``
+    for every delivery interval and fits on complete load and temperature pairs;
+    ``"pooled-vanilla"`` shares effects across months, so it also forecasts a month the history
+    lacks.
     """
     values, rows = _probcast.forecast(
         _model(baseline, cutoff, day, day),
@@ -537,6 +569,271 @@ def sample(
     return np.frombuffer(drawn, dtype=np.float64).reshape(paths, -1).copy()
 
 
+@dataclass(frozen=True)
+class Tariff:
+    """An asymmetric linear (imbalance) tariff: ``under`` per unit the outcome exceeds the
+    commitment, ``over`` per unit it falls short. The cheapest commitment in expectation is the
+    quantile at ``level = under / (under + over)`` (Gneiting & Raftery 2007, §6.1).
+
+    >>> t = Tariff(under=80.0, over=20.0)
+    >>> t.level
+    0.8
+    >>> t.commitment([[6.0, 8.0, 9.0]], levels=[0.5, 0.8, 0.9])
+    array([8.])
+    >>> t.cost([[6.0, 8.0, 9.0]], [10.0], levels=[0.5, 0.8, 0.9])
+    160.0
+    """
+
+    under: float
+    over: float
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.under) and math.isfinite(self.over) and self.under > 0 and self.over > 0):
+            raise ValueError(f"a tariff needs positive finite prices, got under={self.under}, over={self.over}")
+
+    @property
+    def level(self) -> float:
+        """The quantile level of the Bayes decision."""
+        return self.under / (self.under + self.over)
+
+    def commitment(self, forecast: ArrayLike, *, levels: Sequence[float] = DECILES) -> np.ndarray:
+        """The Bayes decision per step: the forecast at ``level``, interpolated between levels."""
+        values, _ = _probcast.tariff(_forecast2d(forecast), None, list(levels), self.under, self.over)
+        return np.asarray(values, dtype=np.float64)
+
+    def cost(self, forecast: ArrayLike, observed: ArrayLike, *, levels: Sequence[float] = DECILES) -> float:
+        """The cost of the commitment against ``observed``; NaN observations cost nothing."""
+        _, cost = _probcast.tariff(_forecast2d(forecast), _array(observed, "observed", 1), list(levels),
+                                   self.under, self.over)
+        return cost
+
+
+@dataclass(frozen=True)
+class PathScoring:
+    """Ask every model on a board twice (``ask_twice``) for ``draws`` paths per day and score them
+    by sample CRPS per step and of the daily maximum, total, steepest ramp and minimum; with
+    ``limit``, also of the first time it is reached (minutes after the day's start). ``seed`` makes
+    the draws repeatable."""
+
+    draws: int = 200
+    _: KW_ONLY
+    limit: float | None = None
+    seed: int = 0
+
+
+def crps(samples: ArrayLike, observed: float) -> float:
+    """The sample CRPS of draws of one quantity (Jordan, Krüger & Lerch 2019, §3).
+
+    >>> crps([1.0, 2.0, 3.0], 2.0)
+    0.2222222222222222
+    """
+    return _probcast.crps(_array(samples, "samples", 1), float(observed))
+
+
+def path_scores(paths: ArrayLike, observed: ArrayLike, *, limit: float | None = None,
+                step_minutes: int = 15, weight: Weight | None = None) -> dict:
+    """Scores of ``paths`` (paths × steps) against one day: the mean sample CRPS per step
+    (``crps``), the CRPS of the path maximum (``maximum``), of the daily total (``total``), of the
+    largest absolute ramp (``ramp``, two steps at least) and of the minimum (``minimum``; Pic et
+    al. 2025). With ``limit``: the CRPS of the first crossing time in minutes (``crossing``; a
+    path that never crosses counts the whole day) and the Brier score of the share of paths above
+    it (``brier``). With ``weight``: the mean threshold-weighted CRPS per step (``tw_crps``)."""
+    return _probcast.path_scores(np.ascontiguousarray(paths, dtype=np.float64), _array(observed, "observed", 1),
+                                 limit, step_minutes, None if weight is None else weight._spec)
+
+
+@dataclass(frozen=True)
+class Weight:
+    """A threshold weight for event scores: only outcomes ``"above"`` (or ``"below"``) the
+    threshold count. Its chaining function ``max(z, t)`` (or ``min``) gives the
+    threshold-weighted scores of Allen, Ginsbourger & Ziegel (2023).
+
+    >>> Weight.above(400.0)
+    Weight(threshold=400.0, direction='above')
+    """
+
+    threshold: float
+    direction: str = "above"
+
+    def __post_init__(self) -> None:
+        if self.direction not in ("above", "below"):
+            raise ValueError(f"direction is {self.direction!r}: choose 'above' or 'below'")
+        if not math.isfinite(self.threshold):
+            raise ValueError(f"the threshold is {self.threshold}: it must be finite")
+
+    @classmethod
+    def above(cls, threshold: float) -> Weight:
+        """Outcomes above ``threshold`` count: peaks, high prices."""
+        return cls(float(threshold), "above")
+
+    @classmethod
+    def below(cls, threshold: float) -> Weight:
+        """Outcomes below ``threshold`` count: troughs, negative prices."""
+        return cls(float(threshold), "below")
+
+    @property
+    def _spec(self) -> tuple[float, bool]:
+        return (self.threshold, self.direction == "above")
+
+
+def _limit(limit: float | ArrayLike) -> list[float]:
+    if np.ndim(limit) == 0:
+        return [float(limit)]
+    return _array(limit, "limit", 1).tolist()
+
+
+def _tails(tails: str) -> bool:
+    if tails not in ("refuse", "extrapolated"):
+        raise ValueError(f"tails is {tails!r}: choose 'refuse' or 'extrapolated'")
+    return tails == "extrapolated"
+
+
+@dataclass(frozen=True)
+class EventScoring:
+    """Event scores of one series on a board (``Board(events={series: EventScoring(...)})``):
+    with ``weight`` the threshold-weighted pinball loss of every forecast (and the
+    threshold-weighted CRPS of paths); with ``limit`` (a number, or one per interval of the day)
+    the Brier score of the probability of exceeding it. ``tails="refuse"`` refuses a day whose
+    limit lies beyond a forecast's outer quantiles; ``"extrapolated"`` scores it and says so.
+    Scores cover every interval, never only the days an event happened (Lerch et al. 2017)."""
+
+    weight: Weight | None = None
+    limit: float | ArrayLike | None = None
+    tails: str = "refuse"
+
+    def __post_init__(self) -> None:
+        if self.weight is None and self.limit is None:
+            raise ValueError("an EventScoring needs a weight, a limit or both")
+        _tails(self.tails)
+
+    def _spec(self, series: str) -> tuple:
+        return (series, None if self.weight is None else self.weight._spec,
+                None if self.limit is None else _limit(self.limit), _tails(self.tails))
+
+
+@dataclass(frozen=True)
+class Exceedance:
+    """Probabilities of exceeding a limit, one per interval; ``extrapolated`` says whether any
+    came from the tail rule beyond the outer quantiles."""
+
+    probabilities: np.ndarray
+    extrapolated: bool
+
+
+def tw_crps(samples: ArrayLike, observed: float, weight: Weight) -> float:
+    """The threshold-weighted CRPS of draws of one quantity: the sample CRPS after the weight's
+    chaining function (Allen, Ginsbourger & Ziegel 2023).
+
+    >>> round(tw_crps([0.0, 2.0, 5.0], 1.0, Weight.above(1.0)), 12)
+    0.777777777778
+    """
+    return _probcast.tw_crps(_array(samples, "samples", 1), float(observed), weight._spec)
+
+
+def tw_pinball(forecast: ArrayLike, observed: ArrayLike, *, weight: Weight,
+               levels: Sequence[float] = DECILES) -> list[float]:
+    """The threshold-weighted pinball loss per level, averaged over the observed rows: proper for
+    each quantile (Gneiting 2011, Theorem 9 and the remark after it). Quantile forecasts get no CRPS: their level set
+    decides the value.
+
+    >>> tw_pinball([[380.0, 420.0]], [450.0], weight=Weight.above(400.0), levels=[0.1, 0.9])
+    [5.0, 27.0]
+    """
+    return _probcast.tw_pinball(_forecast2d(forecast), _array(observed, "observed", 1), list(levels),
+                                weight._spec)
+
+
+def exceedance(forecast: ArrayLike, limit: float | ArrayLike, *, levels: Sequence[float] = DECILES,
+               tails: str = "refuse") -> Exceedance:
+    """The probability of exceeding ``limit`` (a number, or one per row) in each row of a quantile
+    forecast, read linear in the normal score between its quantiles. A limit beyond the outer
+    quantiles raises ValueError unless ``tails="extrapolated"``, which the result then says.
+
+    >>> exceedance([[300.0, 350.0, 410.0]], 410.0, levels=[0.1, 0.5, 0.9]).probabilities.round(12)
+    array([0.1])
+    """
+    p, extrapolated = _probcast.exceedance(_forecast2d(forecast), _limit(limit), list(levels), _tails(tails))
+    return Exceedance(np.asarray(p, dtype=np.float64), extrapolated)
+
+
+def brier(probabilities: ArrayLike, observed: ArrayLike, limit: float | ArrayLike) -> float:
+    """The Brier score (Brier 1950) of exceedance probabilities against outcomes: the mean of
+    ``(p - [y > limit])²`` over observed rows (NaN outcomes skipped).
+
+    >>> round(brier([0.1, 0.8], [420.0, 300.0], 410.0), 12)
+    0.725
+    """
+    p = _array(probabilities, "probabilities", 1)
+    y = _array(observed, "observed", 1)
+    if len(p) != len(y):
+        raise ValueError(f"observed has {len(y)} values for {len(p)} probabilities")
+    if np.isinf(y).any():
+        raise ValueError("observed holds an infinite value")
+    limits = np.broadcast_to(np.asarray(_limit(limit)), y.shape) if np.ndim(limit) == 0 else _array(limit, "limit", 1)
+    if limits.shape != y.shape:
+        raise ValueError(f"limit has {len(limits)} values for {len(y)} outcomes")
+    seen = ~np.isnan(y)
+    return _probcast.brier_reliability(p[seen].tolist(), (y[seen] > limits[seen]).tolist())["score"]
+
+
+def brier_reliability(probabilities: ArrayLike, events: ArrayLike) -> dict:
+    """The Brier score of probabilities of an event and its CORP decomposition (Dimitriadis,
+    Gneiting & Jordan 2021): ``score = miscalibration - discrimination + uncertainty``, with the
+    reliability ``diagram`` of (probability, recalibrated probability) pairs."""
+    return _probcast.brier_reliability(_array(probabilities, "probabilities", 1).tolist(),
+                                       [bool(e) for e in np.asarray(events).ravel()])
+
+
+def ask_twice(
+    model: _Model,
+    history: ArrayLike,
+    *,
+    start: _dt.datetime,
+    step_minutes: int,
+    day: _dt.date,
+    cutoff: str,
+    tz: str = "Europe/Berlin",
+    levels: Sequence[float] = DECILES,
+    paths: int = 200,
+    seed: int = 0,
+    covariates: Covariates | None = None,
+) -> np.ndarray:
+    """Paths (paths × steps) from any quantile model, asked twice: for the series and for its
+    first differences; their spreads give the correlation of neighbouring steps (Poludnyakov &
+    Zaytsev 2026, eqs. 2–5). The day's grid is the history's step."""
+    if not 0 <= seed < 2**64:
+        raise ValueError(f"seed is {seed}: it must be in 0 .. 2**64 - 1")
+    drawn = _probcast.ask_twice(
+        _model(model, cutoff, day, day), _array(history, "history", 1), _seconds(start, "start"),
+        step_minutes, _day(day), tz, list(levels), cutoff, paths, seed,
+        None if covariates is None else covariates._inputs,
+    )
+    return np.frombuffer(drawn, dtype=np.float64).reshape(paths, -1).copy()
+
+
+def christoffersen(hits: Sequence[bool | None], nominal: float) -> dict:
+    """Christoffersen's tests (1998, International Economic Review 39(4), 841–862) of one hit
+    sequence, True when the outcome lay in the interval and None for a day without an
+    observation: unconditional coverage, independence and conditional coverage with χ² p-values;
+    an untestable one is None with a ``reason``.
+
+    >>> t = christoffersen([True, False, True, True, None, False, True], 0.8)
+    >>> t["days"], t["transitions"]
+    (6, [[0, 2], [1, 1]])
+    """
+    return _probcast.christoffersen([None if h is None else bool(h) for h in hits], float(nominal))
+
+
+def chi_square_tail(x: float, degrees: int) -> float:
+    """The upper tail of a χ² distribution with ``degrees`` degrees of freedom (Press et al.
+    2007, Numerical Recipes 3rd ed., §6.2).
+
+    >>> round(chi_square_tail(3.841458820694124, 1), 6)
+    0.05
+    """
+    return _probcast.chi_square_tail(float(x), int(degrees))
+
+
 def energy_score(paths: ArrayLike, observed: ArrayLike) -> float:
     """The energy score (Gneiting & Raftery 2007) of ``paths`` (paths × steps, from ``sample`` or
     any model that emits samples) against one outcome per step; lower is better. Compare models at
@@ -575,11 +872,12 @@ def giacomini_white(differences: ArrayLike) -> GiacominiWhite:
 
 
 class Publications:
-    """Observation versions for one series in any order, with inclusive availability.
+    """Observation versions of one series, in any order: at each issue the latest release
+    received by then wins (inclusive). A NaN withdraws a reading; an interval without a
+    publication stays missing, never filled from the scoring truth.
 
-    All times must be aware whole seconds. Receipt defaults to publication.
-    With receipts, equal retries use the earliest arrival. Latest eligible release wins.
-    A NaN withdraws a reading. Missing publications never fall back to scoring truth.
+    Times are aware whole seconds. ``received_at`` defaults to ``published_at``; of equal retries
+    the earliest receipt counts.
     """
 
     __slots__ = ("_stream",)
@@ -662,122 +960,65 @@ class ArchiveBatch:
     rows: int
 
 
-def archives_from_columns(
+def read_archives(
+    frame: Any,
     *,
-    series: Sequence[str],
-    model: Sequence[str],
-    issued_at: Sequence[_dt.datetime],
-    delivery_start: Sequence[_dt.datetime],
-    level: Sequence[float],
-    value: Sequence[float],
     tz: str,
     step_minutes: int,
-    levels: Sequence[float],
-    received_at: Sequence[_dt.datetime] | None = None,
+    levels: Sequence[float] | None = None,
+    columns: Columns = Columns(),
 ) -> ArchiveBatch:
-    """Group unordered quantile cells by series, model, local day and exact issue instant.
+    """Archives from a forecast frame (polars, pandas, pyarrow, a lazy frame or a duckdb
+    relation) or a mapping of columns: one row per (series, model, issue, slot, level) cell, in
+    any order. ``columns`` names the columns: ``Columns()`` (probcast's long format),
+    ``Columns.nixtla()``, ``Columns.hubverse(...)`` or your own names.
 
-    A grid becomes usable at its latest cell receipt (defaulting to issue time).
-    Pass one value per column per cell. Every issue needs the complete delivery grid.
-    Times must be aware whole seconds. Errors identify the original zero-based row
-    or a missing key. The returned day count counts distinct (series, model, day) keys.
+    Cells are matched by their keys, not their positions: every issue needs its complete
+    delivery grid in ``tz``, a cell twice or two levels on one basis point is refused naming the
+    rows. Times are aware whole seconds; a grid counts from its latest receipt (``received_at``,
+    else the issue time). ``levels=None`` takes the levels in the frame.
+
+    >>> t = _dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc)
+    >>> cells = {"series": ["a"] * 48, "model": ["m"] * 48, "issued_at": [t] * 48,
+    ...          "slot": [t + _dt.timedelta(hours=h) for h in range(24) for _ in (0, 1)],
+    ...          "level": [0.1, 0.9] * 24, "value": [1.0, 2.0] * 24}
+    >>> read_archives(cells, tz="UTC", step_minutes=60).versions
+    1
     """
-    columns = (series, model, issued_at, delivery_start, level, value,
-               issued_at if received_at is None else received_at)
-    n = len(series)
-    if not n or any(len(column) != n for column in columns):
-        raise ValueError("columns must be nonempty and have equal lengths")
-    levels = list(levels)
-    expected = _probcast.basis_points(levels)
-    canonical = {}
-    positions = {bp: j for j, bp in enumerate(expected)}
-    starts: dict[int, int] = {}
-    cells = []
-    for row, (s, m, issue, delivery, tau, v, receipt) in enumerate(zip(*columns, strict=True)):
-        try:
-            if not isinstance(s, str) or not s.strip():
-                raise ValueError("series must be a nonempty string")
-            if not isinstance(m, str) or not m.strip():
-                raise ValueError("model must be a nonempty string")
-            issued = _seconds(issue, "issued_at")
-            received = issued if received_at is None else _seconds(receipt, "received_at")
-            if received < issued:
-                raise ValueError("received_at precedes issued_at")
-            start = _seconds(delivery, "delivery_start")
-            starts.setdefault(start, row)
-            try:
-                probability = float(tau)
-                if probability not in canonical:
-                    canonical[probability] = _probcast.basis_points([probability])[0]
-                bp = canonical[probability]
-            except (TypeError, ValueError, OverflowError) as error:
-                raise ValueError(f"invalid level {tau!r}") from error
-            if bp not in positions:
-                raise ValueError(f"unexpected level {tau!r}")
-            try:
-                number = float(v)
-            except (ValueError, TypeError, OverflowError) as error:
-                raise ValueError("value must be numeric") from error
-            if not math.isfinite(number):
-                raise ValueError("value must be finite")
-            cells.append((s, m, issued, start, positions[bp], number, row, received))
-        except (ValueError, OverflowError) as error:
-            raise ValueError(f"row {row} ({s!r}, {m!r}): {error}") from error
-
-    times = sorted(starts)
-    try:
-        slots = _probcast.delivery_slots(times, tz, step_minutes)
-    except ValueError as error:
-        # Locate the original row only on the failure path.
-        for t in times:
-            try:
-                _probcast.delivery_slots([t], tz, step_minutes)
-            except ValueError as detail:
-                raise ValueError(f"row {starts[t]}: delivery_start: {detail}") from detail
-        raise error
-    grid = dict(zip(times, slots, strict=True))
-    groups = {}
-    available = {}
-    for s, m, issued, start, j, number, row, received in cells:
-        day, slot, count = grid[start]
-        key = (s, m, day, issued)
-        available[key] = max(available.get(key, issued), received)
-        group = groups.setdefault(key, {})
-        if (slot, j) in group:
-            raise ValueError(f"row {row}: duplicate cell for {key}, slot {slot}, level {levels[j]}")
-        group[slot, j] = (number, row, count)
-
-    del cells, starts, grid, times, slots
-    archives = {}
+    cells = _frames.forecast_cells(frame, columns)
+    levels, groups = _frames.archive_groups(
+        cells, levels, lambda times: _probcast.delivery_slots(times.tolist(), tz, step_minutes))
+    archives: dict[tuple[str, str], Archive] = {}
     days = set()
-    for key, group in groups.items():
-        s, m, day, issued = key
+    for s, m, day, issued, received, forecast in groups:
+        key = (str(cells["series_names"][s]), str(cells["model_names"][m]))
+        if key not in archives:
+            archives[key] = Archive(key[1], tz=tz, step_minutes=step_minutes, levels=levels)
+        archives[key]._archive.add(day, issued, forecast, received)
         days.add((s, m, day))
-        count = next(iter(group.values()))[2]
-        if len(group) != count * len(expected):
-            for slot in range(count):
-                for j, tau in enumerate(levels):
-                    if (slot, j) not in group:
-                        raise ValueError(f"missing cell for {key}, slot {slot}, level {tau}")
-        forecast = np.empty((count, len(expected)))
-        for (slot, j), (number, _, _) in group.items():
-            forecast[slot, j] = number
-        crossed = np.argwhere(forecast[:, 1:] < forecast[:, :-1])
-        if len(crossed):
-            slot, j = crossed[0]
-            row = group[slot, j + 1][1]
-            raise ValueError(f"row {row}: crossed value for {key}, slot {slot}, level {levels[j + 1]}")
-        if (s, m) not in archives:
-            archives[s, m] = Archive(m, tz=tz, step_minutes=step_minutes, levels=levels)
-        archives[s, m]._archive.add(day, issued, forecast, available[key])
-    return ArchiveBatch(archives, len(days), len(groups), n)
+    return ArchiveBatch(archives, len(days), len(groups), len(cells["row"]))
+
+
+def read_publications(
+    frame: Any, *, time: str = "time", published_at: str = "published_at", value: str = "value",
+    received_at: str | None = None,
+) -> Publications:
+    """Observation versions from a data frame or a mapping of columns: one row per interval
+    start and publication, as ``Publications`` takes them (see there)."""
+    table = _frames._Frame(frame)
+    stream = Publications.__new__(Publications)
+    stream._stream = _probcast.Publications(
+        table.instants(time).tolist(), table.instants(published_at).tolist(), table.numbers(value, missing=True),
+        None if received_at is None else table.instants(received_at).tolist(),
+    )
+    return stream
 
 
 class Covariates:
-    """Named as-of series. For example, Covariates(temperature=air) with a Publications stream.
+    """Named model inputs, each a ``Publications`` stream: ``Covariates(temperature=air)``.
 
-    Supply exact interval starts and actual availability for historical and future values.
-    Revisions and withdrawals take effect at receipt. Each model sees its own issue.
+    Give exact interval starts and real availability for past and future values. Each forecast
+    sees the releases received by its own issue time, revisions and withdrawals included.
     """
 
     __slots__ = ("_inputs",)
@@ -788,16 +1029,17 @@ class Covariates:
 
 @dataclass(frozen=True)
 class Conformal:
-    """Reforecast recent local days at their original cutoffs.
+    """``model`` recalibrated on its own forecasts of the last ``days`` local days, reforecast
+    at their original issue times: level-wise conformal shifts (Romano et al. 2019), or with
+    ``rate`` in (0, 1] quantile tracking (Angelopoulos et al. 2023).
 
-    Supply rate in (0, 1] for chronological tracking. Requires a cutoff schedule
-    and a full grid. Set min_observed=.95 to accept days with at least 95% of
-    slots observed. NaN slots are skipped. The default requires complete days.
-    Set lookback to search a longer span for the requested number of qualifying
-    days. A failed historical forecast fails the target day.
+    Needs a cutoff (a board, a stress test or ``forecast(cutoff=...)``) and a full grid.
+    ``min_observed=0.95`` accepts days with 95 % of slots observed (default: complete days);
+    ``lookback`` searches that many days for qualifying ones. A failed past forecast fails the
+    target day.
     """
 
-    model: str | Archive | CalendarClimatology
+    model: str | Archive | CalendarClimatology | Model | Callable[[Task], ArrayLike]
     days: int
     rate: float | None = None
     _: KW_ONLY
@@ -821,18 +1063,19 @@ class Conformal:
             raise ValueError("min_observed must be in (0, 1]")
         if self.rate is not None and not fraction(self.rate):
             raise ValueError("tracking rate must be in (0, 1]")
-        if not isinstance(self.model, (str, Archive, CalendarClimatology)):
-            raise ValueError("expected a baseline name, CalendarClimatology or Archive")
+        if not isinstance(self.model, (str, Archive, CalendarClimatology, Model)) and not callable(self.model):
+            raise ValueError("expected a baseline name, CalendarClimatology, Archive or a Python model")
 
 
 class PeakClassification:
-    """Classify full rolling windows per feeder (Kaas et al. 2026, §3.3 and Table 4).
+    """Overload alarms per feeder: rolling ``window_minutes`` means of forecast and truth against
+    a threshold of ``share`` times the largest absolute observation (Kaas et al. 2026, §3.3 and
+    Table 4).
 
-    Use tails=(.05, .95) for production and consumption respectively. By default
-    both use the median. Use finite forecasts and keep missing observations on
-    the grid as NaN. The threshold uses all finite observations. Each full window
-    counts once in windows (scored) or skipped_windows (missing truth).
-    At least one complete window is required. Undefined rates are None.
+    Both directions use the median unless ``tails=(0.05, 0.95)`` names the production and
+    consumption levels. Keep missing observations on the grid as NaN: each full window counts in
+    ``windows`` (scored) or ``skipped_windows`` (missing truth). At least one complete window is
+    required; undefined rates are None.
 
     >>> peaks = PeakClassification()
     >>> peaks.point([4.] * 4, [4.] * 4, step_minutes=15)["consumer"]["f1"]
@@ -857,8 +1100,113 @@ class PeakClassification:
                                   step_minutes, list(levels))
 
 
-_Model = str | Archive | CalendarClimatology | Conformal
-_Spec = tuple[str | _Archive | _probcast.Calendar, tuple[int, int, float | None, float] | None]
+class Task:
+    """What a Python model sees of one forecast: exactly what a built-in model sees at the gate.
+
+    ``history`` holds the series up to the cutoff (NaN where unknown), from ``history_start`` every
+    ``step_minutes``; ``starts`` the delivery day's interval starts (``datetime64[s]``, UTC);
+    ``covariate(name)`` each interval's input as published by ``issued_at`` (NaN when withheld or
+    late). With ``differenced`` the history is the series' first differences and the model is asked
+    for a forecast of increments (``ask_twice``, path scoring); raise to decline. Arrays are
+    read-only copies.
+    """
+
+    __slots__ = ("history", "history_start", "step_minutes", "date", "tz", "starts", "levels",
+                 "issued_at", "covariates_allowed", "differenced", "_covariates")
+
+    def __init__(self, view: _probcast.TaskView) -> None:
+        utc = _dt.timezone.utc
+        self.history = np.frombuffer(view.history, dtype=np.float64)
+        self.history_start = _dt.datetime.fromtimestamp(view.history_start, utc)
+        self.step_minutes = int(view.step_minutes)
+        self.date = _dt.date.fromisoformat(view.date)
+        self.tz = view.tz
+        self.starts = np.frombuffer(view.starts, dtype=np.int64).astype("datetime64[s]")
+        self.starts.flags.writeable = False
+        self.levels = tuple(view.levels)
+        self.issued_at = _dt.datetime.fromtimestamp(view.issued_at, utc)
+        self.covariates_allowed = bool(view.covariates_allowed)
+        self.differenced = bool(view.differenced)
+        self._covariates = dict(view.covariates)
+
+    def covariate(self, name: str) -> np.ndarray:
+        """Each delivery interval's value of input ``name`` as published by the issue time; NaN
+        where withheld, missing or late (all NaN when the task withholds covariates)."""
+        values = self._covariates.get(name)
+        if values is None:
+            return np.full(len(self.starts), np.nan)
+        return np.frombuffer(values, dtype=np.float64)
+
+    def __repr__(self) -> str:
+        return (f"Task(date={self.date}, tz={self.tz!r}, intervals={len(self.starts)}, "
+                f"levels={len(self.levels)}, issued_at={self.issued_at.isoformat()}, "
+                f"history={len(self.history)}, differenced={self.differenced})")
+
+
+_RESERVED = frozenset(BASELINES) | {"vanilla", "pooled-vanilla", "calendar-climatology"}
+
+
+class Model:
+    """A Python model for a board, a stress test, ``Conformal`` or ``ask_twice``: a callable
+    ``model(task) -> array`` or an object with a ``forecast(task)`` method, returning one row per
+    interval of ``task.starts`` and one column per level of ``task.levels``.
+
+    Plain functions and objects can be passed directly; ``Model`` names one explicitly. The name is
+    ``name=``, else the object's ``name`` attribute, else the function's name. An exception raised
+    by the model is that day's failure ("ValueError: ...") and the run goes on; KeyboardInterrupt
+    stops it after the days already scored.
+
+    >>> def persistence(task):  # doctest: +SKIP
+    ...     return np.tile(task.history[-96:], (len(task.levels), 1)).T
+    >>> board.run("load", load, models=["naive-week", persistence], ...)  # doctest: +SKIP
+    """
+
+    __slots__ = ("model", "name", "_call")
+
+    def __init__(self, model: Callable[[Task], ArrayLike] | object, *, name: str | None = None) -> None:
+        method = getattr(model, "forecast", None)
+        call = method if callable(method) else model
+        if not callable(call):
+            raise TypeError(f"a model must be callable or have a forecast(task) method, got {type(model).__name__}")
+        if name is None:
+            attribute = getattr(model, "name", None)
+            name = attribute if isinstance(attribute, str) else getattr(model, "__name__", None)
+        if not isinstance(name, str) or not name.strip() or name == "<lambda>":
+            raise ValueError("name this model: Model(model, name=...) (a lambda or an unnamed object has none)")
+        if name in _RESERVED:
+            raise ValueError(f"the model name {name!r} is a built-in baseline's: choose another")
+        self.model = model
+        self.name = name
+        self._call = call
+
+    def _compiled(self) -> _probcast.PyModel:
+        call = self._call
+
+        def adapter(view: _probcast.TaskView) -> np.ndarray:
+            return np.ascontiguousarray(call(Task(view)), dtype=np.float64)
+
+        return _probcast.PyModel(self.name, adapter)
+
+    def __repr__(self) -> str:
+        return f"Model({self.name!r})"
+
+
+_Model = str | Archive | CalendarClimatology | Conformal | Model | Callable[[Task], ArrayLike]
+_Spec = tuple[str | _Archive | _probcast.Calendar | _probcast.PyModel, tuple[int, int, float | None, float] | None]
+
+
+def _name(model: object) -> str:
+    if isinstance(model, str):
+        return model
+    if isinstance(model, Conformal):
+        return _name(model.model)
+    if isinstance(model, Model):
+        return model.name
+    if isinstance(model, Archive):
+        return model.name
+    if isinstance(model, CalendarClimatology):
+        return "calendar-climatology"
+    return Model(model).name
 
 
 def _model(model: _Model, cutoff: str | None, first: _dt.date, last: _dt.date, delay: int = 0) -> _Spec:
@@ -878,15 +1226,27 @@ def _model(model: _Model, cutoff: str | None, first: _dt.date, last: _dt.date, d
         return model._archive, settings
     if isinstance(model, CalendarClimatology):
         return model._calendar(first, last), settings
-    return model, settings
+    if isinstance(model, str):
+        return model, settings
+    if not isinstance(model, Model):
+        model = Model(model)
+    return model._compiled(), settings
 
 
 def _models(models: Sequence[_Model] | _Model | None, cutoff: str,
             first: _dt.date, last: _dt.date, degradation: str = "") -> list[_Spec]:
     if models is None:
         models = baselines(cutoff)
-    elif isinstance(models, (str, Archive, CalendarClimatology, Conformal)):
+    elif isinstance(models, (str, Archive, CalendarClimatology, Conformal, Model)) or callable(models):
         models = [models]
+    seen: set[str] = set()
+    for model in models:
+        name = _name(model)
+        if isinstance(model, Conformal):
+            continue  # its own name, "conformal(<model>,<days>)"
+        if name in seen:
+            raise ValueError(f"two models are named {name!r}: name each with Model(model, name=...)")
+        seen.add(name)
     # Include the extra local dates a late-meter stress run may need across DST.
     hours = int(degradation[5:-1]) if degradation.startswith("late:") else 0
     delay = (hours + 23) // 24 + 1 if hours else 0
@@ -894,28 +1254,94 @@ def _models(models: Sequence[_Model] | _Model | None, cutoff: str,
 
 
 class Board:
-    """Daily scores of models on series, compared against a reference (naive-week).
+    """Daily scores of models on series behind one gate, ``cutoff``: forecasts are issued at a local
+    time the day before (``"prices@11:30"`` or ``"metered@11:30"``) and one received later is
+    refused. The reference is chosen on the first ``validation_days`` dates among the gate's
+    baselines on the board, and those dates are not ranked; ``reference=`` names it instead.
 
-    >>> board = Board()
-    >>> board.run("price", prices, start=t0, step_minutes=15, first=d1, last=d2,
-    ...           cutoff="prices@11:30")                               # doctest: +SKIP
-    >>> board.add("price", "mine", _dt.date(2026, 6, 1), [1.] * 24, [0.] * 24, levels=[.5], step_minutes=60)
-    >>> print(board.rank("wis"))                                       # doctest: +SKIP
+    ``tariff`` adds a cost and regret per day, ``bounds=(low, high)`` the share of impossible
+    quantile values, ``coverage_days`` the length of the operating window whose worst coverage is shown
+    (and of the windows counted as meeting nominal), ``coverage_tolerance`` the gap to nominal that
+    flags an hour or month of coverage, ``paths`` path scores,
+    ``events={series: EventScoring(...)}`` event scores on those series (refused days in
+    ``refusals``), ``peaks`` keeps predictions for ``peak_classification``.
+
+    >>> board = Board("prices@11:30", reference="naive-week")
+    >>> board.run("price", prices, start=t0, step_minutes=15, first=d1, last=d2)  # doctest: +SKIP
+    >>> print(board.rank("wis"))                                                   # doctest: +SKIP
     """
 
     __slots__ = ("_board",)
 
-    def __init__(self, reference: str = "naive-week", *, peaks: PeakClassification | None = None) -> None:
-        self._board = _Board(reference, None if peaks is None else peaks._metric)
+    def __init__(
+        self,
+        cutoff: str,
+        *,
+        reference: str | None = None,
+        validation_days: int = 28,
+        peaks: PeakClassification | None = None,
+        tariff: Tariff | None = None,
+        bounds: tuple[float, float] | None = None,
+        coverage_days: int = 7,
+        paths: PathScoring | None = None,
+        events: dict[str, EventScoring] | None = None,
+        coverage_tolerance: float = 0.02,
+    ) -> None:
+        self._board = _Board(
+            cutoff,
+            reference,
+            validation_days,
+            None if peaks is None else peaks._metric,
+            None if tariff is None else (tariff.under, tariff.over),
+            None if bounds is None else (float(bounds[0]), float(bounds[1])),
+            coverage_days,
+            None if paths is None else (paths.draws, paths.seed, paths.limit),
+            [scoring._spec(series) for series, scoring in (events or {}).items()],
+            float(coverage_tolerance),
+        )
+
+    @property
+    def coverage_tolerance(self) -> float:
+        """The gap to nominal beyond which an hour or month of coverage is flagged (with a 95 %
+        Wilson interval that excludes nominal)."""
+        return self._board.coverage_tolerance
+
+    @property
+    def cutoff(self) -> str:
+        """The gate every forecast passes."""
+        return self._board.cutoff
+
+    @property
+    def reference(self) -> str | None:
+        """The named reference, or None when the board chooses it on validation days."""
+        return self._board.reference
+
+    def issued_at(self, day: _dt.date, *, tz: str = "Europe/Berlin") -> _dt.datetime:
+        """When the forecast of ``day`` in ``tz`` is issued under the gate: the latest
+        ``received_at`` that ``add`` accepts.
+
+        >>> Board("prices@11:30").issued_at(_dt.date(2026, 6, 2))
+        datetime.datetime(2026, 6, 1, 9, 30, tzinfo=datetime.timezone.utc)
+        """
+        return _dt.datetime.fromtimestamp(self._board.issued_at(_day(day), tz), _dt.timezone.utc)
+
+    @property
+    def refusals(self) -> list[dict]:
+        """Scored forecasts without a cost, path scores or event scores, with the reason."""
+        return self._board.refusals
 
     def peak_classification(self, series: str, model: str, *, median: bool = False) -> dict:
-        """Pool contiguous days. On a tail board, median=True scores the same span at the median."""
+        """Peak classification of ``model`` on ``series`` over its consecutive days (needs
+        ``peaks=``); ``median=True`` scores the median on a board with tails."""
         return self._board.peak_classification(series, model, median)
 
     def add(self, series: str, model: str, day: _dt.date, forecast: ArrayLike, observed: ArrayLike,
-            *, levels: Sequence[float] = DECILES, tz: str = "Europe/Berlin", step_minutes: int = 15) -> None:
-        """Score a complete delivery grid. All models must share truth, including NaN positions."""
-        self._board.add(series, model, _day(day), _forecast2d(forecast),
+            *, received_at: _dt.datetime, levels: Sequence[float] = DECILES, tz: str = "Europe/Berlin",
+            step_minutes: int = 15) -> None:
+        """Score a complete delivery grid of a forecast received at ``received_at`` (an aware
+        datetime). One received after the gate's issue time for ``day`` raises ValueError. All
+        models must share truth, including NaN positions."""
+        self._board.add(series, model, _day(day), _seconds(received_at, "received_at"), _forecast2d(forecast),
                         _array(observed, "observed", 1), list(levels), tz, step_minutes)
 
     def run(
@@ -927,7 +1353,6 @@ class Board:
         step_minutes: int,
         first: _dt.date,
         last: _dt.date,
-        cutoff: str,
         publications: Publications | None = None,
         covariates: Covariates | None = None,
         models: Sequence[_Model] | _Model | None = None,
@@ -937,12 +1362,13 @@ class Board:
     ) -> None:
         """Forecasts every day from ``first`` to ``last`` with each of ``models`` (names from
         ``BASELINES``, "vanilla", "pooled-vanilla", ``Conformal``, ``CalendarClimatology``
-        and ``Archive`` objects), scores it against ``history`` and adds it.
+        and ``Archive`` objects, or Python models: see ``Model``), scores it against ``history``
+        and adds it.
 
-        ``cutoff`` says when forecasts are issued, as a local time the day before, and what is
-        known then: ``"prices@11:30"`` for day-ahead prices, known to the end of that day, or
-        ``"metered@11:30"`` for load, wind and solar, known up to that time. A model that cannot
-        forecast a day is listed in ``failures``. Omit models to use METERED_BASELINES or PRICE_BASELINES.
+        Each forecast is issued at the board's cutoff and sees what is known then: for
+        ``"prices@11:30"`` the whole day before, for ``"metered@11:30"`` history up to that time.
+        A model that cannot forecast a day is listed in ``failures``. Omit models to use the
+        cutoff's baselines.
 
         With publications, history supplies only the grid and scoring outcomes. Models see
         the latest release at issue for each eligible interval. Unpublished inputs are NaN."""
@@ -953,11 +1379,10 @@ class Board:
             step_minutes,
             _day(first),
             _day(last),
-            _models(models, cutoff, first, last),
+            _models(models, self.cutoff, first, last),
             tz,
             step_minutes if day_step_minutes is None else day_step_minutes,
             list(levels),
-            cutoff,
             None if publications is None else publications._stream,
             None if covariates is None else covariates._inputs,
         )
@@ -971,8 +1396,18 @@ class Board:
         """Each (series, model, day) a model could not forecast, with the reason."""
         return self._board.failures
 
+    def scores(self, *, backend: Any = None) -> dict[str, np.ndarray] | Any:
+        """One row per scored or failed (series, model, day): the daily scores, case counts and
+        the failure or refusal reason, null (NaN) where a score was not computed. NumPy columns by
+        default; ``backend="polars"``, ``"pandas"`` or ``"pyarrow"`` gives that library's frame.
+
+        >>> len(Board("metered@11:30", reference="naive-week").scores()["wis"])
+        0
+        """
+        return _frames.score_table(self._board.entries(), self._board.failures, self._board.refusals, backend)
+
     def paired(self, series: str, model: str, metric: str = "wis") -> dict:
-        """Compare a candidate and the board reference on identical dates of one series.
+        """Compare a candidate and the reference ``rank`` uses on identical dates of one series.
 
         Negative difference favours the candidate. A perfect reference still permits
         a difference. Bounds require two paired days and all resamples to be valid.
@@ -981,9 +1416,13 @@ class Board:
         return self._board.paired(series, model, metric)
 
     def rank(self, metric: str = "wis") -> Ranking:
-        """Rank by mae, rmse, wis, pinball, peak-magnitude, peak-at-observed
-        or peak-timing (elapsed minutes). Peak metrics require complete days.
-        Rows include interval coverage over all scored observations.
+        """Rank by mae, rmse, wis, pinball, peak-magnitude, peak-at-observed, peak-timing
+        (elapsed minutes), cost (with a tariff), crps, path-max, crossing, total, ramp or minimum
+        (with paths), tw-pinball and brier (with events; tw-crps also needs paths): event metrics
+        compare on the series with events only.
+        Peak and path metrics require complete days. The ranking names its gate and
+        reference (``reference_choice``). Rows include the skill score against the reference
+        and interval coverage over all scored observations with its worst window.
         Relative loss requires paired scores and positive reference loss on every
         series. Check each entry in row["audit"] for its series and reason.
         Use summary() to omit the failure list.
@@ -991,7 +1430,8 @@ class Board:
         return self._board.rank(metric)
 
     def relative_intervals(self, metric: str = "wis", *, block_days: int) -> dict:
-        """Paired circular blocks on a complete consecutive panel. Return metadata and rows."""
+        """Paired circular block bootstrap intervals (Politis & Romano 1992) of ``metric``, in
+        blocks of ``block_days`` on complete consecutive dates: metadata and rows."""
         return self._board.relative_intervals(metric, block_days)
 
 
@@ -1007,16 +1447,16 @@ class Stress:
     tenth of the history's hours never arrive, the same hours for every model and day) or
     ``"no-covariates"`` (a model's own inputs, such as weather, are missing).
 
-    >>> stress = Stress("late:24h")
-    >>> stress.run("load", load, start=t0, step_minutes=15, first=d1, last=d2,
-    ...            cutoff="metered@11:30")                             # doctest: +SKIP
+    >>> stress = Stress("late:24h", "metered@11:30")
+    >>> stress.run("load", load, start=t0, step_minutes=15, first=d1, last=d2)  # doctest: +SKIP
     >>> print(stress.report("wis"))                                     # doctest: +SKIP
     """
 
-    __slots__ = ("_stress",)
+    __slots__ = ("_stress", "_cutoff")
 
-    def __init__(self, degradation: str, reference: str = "naive-week") -> None:
-        self._stress = _Stress(degradation, reference)
+    def __init__(self, degradation: str, cutoff: str, *, reference: str | None = None) -> None:
+        self._stress = _Stress(degradation, cutoff, reference)
+        self._cutoff = cutoff
 
     @property
     def degradation(self) -> str:
@@ -1032,7 +1472,6 @@ class Stress:
         step_minutes: int,
         first: _dt.date,
         last: _dt.date,
-        cutoff: str,
         publications: Publications | None = None,
         covariates: Covariates | None = None,
         models: Sequence[_Model] | _Model | None = None,
@@ -1048,11 +1487,10 @@ class Stress:
             step_minutes,
             _day(first),
             _day(last),
-            _models(models, cutoff, first, last, self.degradation),
+            _models(models, self._cutoff, first, last, self.degradation),
             tz,
             step_minutes if day_step_minutes is None else day_step_minutes,
             list(levels),
-            cutoff,
             None if publications is None else publications._stream,
             None if covariates is None else covariates._inputs,
         )
@@ -1074,5 +1512,6 @@ class Stress:
         return self._stress.report(metric)
 
     def relative_intervals(self, metric: str = "wis", *, block_days: int) -> dict:
-        """Paired circular blocks on a complete consecutive panel. Return metadata and rows."""
+        """Paired circular block bootstrap intervals (Politis & Romano 1992) of ``metric``, in
+        blocks of ``block_days`` on complete consecutive dates: metadata and rows."""
         return self._stress.relative_intervals(metric, block_days)

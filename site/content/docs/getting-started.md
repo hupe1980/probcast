@@ -1,27 +1,27 @@
 +++
 title = "Getting started"
-description = "Install probcast, score a quantile forecast and backtest your Rust model against day-ahead baselines."
+description = "Install probcast, score a probabilistic energy forecast by pinball loss and WIS, and backtest your own Rust model against day-ahead load and price baselines."
 weight = 10
 
 [extra]
-seo_title = "Evaluate a probabilistic energy forecast in Rust"
+seo_title = "Evaluate probabilistic energy forecasts in Rust: getting started"
 +++
 
-## Install
+## How do I install probcast?
 
 ```bash
 cargo add probcast          # Rust 1.85 or newer
 pip install probcast        # Python 3.11 or newer: see the Python guide
 ```
 
-The Rust crate depends only on [jiff](https://docs.rs/jiff), re-exported as
-`probcast::jiff` with a bundled time-zone database.
+The crate depends only on [jiff](https://docs.rs/jiff), re-exported as `probcast::jiff` with a
+bundled time-zone database.
 
-## Score a forecast
+## How do I score a quantile forecast?
 
-A forecast is a [`Quantiles`](https://docs.rs/probcast/latest/probcast/struct.Quantiles.html):
-one row per interval, one value per level. It is checked when built (finite, not decreasing
-with the level), so no score is ever computed from a broken forecast.
+Build a [`Quantiles`](https://docs.rs/probcast/latest/probcast/struct.Quantiles.html), one row per
+interval and one value per level, and call `score`. A forecast that is not finite or decreases with
+the level is refused when built.
 
 {% <rust> %}
 ```rust
@@ -51,12 +51,13 @@ assert_eq!(scores.median.unwrap().mae, 4.75);
 Every number is also a field (`scores.wis`, `scores.median`, `scores.pinball`); the
 [scores guide](@/docs/scores.md) defines each.
 
-## Forecast a baseline
+## How do I forecast a baseline?
 
-A [`Day`](https://docs.rs/probcast/latest/probcast/struct.Day.html) is a delivery day on a grid
-in a time zone: `Day::berlin(date)` is the German market's quarter-hour day, with 92, 96 or 100
-intervals. A [`Series`](https://docs.rs/probcast/latest/probcast/struct.Series.html) borrows
-history: a start, a step and the values, NaN where nothing was observed.
+Give a baseline a [`Task`](https://docs.rs/probcast/latest/probcast/struct.Task.html): a delivery
+[`Day`](https://docs.rs/probcast/latest/probcast/struct.Day.html) and the history known at its
+cutoff. `Day::berlin(date)` is the German market's quarter-hour day, with 92, 96 or 100 intervals;
+a [`Series`](https://docs.rs/probcast/latest/probcast/struct.Series.html) holds a start, a step and
+the values, NaN where nothing was observed.
 
 {% <rust> %}
 ```rust
@@ -75,15 +76,16 @@ assert_eq!(q.len(), 92);
 ```
 {% </rust> %}
 
-A [`Task`](https://docs.rs/probcast/latest/probcast/struct.Task.html) limits history to the
-[issue cutoff](@/docs/baselines.md#issue-times-no-look-ahead). Use `Cutoff::Prices` for
-day-ahead prices and `Cutoff::Metered` for load, wind and solar. Apply the same cutoff
-to [weather and other inputs](@/docs/feeders.md#walk-forward-without-look-ahead).
+Use `Cutoff::Prices` for day-ahead prices and `Cutoff::Metered` for load, wind and solar
+([issue times](@/docs/baselines.md#issue-times-no-look-ahead)). Weather inputs follow the
+[same cutoff](@/docs/feeders.md#walk-forward-without-look-ahead).
 
-## Rank models
+## How do I rank models in a backtest?
 
-A [`Board`](https://docs.rs/probcast/latest/probcast/struct.Board.html) runs models over many
-days, or scores forecasts made elsewhere, and ranks them against naive-week:
+A [`Board`](https://docs.rs/probcast/latest/probcast/struct.Board.html) runs models over many days
+behind one gate: forecasts are issued at a fixed time the day before, and none received later
+counts. It chooses the reference among the gate's baselines on the first 28 days and ranks the days
+after them:
 
 {% <rust> %}
 ```rust
@@ -97,8 +99,8 @@ let days = Day::range(date(2026, 9, 1), date(2026, 10, 30), &TimeZone::get("Euro
 let ensemble = Ensemble::new(vec![&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Climatology]);
 let models: [&dyn Forecaster; 5] =
     [&Baseline::NaiveDay, &Baseline::NaiveWeek, &Baseline::Blend, &Baseline::Climatology, &ensemble];
-let mut board = Board::new();
-board.run("DE-LU price", &models, history, &days, &Levels::deciles(), Cutoff::Prices(11, 30))?;
+let mut board = Board::new(Cutoff::Prices(11, 30));
+board.run("DE-LU price", &models, history, &days, &Levels::deciles())?;
 println!("{}", board.rank(Metric::Wis)?);
 # Ok::<(), probcast::Error>(())
 ```
@@ -108,25 +110,31 @@ On the synthetic prices of
 [`examples/backtest.rs`](https://github.com/hupe1980/probcast/blob/main/examples/backtest.rs):
 
 ```text
-Ranking by WIS against naive-week · 1 series · 60 days · 200 day resamples
-  model        days failed paired slots        mean  relative (95 %)      skill   rating (95 %)       calib.       p     MCS
-  naive-week     60      0     60  5764      6.6345  1.000 (1.000–1.000)   1.000  956 (890–1018)        0.007       —   1.000
-  blend          60      0     60  5764      6.9616  1.049 (0.979–1.123)   1.049  1261 (1193–1345)      0.008   0.239   0.220
-  ensemble       60      0     60  5764      7.2351  1.091 (1.001–1.202)   1.091  1114 (1085–1146)      0.019   0.097   0.165
-  climatology    60      0     60  5764      8.5340  1.286 (1.142–1.437)   1.286  962 (890–1022)        0.014   0.000   0.000
-  naive-day      60      0     60  5764     10.3065  1.553 (1.350–1.787)   1.553  707 (645–753)         0.007   0.000   0.000
+Ranking by WIS · gate prices@11:30 · reference naive-week (best of 4 baselines on 28 validation days 2026-09-01 … 2026-09-28) · 1 series · 32 days · 200 day resamples
+  model        days failed paired slots        mean  relative (95 %)       skill  pairwise  rating (95 %)        calib.       p     MCS   cover   worst
+  naive-week     32      0     32  3076      6.7936  1.000 (1.000–1.000)    0.000     1.000  947 (840–1035)        0.012       —   1.000   0.771   0.741
+  blend          32      0     32  3076      7.0223  1.034 (0.937–1.142)   -0.034     1.034  1261 (1182–1376)      0.011   0.539   0.570   0.781   0.763
+  ensemble       32      0     32  3076      7.3831  1.087 (0.962–1.223)   -0.087     1.087  1117 (1090–1166)      0.017   0.255   0.415   0.842   0.823
+  climatology    32      0     32  3076      8.6505  1.273 (1.077–1.444)   -0.273     1.273  958 (889–1035)        0.016   0.011   0.000   0.760   0.729
+  naive-day      32      0     32  3076     10.3560  1.524 (1.285–1.830)   -0.524     1.524  717 (632–775)         0.012   0.001   0.000   0.792   0.774
+  naive-week 80 %: hours 0, 15, 16, 17, 20, 21 off nominal (113/128, 93/128, 92/128, 93/128, 93/128, 92/128); months 10 off nominal (2212/2884); windows meeting 0/26, shortfall 0.03; cc rejects 4 of 24 hours at 5 % (1.2 by chance)
+  …
+  naive-week: worst 80 % interval coverage 501/676 on DE-LU price 2026-10-22 … 2026-10-28
+  …
   90 % model confidence set (MCS p ≥ 0.10): naive-week, blend, ensemble
 ```
 
-The 60 days include the autumn clock change, so the comparison uses 5,764 quarter-hours.
-Blend wins more often but loses more on bad days. Its interval includes 1, and the
-90% model confidence set retains naive-week, blend and the ensemble. The
-[comparison guide](@/docs/comparison.md) explains every column.
+Naive-week had the lowest WIS of the four baselines on the 28 validation days, so it is the
+reference for the 32 days after them: 3,076 quarter-hours, including the autumn clock change. Blend
+wins more often but loses more on bad days; its interval includes 1, and the 90 % model confidence
+set keeps naive-week, blend and the ensemble. The 80 % intervals cover 76–84 % of the outcomes, but
+only 73–82 % in their worst week. The [comparison guide](@/docs/comparison.md) explains every column
+and the coverage lines.
 
 ## Your own model
 
-Implement [`Forecaster`](https://docs.rs/probcast/latest/probcast/trait.Forecaster.html): a
-name and one `forecast` method. Ensembles and boards then work with it.
+Implement [`Forecaster`](https://docs.rs/probcast/latest/probcast/trait.Forecaster.html), a name and
+one `forecast` method, and pass it to a board or an ensemble:
 
 {% <rust> %}
 ```rust
@@ -152,9 +160,8 @@ impl Forecaster for LastWeek {
 ```
 {% </rust> %}
 
-Two lookups make features that survive clock changes: `Series::lagged` gives a day's values from n
-days earlier at the same local time, and `Series::by_local_time` gives every day the same length, with
-a repeated hour averaged and a skipped one interpolated.
-
-Forecasts that already exist need no model: put them in an
-[`Archive`](@/docs/baselines.md#forecasts-made-elsewhere).
+`Series::lagged` gives a day's values from n days earlier at the same local time;
+`Series::by_local_time` gives every day the same length, averaging a repeated hour and
+interpolating a skipped one. Forecasts that already exist need no model: put them in an
+[`Archive`](@/docs/baselines.md#forecasts-made-elsewhere). Python models are covered in the
+[Python guide](@/docs/python.md#your-own-python-model).

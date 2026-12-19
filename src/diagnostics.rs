@@ -117,16 +117,16 @@ impl Murphy {
     /// Whether this curve lies nowhere above the other (Ehm et al. 2016, §3.1).
     ///
     /// # Errors
-    /// Returns [`Error::Comparison`] for different levels or ordered observations.
+    /// [`Error::Comparison`] unless both share the level and the observations, in order.
     pub fn dominates(&self, other: &Self) -> Result<bool> {
         Ok(self.first_violation(other)?.is_none())
     }
 
     /// The smallest threshold where this mean elementary score exceeds the other,
-    /// or `None` if it never does (Ehm et al. 2016, §3.1). Scan both curves once.
+    /// or `None` if it never does (Ehm et al. 2016, §3.1).
     ///
     /// # Errors
-    /// Returns [`Error::Comparison`] for different levels or ordered observations.
+    /// [`Error::Comparison`] unless both share the level and the observations, in order.
     #[expect(clippy::float_cmp, reason = "exact level, outcome and event identity")]
     pub fn first_violation(&self, other: &Self) -> Result<Option<f64>> {
         if self.level != other.level {
@@ -209,16 +209,16 @@ impl Quantiles {
 }
 
 impl Quantiles {
-    /// Shift each level using `past` forecasts and their `observed` outcomes. This adapts conformalized
-    /// quantile regression (Romano, Patterson & Candès 2019, *Advances in Neural Information Processing Systems* 32, §4), level by level.
+    /// Shift each level using `past` forecasts and their `observed` outcomes: conformalized
+    /// quantile regression level by level (Romano, Patterson & Candès 2019, *Advances in Neural
+    /// Information Processing Systems* 32, §4).
     ///
     /// For level τ the shift is the ⌈τ(n+1)⌉-th smallest past residual `y − q_τ` over the n
     /// observed cases, so a new outcome falls at or below the shifted quantile with probability
-    /// at least τ before rearrangement when past and new cases are exchangeable. Use it when the reliability diagram
-    /// shows a level off; recalibrate per hour or season by passing only those past cases. Rows
-    /// whose shifted quantiles cross are sorted (Chernozhukov, Fernández-Val & Galichon 2010).
-    /// NaN outcomes are not observed and skipped. When the errors drift, use
-    /// [`Quantiles::tracked`].
+    /// at least τ before rearrangement when past and new cases are exchangeable. Recalibrate per
+    /// hour or season by passing only those past cases. Rows whose shifted quantiles cross are
+    /// sorted (Chernozhukov, Fernández-Val & Galichon 2010). NaN outcomes are skipped. When the
+    /// errors drift, use [`Quantiles::tracked`].
     ///
     /// ```
     /// use probcast::{Levels, Quantiles};
@@ -240,7 +240,8 @@ impl Quantiles {
     /// [`Error::LevelsDiffer`] when `past` has other levels; [`Error::Length`] when `observed`
     /// does not match `past`; [`Error::NotFinite`] for an infinite outcome; [`Error::TooFew`]
     /// when a level needs more observed cases than given (τ(n+1) > n, so at least 9 for 0.9 and
-    /// 99 for 0.99); [`Error::Arithmetic`] for residual overflow and [`Error::NotFinite`] when a shifted quantile overflows.
+    /// 99 for 0.99); [`Error::Arithmetic`] for residual overflow; [`Error::NotFinite`] when a
+    /// shifted quantile overflows.
     pub fn recalibrated(&self, past: &Quantiles, observed: &[f64]) -> Result<Quantiles> {
         self.check_past(past, observed)?;
         let seen: Vec<usize> = (0..observed.len()).filter(|&i| !observed[i].is_nan()).collect();
@@ -285,9 +286,10 @@ impl Quantiles {
     ///
     /// After each day the shift of level τ moves by η · (τ − the share of outcomes at or below the
     /// shifted quantile): up when it covered too few, down when too many. The step η is `rate` times
-    /// the level's largest past residual `|y − q_τ|`. For a positive step, average coverage before rearrangement is within
-    /// (1 + rate) / (rate · T) of τ whatever the data (Proposition 1); that says little before T
-    /// is in the hundreds. A higher `rate` adapts faster and costs sharpness; 0.05 is a good start.
+    /// the level's largest past residual `|y − q_τ|`. For a positive step, average coverage before
+    /// rearrangement is within (1 + rate) / (rate · T) of τ whatever the data (Proposition 1),
+    /// which says little before T is in the hundreds. A higher `rate` adapts faster and costs
+    /// sharpness; 0.05 is a good start.
     ///
     /// Days may differ in length. NaN outcomes are skipped, and without past days the forecast is
     /// unchanged. Rows whose shifted quantiles cross are sorted.
@@ -306,8 +308,8 @@ impl Quantiles {
     ///
     /// # Errors
     /// [`Error::Argument`] for a rate outside (0, 1]; [`Error::PastDay`] naming the day for other
-    /// levels, a length mismatch, an infinite outcome or a residual overflow; [`Error::NotFinite`] when a shifted
-    /// quantile overflows.
+    /// levels, a length mismatch, an infinite outcome or a residual overflow; [`Error::NotFinite`]
+    /// when a shifted quantile overflows.
     pub fn tracked<'a>(
         &self,
         past: impl IntoIterator<Item = (&'a Quantiles, &'a [f64])>,

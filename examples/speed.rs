@@ -5,7 +5,8 @@ use std::time::Instant;
 use probcast::jiff::SignedDuration;
 use probcast::jiff::civil::date;
 use probcast::{
-    Baseline, Board, Copula, Cutoff, Day, Degradation, Forecaster, Levels, Metric, Quantiles, Series, Stress,
+    Baseline, Board, Copula, Cutoff, Day, Degradation, EventScoring, Forecaster, Levels, Limit, Metric,
+    PathScoring, Quantiles, Series, Stress, Tails, Weight,
 };
 
 fn main() -> Result<(), probcast::Error> {
@@ -67,12 +68,48 @@ fn main() -> Result<(), probcast::Error> {
     let series = Series::new(start, 15, &history)?;
     let models: Vec<&dyn Forecaster> = Baseline::PRICES.iter().map(|b| b as &dyn Forecaster).collect();
     let t = Instant::now();
-    Board::new().run("load", &models, series, &days, &levels, Cutoff::Prices(11, 30))?;
+    Board::new(Cutoff::Prices(11, 30)).run("load", &models, series, &days, &levels)?;
     let board = t.elapsed();
     let t = Instant::now();
-    let mut stress = Stress::new(Degradation::missing(0.1)?);
-    stress.run("load", &models, series, &days, &levels, Cutoff::Prices(11, 30))?;
+    let mut stress = Stress::new(Degradation::missing(0.1)?, Cutoff::Prices(11, 30));
+    stress.run("load", &models, series, &days, &levels)?;
     let _ = stress.report(Metric::Wis)?;
     println!("board, 4 models × 365 days: {board:?}; stress test with its report: {:?}", t.elapsed());
+
+    // The same year with all five baselines, without and with 200 paths per model and day.
+    let models: Vec<&dyn Forecaster> = Baseline::ALL.iter().map(|b| b as &dyn Forecaster).collect();
+    let t = Instant::now();
+    let mut ranked = Board::new(Cutoff::Prices(11, 30));
+    ranked.run("load", &models, series, &days, &levels)?;
+    let plain = t.elapsed();
+    let t = Instant::now();
+    let _ = ranked.rank(Metric::Wis)?;
+    println!(
+        "its WIS ranking, with coverage by hour, month and window and the hourly tests: {:?}",
+        t.elapsed()
+    );
+    let t = Instant::now();
+    let mut board =
+        Board::new(Cutoff::Prices(11, 30)).with_paths(PathScoring::new(200)?.with_limit(600.0)?)?;
+    board.run("load", &models, series, &days, &levels)?;
+    let with_paths = t.elapsed();
+    println!(
+        "board, 5 models × 365 days: {plain:?}; with 200 paths per model and day: {with_paths:?} (+{:?})",
+        with_paths.saturating_sub(plain)
+    );
+
+    // The same year with event scores: a weight above 600 and the probability of exceeding 640.
+    let events = EventScoring::new()
+        .with_weight(Weight::above(600.0)?)
+        .with_limit(Limit::constant(640.0)?, Tails::Extrapolated);
+    let t = Instant::now();
+    let mut board = Board::new(Cutoff::Prices(11, 30)).with_events("load", events)?;
+    board.run("load", &models, series, &days, &levels)?;
+    let _ = board.rank(Metric::Brier)?;
+    let with_events = t.elapsed();
+    println!(
+        "board, 5 models × 365 days with event scores and a Brier ranking: {with_events:?} (+{:?})",
+        with_events.saturating_sub(plain)
+    );
     Ok(())
 }

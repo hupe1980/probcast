@@ -150,11 +150,10 @@ pub struct IntervalScores {
     pub score: f64,
 }
 
-/// Absolute errors of the median curve on a complete grid. First maxima win ties.
-/// Adapted from Rubattu, Maroni & Corani (2023, pp. 6–7, qualifying match).
-/// Magnitude uses absolute units. The additional at-peak error measures the
-/// median at the time of the observed maximum.
-/// The latter is MAE on one slot (Hyndman & Athanasopoulos 2021, §5.8).
+/// Peak errors of the median on a complete grid, adapted from Rubattu, Maroni & Corani (2023,
+/// pp. 6–7, qualifying match): the gap between the maxima, the median's error at the observed
+/// maximum (MAE on one slot; Hyndman & Athanasopoulos 2021, §5.8) and the timing gap. The first
+/// maximum wins ties.
 ///
 /// ```
 /// use probcast::{Levels, Quantiles};
@@ -165,11 +164,12 @@ pub struct IntervalScores {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PeakErrors {
-    /// Absolute difference between maxima.
+    /// Absolute difference between the maxima, in the forecast's unit.
     pub magnitude: f64,
     /// Absolute error at the first observed maximum.
     pub at_observed: f64,
-    /// Absolute distance between maxima in rows.
+    /// Absolute distance between the maxima, in rows ([`crate::Metric::PeakTiming`] reports
+    /// minutes).
     pub timing_steps: usize,
 }
 
@@ -209,10 +209,73 @@ pub struct Scores {
     pub wis: Option<Wis>,
     /// Each central interval the levels form, widest first.
     pub intervals: Vec<IntervalScores>,
+    /// The day's money under the board's tariff ([`crate::Board::with_tariff`]).
+    pub cost: Option<f64>,
+    /// Quantile values outside the board's bounds ([`crate::Board::with_bounds`]), of
+    /// `(cases + missing) × levels`.
+    pub outside: Option<usize>,
+    /// Scores of the paths drawn by asking the model twice ([`crate::Board::with_paths`]).
+    pub paths: Option<PathScores>,
+    /// Event scores of the series' [`crate::EventScoring`] ([`crate::Board::with_events`]).
+    pub events: Option<crate::EventScores>,
     below: Vec<usize>,
+    /// Per central interval (widest first), a bit per slot: the observation lay inside.
+    inside: Vec<u64>,
+    /// A bit per slot: the observation was present and scored.
+    observed: Vec<u64>,
+}
+
+/// One day's scores of the paths drawn from a forecast: see [`crate::AskTwice`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct PathScores {
+    /// Mean CRPS per step ([`crate::Paths::crps`]).
+    pub crps: f64,
+    /// CRPS of the daily maximum ([`crate::Paths::maximum_crps`]).
+    pub maximum: f64,
+    /// CRPS of the first crossing time in minutes, with a limit ([`crate::Paths::crossing_crps`]).
+    pub crossing: Option<f64>,
+    /// Mean threshold-weighted CRPS per step, with the series' event weight
+    /// ([`crate::Paths::tw_crps`]).
+    pub tw_crps: Option<f64>,
+    /// CRPS of the daily total ([`crate::Paths::total_crps`]).
+    pub total: f64,
+    /// CRPS of the largest absolute ramp, with two steps at least ([`crate::Paths::ramp_crps`]).
+    pub ramp: Option<f64>,
+    /// CRPS of the daily minimum ([`crate::Paths::minimum_crps`]).
+    pub minimum: f64,
+    /// Brier score of the paths' exceedance probabilities, with the series' event limit
+    /// ([`crate::Paths::exceedance`]).
+    pub brier: Option<f64>,
 }
 
 impl Scores {
+    /// Whether the observation of `slot` lay in central interval `interval` (in the order of
+    /// [`Scores::intervals`], widest first): `None` for an unobserved slot or an index out of range.
+    /// The hit sequences behind coverage by hour and Christoffersen's tests
+    /// ([`crate::Coverage::hours`], [`crate::Coverage::tests`]).
+    ///
+    /// ```
+    /// use probcast::{Levels, Quantiles};
+    ///
+    /// let q = Quantiles::new(Levels::new(&[0.1, 0.5, 0.9])?, vec![0., 1., 2., 0., 1., 2.])?;
+    /// let s = q.score_where_observed(&[3.0, f64::NAN])?;
+    /// assert_eq!((s.held(0, 0), s.held(0, 1), s.held(1, 0)), (Some(false), None, None));
+    /// # Ok::<(), probcast::Error>(())
+    /// ```
+    #[must_use]
+    pub fn held(&self, interval: usize, slot: usize) -> Option<bool> {
+        if interval >= self.intervals.len() {
+            return None;
+        }
+        let (word, bit) = (slot / 64, 1_u64 << (slot % 64));
+        let words = self.observed.len();
+        if self.observed.get(word)? & bit == 0 {
+            return None;
+        }
+        Some(self.inside[interval * words + word] & bit != 0)
+    }
+
     /// The mean pinball loss over all levels and cases.
     #[must_use]
     pub fn mean_pinball(&self) -> f64 {
@@ -302,12 +365,17 @@ impl Quantiles {
         let (mut dispersion, mut over, mut under) = (0.0, 0.0, 0.0);
         let (mut cases, mut missing) = (0_usize, 0_usize);
 
-        for (q, &y) in self.rows().zip(observed) {
+        let words = observed.len().div_ceil(64);
+        let mut held = vec![0_u64; words * intervals.len()];
+        let mut seen = vec![0_u64; words];
+        for (slot, (q, &y)) in self.rows().zip(observed).enumerate() {
             if y.is_nan() {
                 missing += 1;
                 continue;
             }
             cases += 1;
+            let (word, bit) = (slot / 64, 1_u64 << (slot % 64));
+            seen[word] |= bit;
             // The smallest level weight is 1e-4. Outside this tiny neighborhood,
             // even one ulp of separation cannot round its weighted loss to zero.
             if y.abs() < 1e-280
@@ -348,7 +416,11 @@ impl Quantiles {
             for (i, c) in intervals.iter().enumerate() {
                 let (l, u) = (q[c.lower], q[c.upper]);
                 width[i] += u - l;
-                inside[i] += usize::from(l <= y && y <= u);
+                let hit = l <= y && y <= u;
+                inside[i] += usize::from(hit);
+                if hit {
+                    held[i * words + word] |= bit;
+                }
                 is[i] += interval_score_unchecked(y, l, u, c.alpha);
                 if symmetric {
                     dispersion += c.alpha / 2.0 * (u - l);
@@ -402,7 +474,13 @@ impl Quantiles {
                     score: is[i] / n,
                 })
                 .collect(),
+            cost: None,
+            outside: None,
+            paths: None,
+            events: None,
             below,
+            inside: held,
+            observed: seen,
         };
         checked("pinball", scores.mean_pinball(), pin.iter().any(|&v| v > 0.))?;
         for (&sum, &mean) in pin.iter().zip(&scores.pinball) {
@@ -480,5 +558,36 @@ impl fmt::Display for Scores {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Levels, Quantiles};
+
+    #[test]
+    fn held_follows_the_hits_of_each_interval() {
+        // Two intervals (80 % and 40 %) on 70 slots, so the mask spans two words.
+        let levels = Levels::new(&[0.1, 0.3, 0.5, 0.7, 0.9]).expect("levels");
+        let row = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let q = Quantiles::new(levels, row.repeat(70)).expect("forecast");
+        let observed: Vec<f64> =
+            (0..70).map(|i| if i == 65 { f64::NAN } else { [2.0, 0.5, 5.0][i % 3] }).collect();
+        let s = q.score_where_observed(&observed).expect("scores");
+        for (slot, &y) in observed.iter().enumerate() {
+            if y.is_nan() {
+                assert_eq!((s.held(0, slot), s.held(1, slot)), (None, None));
+            } else {
+                assert_eq!(s.held(0, slot), Some((0.0..=4.0).contains(&y)), "slot {slot}");
+                assert_eq!(s.held(1, slot), Some((1.0..=3.0).contains(&y)), "slot {slot}");
+            }
+        }
+        assert_eq!((s.held(2, 0), s.held(0, 70), s.held(0, 640)), (None, None, None));
+        // The counts are unchanged and agree with the masks.
+        for (i, c) in s.intervals.iter().enumerate() {
+            assert_eq!(c.hits, (0..70).filter(|&k| s.held(i, k) == Some(true)).count());
+        }
+        // Slot k holds 2.0, 0.5, 5.0 by k mod 3: 24 + 23 inside 80 %, 24 inside 40 %.
+        assert_eq!((s.intervals[0].hits, s.intervals[1].hits), (47, 24));
     }
 }
