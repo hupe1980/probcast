@@ -316,7 +316,10 @@ impl Forecaster for Conformal<'_> {
                 past.history = past.history.with_values(&snapshot[..past.history.len()]);
                 past.replay.releases = Some(&events[..cursor]);
             }
-            let q = self.predict(&past).map_err(|e| Error::no_forecast(self.name(), &day, e.to_string()))?;
+            let q = self.predict(&past).map_err(|e| match e {
+                Error::Interrupted => e,
+                e => Error::no_forecast(self.name(), &day, e.to_string()),
+            })?;
             if self.rate.is_some() {
                 forecasts.push((q, y));
             } else {

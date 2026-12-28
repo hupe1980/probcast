@@ -99,6 +99,83 @@ pub(crate) fn gamma_q(a: f64, x: f64) -> f64 {
     (front * h).clamp(0.0, 1.0)
 }
 
+/// The regularized incomplete beta function `I_x(a, b)` (Press et al. 2007, §6.4, eqs. 6.4.5–6),
+/// its continued fraction evaluated by the modified Lentz method (§5.2).
+fn beta_regularized(x: f64, a: f64, b: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let front = (ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        front * continued_fraction(x, a, b) / a
+    } else {
+        1.0 - front * continued_fraction(1.0 - x, b, a) / b
+    }
+}
+
+fn continued_fraction(x: f64, a: f64, b: f64) -> f64 {
+    const TINY: f64 = 1e-300;
+    let (qab, qap, qam) = (a + b, a + 1.0, a - 1.0);
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < TINY {
+        d = TINY;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+    for m in 1..=300 {
+        let m = f64::from(m);
+        let m2 = 2.0 * m;
+        let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d;
+        d = if d.abs() < TINY { TINY } else { d };
+        c = 1.0 + aa / c;
+        c = if c.abs() < TINY { TINY } else { c };
+        d = 1.0 / d;
+        h *= d * c;
+        let aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d;
+        d = if d.abs() < TINY { TINY } else { d };
+        c = 1.0 + aa / c;
+        c = if c.abs() < TINY { TINY } else { c };
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < 1e-15 {
+            break;
+        }
+    }
+    h
+}
+
+/// The two-sided p-value of `t` under Student's t with `degrees` degrees of freedom,
+/// `I_{ν/(ν + t²)}(ν/2, 1/2)` (Press et al. 2007, §6.14).
+pub(crate) fn student_t_p(t: f64, degrees: usize) -> f64 {
+    #[expect(clippy::cast_precision_loss, reason = "small degrees of freedom")]
+    let nu = degrees as f64;
+    beta_regularized(nu / t.mul_add(t, nu), nu / 2.0, 0.5)
+}
+
+/// The 97.5 % point of Student's t with `degrees ≥ 1` degrees of freedom, by bisection of
+/// [`student_t_p`]; it falls from 12.71 to 1.96.
+pub(crate) fn student_t_95(degrees: usize) -> f64 {
+    let (mut low, mut high) = (1.9_f64, 12.8_f64);
+    loop {
+        let middle = f64::midpoint(low, high);
+        if middle <= low || middle >= high {
+            return middle;
+        }
+        if student_t_p(middle, degrees) > 0.05 {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+}
+
 /// The 95 % Wilson score interval for `k` successes in `n` trials (Wilson 1927, JASA 22(158),
 /// eq. on p. 210 with z = 1.96).
 pub(crate) fn wilson(k: usize, n: usize) -> (f64, f64) {
@@ -347,5 +424,21 @@ mod tests {
         // A uniform draw never reaches 0 or 1.
         assert!(normal_quantile(0.5 / 9_007_199_254_740_992.0).is_finite());
         assert!(normal_quantile(1.0 - f64::EPSILON / 2.0).is_finite());
+    }
+
+    #[test]
+    fn student_t_matches_tables() {
+        // Critical values of the two-sided 5 % and 1 % tests (any statistics table).
+        for (t, nu, alpha) in [(4.303, 2, 0.05), (2.228, 10, 0.05), (2.042, 30, 0.05), (2.750, 30, 0.01)] {
+            assert!((student_t_p(t, nu) - alpha).abs() < 2e-4, "t={t} nu={nu}: {}", student_t_p(t, nu));
+        }
+        assert!((student_t_p(0.0, 5) - 1.0).abs() < 1e-12);
+        assert_eq!(student_t_p(f64::INFINITY, 4), 0.0);
+        // Two degrees have a closed form: t = 2(2p − 1) / √(4p(1 − p) / 2) at p = 0.975.
+        let two = 0.95 * (2.0 / (1.0 - 0.95_f64 * 0.95)).sqrt();
+        assert!((student_t_95(2) - two).abs() < 1e-12, "{}", student_t_95(2));
+        for (nu, t) in [(4, 2.776_445), (14, 2.144_787), (92, 1.986_086)] {
+            assert!((student_t_95(nu) - t).abs() < 1e-6, "{nu}: {}", student_t_95(nu));
+        }
     }
 }

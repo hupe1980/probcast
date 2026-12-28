@@ -1,6 +1,6 @@
 [package]
 name = "probcast"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Evaluate probabilistic energy forecasts for load, PV, wind and prices: quantile and path scoring (CRPS, WIS), calibration and backtesting in Rust and Python"

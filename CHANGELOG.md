@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.12.0 (2026-12-28)
+
+### Breaking changes
+
+- Intervals allow for dependence between days (Coroneo & Iacone 2020, eqs. 8–9) in place of the
+  bootstrap of independent days, which was too narrow on correlated losses: `relative`, `skill`,
+  `regret`, `Board::paired` and the stress `change`. Point estimates are unchanged; most intervals are
+  wider. They need three paired days in every series.
+- `diebold_mariano(&differences)` uses the same variance; the `horizon` argument and field and the
+  Harvey–Leybourne–Newbold factor are gone, `degrees` is new.
+- The model confidence set uses the same t-statistics and random rotations (Langsrud 2005) in place of
+  the bootstrap; it needs three dates.
+- Rating intervals resample runs of ⌈n^⅓⌉ days; `Rating::low` and `high` are `Option` and absent below
+  three days.
+- Removed: `Board::relative_intervals`, `Stress::relative_intervals`, `Comparison`, `ComparisonRow`,
+  `RESAMPLES`, `Ranking::resamples`, `StressReport::resamples`. `Estimate::valid_draws` becomes
+  `Estimate::days`. Python: `interval_days` replaces `valid_draws` and `resamples`.
+- A run is complete or leaves no trace: after an error or Ctrl-C, `Board::run`, `Stress::run` and their
+  `_as_of` forms leave the boards as they were. Scored days and repeated model names are refused before
+  the first forecast.
+- `Series::lagged` and `CalendarClimatology::with_window` take `u16` days: a lag cannot look forward.
+- Python refuses what it used to convert: text, dates, durations, complex and masked values in lists,
+  object arrays, mapping columns, paths and model output; events other than True, False, 0 or 1; pandas
+  inputs with different indexes.
+- Python: `path_scores` needs `step_minutes` with a `limit`; `Task.covariate` raises `KeyError` for an
+  unknown name; `forecast` and `ask_twice` raise a Python model's own exception;
+  `Columns.nixtla(median=True)` reads only models with intervals (name others: `median=["TimeGPT"]`);
+  coverage columns carry the exact percentage (`coverage_97.5`).
+
+### Added
+
+- `Board::selection(metric, from)` (Python `board.selection(start, metric)`) judges a model choice per
+  series on days after it was made: expected and realised loss ratio, the best single model, the best
+  choice in hindsight and the share of its gain that was kept.
+- `Error::Interrupted`: a model returns it to end a run; calibration and ensembles pass it on.
+- An `Ensemble` without two forecasts lists its members' reasons.
+- Python: `on_error="raise"` on `Board.run` and `Stress.run`, `Task.covariate_names`, `Ranking.row`,
+  `weight=` on `energy_score` and `variogram_score`, all path and event scores in `Board.scores()`.
+  Ctrl-C now also stops built-in models.
+
+### Fixed
+
+- Python: a missing limit in `brier` counted as "no event", and missing or textual entries in
+  `brier_reliability` and `christoffersen` as events; both are refused.
+- `Quantiles::exceedance` at a limit several quantiles share (0 at night) is 1 minus the highest of
+  their levels, not the middle one. Brier scores with such limits change.
+- A ranking calls a reference "the only candidate" when other baselines on the board had no score on the
+  validation days, not "the only baseline".
+
 ## 0.11.0 (2026-12-19)
 
 ### Breaking changes

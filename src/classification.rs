@@ -50,7 +50,7 @@ impl Confusion {
     fn rate(self, weight: f64, fp: usize, missed: usize) -> Option<f64> {
         let hits = weight * self.tp as f64;
         let denominator = hits + fp as f64 + missed as f64;
-        (denominator > 0.).then(|| hits / denominator)
+        (denominator > 0.).then_some(hits / denominator)
     }
 }
 
@@ -315,6 +315,10 @@ impl Predictions {
         }
         self.rows.insert(key.clone(), data);
     }
+
+    pub(crate) fn forget(&mut self, key: &(String, String, Date)) {
+        self.rows.remove(key);
+    }
 }
 
 impl Board {
@@ -361,7 +365,7 @@ impl Board {
 
     fn classification(&self, series: &str, model: &str, median: bool) -> Result<PeakReport> {
         let predictions = self.predictions.as_ref().ok_or_else(|| Error::Comparison {
-            reason: "call with_peak_classification before adding forecasts".into(),
+            reason: "set up peak classification on the board before adding forecasts".into(),
         })?;
         let truth = self.truth.get(series).ok_or_else(|| Error::Comparison {
             reason: format!("unknown series {series:?} for peak classification"),

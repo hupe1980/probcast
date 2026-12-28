@@ -45,7 +45,7 @@ def test_the_reference_is_chosen_on_validation_days():
                                   "first": "2026-01-01", "last": "2026-01-28", "days": 28}
     mine = next(row for row in r.rows if row["model"] == "mine")
     assert mine["skill"] == pytest.approx(0.5) and mine["pairwise"] == pytest.approx(0.5)
-    with pytest.raises(ValueError, match="with_reference"):
+    with pytest.raises(ValueError, match="name the reference"):
         fill(pc.Board("metered@11:30", validation_days=40), 40,
              baselines=(("naive-week", 2.0), ("climatology", 4.0))).rank("mae")
 

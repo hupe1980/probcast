@@ -82,6 +82,8 @@ Keep missing observations on the grid as `np.nan`.
   `pc.Covariates`, `"vanilla"`, `"pooled-vanilla"`, `pc.Conformal("vanilla", 14, min_observed=.95)`.
 - [Calendar baselines](https://hupe1980.github.io/probcast/docs/baselines/#calendar-climatology):
   `pc.CalendarClimatology(lambda d: int(d.weekday() >= 5))`.
+- [Model selection](https://hupe1980.github.io/probcast/docs/comparison/#selection):
+  `board.selection(start)` shows whether a model per series pays off on later days.
 - [Data frames](https://hupe1980.github.io/probcast/docs/python/#data-frames): `pc.read_history`,
   `pc.read_archives` (long, Nixtla or hubverse), `pc.read_publications`.
 - [Delayed observations](https://hupe1980.github.io/probcast/docs/python/#delayed-and-revised-observations):

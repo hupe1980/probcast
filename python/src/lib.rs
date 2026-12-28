@@ -191,32 +191,6 @@ fn chi_square_tail(x: f64, degrees: i64) -> PyResult<f64> {
     probcast::chi_square_tail(x, integer(degrees, "degrees", "1 to 255")?).map_err(refused)
 }
 
-fn comparison<'py>(py: Python<'py>, c: &probcast::Comparison) -> PyResult<Bound<'py, PyDict>> {
-    let result = PyDict::new(py);
-    result.set_item("metric", c.metric.id())?;
-    result.set_item("method", c.method)?;
-    result.set_item("days", c.days)?;
-    result.set_item("seed", c.seed)?;
-    result.set_item("resamples", c.resamples)?;
-    result.set_item("block_days", c.block_days)?;
-    let rows = c
-        .rows
-        .iter()
-        .map(|r| {
-            let d = PyDict::new(py);
-            d.set_item("model", &r.model)?;
-            d.set_item("audit", audit(py, &r.audit)?)?;
-            d.set_item("value", r.estimate.map(|v| v.value))?;
-            d.set_item("low", r.estimate.and_then(|v| v.low))?;
-            d.set_item("high", r.estimate.and_then(|v| v.high))?;
-            d.set_item("valid_draws", r.estimate.map_or(0, |v| v.valid_draws))?;
-            Ok(d)
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    result.set_item("rows", rows)?;
-    Ok(result)
-}
-
 /// Check physical spacing with the same constructor used by Rust callers.
 #[pyfunction]
 fn validate_history(starts: Vec<i64>, step_minutes: i64, values: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -258,6 +232,7 @@ fn delivery_slots(starts: Vec<i64>, tz: &str, step_minutes: i64) -> PyResult<Vec
         .collect()
 }
 
+/// Levels as basis points, checked as everywhere else.
 #[pyfunction]
 fn basis_points(values: Vec<f64>) -> PyResult<Vec<u16>> {
     Ok(levels(&values)?.basis_points().to_vec())
@@ -503,7 +478,7 @@ fn forecast(
         (Some(t), None) => Task::metered(history, &day, &levels, timestamp(t, "known_until")?),
         (None, None) => Task::prices(history, &day, &levels, day.start()),
     };
-    let q = with_models(&[baseline], covariates, |models| models[0].forecast(&task))?;
+    let q = with_models(&[baseline], covariates, true, |models| models[0].forecast(&task))?;
     Ok((q.values().to_vec(), q.len()))
 }
 
@@ -543,7 +518,7 @@ fn lagged(
     tz: &str,
     day_step_minutes: i64,
 ) -> PyResult<Vec<f64>> {
-    let days = integer(days, "days", "a 32-bit integer")?;
+    let days = integer(days, "days", "0 to 65535: a lag never looks forward")?;
     let step_minutes = integer(step_minutes, "step_minutes", "a divisor of 60")?;
     let day_step_minutes = integer(day_step_minutes, "day_step_minutes", "a divisor of 60")?;
     let (values, _) = array(history, "history", 1)?;
@@ -699,25 +674,27 @@ fn path_scores<'py>(
     py: Python<'py>,
     paths: &Bound<'_, PyAny>,
     observed: &Bound<'_, PyAny>,
-    limit: Option<f64>,
-    step_minutes: i64,
+    crossing: Option<(f64, i64)>,
     weight: Option<(f64, bool)>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (observed, _) = array(observed, "observed", 1)?;
     let paths = self::paths(paths)?;
-    let step = integer(step_minutes, "step_minutes", "a divisor of 60")?;
+    let crossing = crossing
+        .map(|(limit, step)| integer(step, "step_minutes", "a divisor of 60").map(|step: u16| (limit, step)))
+        .transpose()?;
     let y = &observed;
     let d = PyDict::new(py);
     d.set_item("crps", paths.crps(y).map_err(refused)?)?;
     d.set_item("maximum", paths.maximum_crps(y).map_err(refused)?)?;
-    d.set_item("crossing", limit.map(|l| paths.crossing_crps(y, l, step)).transpose().map_err(refused)?)?;
+    let minutes = crossing.map(|(limit, step)| paths.crossing_crps(y, limit, step));
+    d.set_item("crossing", minutes.transpose().map_err(refused)?)?;
     d.set_item("total", paths.total_crps(y).map_err(refused)?)?;
     d.set_item("ramp", (paths.steps() >= 2).then(|| paths.ramp_crps(y)).transpose().map_err(refused)?)?;
     d.set_item("minimum", paths.minimum_crps(y).map_err(refused)?)?;
     let weight = weight.map(self::weight).transpose()?;
     d.set_item("tw_crps", weight.map(|w| paths.tw_crps(y, w)).transpose().map_err(refused)?)?;
-    let brier = limit
-        .map(|l| probcast::Limit::constant(l).and_then(|l| paths.exceedance(&l)?.brier(y)))
+    let brier = crossing
+        .map(|(l, _)| probcast::Limit::constant(l).and_then(|l| paths.exceedance(&l)?.brier(y)))
         .transpose()
         .map_err(refused)?;
     d.set_item("brier", brier)?;
@@ -845,25 +822,44 @@ fn ask_twice<'py>(
     let cutoff: probcast::Cutoff = cutoff.parse().map_err(refused)?;
     let task = cutoff.task(history, &day, &levels).map_err(refused)?;
     let count = integer(paths, "paths", "at least 2")?;
-    let drawn = with_models(&[model], covariates, |models| {
+    let drawn = with_models(&[model], covariates, true, |models| {
         probcast::AskTwice::new(models[0]).paths(&task, count, seed)
     })?;
     let bytes: Vec<u8> = drawn.values().iter().flat_map(|v| v.to_ne_bytes()).collect();
     Ok(PyBytes::new(py, &bytes))
 }
 
-/// The energy score of paths (paths × steps).
+/// The energy score of paths (paths × steps), threshold-weighted with `weight`.
 #[pyfunction]
-fn energy_score(paths: &Bound<'_, PyAny>, observed: &Bound<'_, PyAny>) -> PyResult<f64> {
+fn energy_score(
+    paths: &Bound<'_, PyAny>,
+    observed: &Bound<'_, PyAny>,
+    weight: Option<(f64, bool)>,
+) -> PyResult<f64> {
     let (observed, _) = array(observed, "observed", 1)?;
-    self::paths(paths)?.energy_score(&observed).map_err(refused)
+    let paths = self::paths(paths)?;
+    match weight {
+        Some(w) => paths.tw_energy_score(&observed, self::weight(w)?),
+        None => paths.energy_score(&observed),
+    }
+    .map_err(refused)
 }
 
-/// The variogram score of order `p` of paths (paths × steps).
+/// The variogram score of order `p` of paths (paths × steps), threshold-weighted with `weight`.
 #[pyfunction]
-fn variogram_score(paths: &Bound<'_, PyAny>, observed: &Bound<'_, PyAny>, p: f64) -> PyResult<f64> {
+fn variogram_score(
+    paths: &Bound<'_, PyAny>,
+    observed: &Bound<'_, PyAny>,
+    p: f64,
+    weight: Option<(f64, bool)>,
+) -> PyResult<f64> {
     let (observed, _) = array(observed, "observed", 1)?;
-    self::paths(paths)?.variogram_score(&observed, p).map_err(refused)
+    let paths = self::paths(paths)?;
+    match weight {
+        Some(w) => paths.tw_variogram_score(&observed, self::weight(w)?, p),
+        None => paths.variogram_score(&observed, p),
+    }
+    .map_err(refused)
 }
 
 /// Each interval's index by local time in an ordinary day.
@@ -1071,33 +1067,32 @@ fn murphy(
 /// A Diebold–Mariano test result.
 #[pyclass(frozen, get_all, module = "probcast", name = "DieboldMariano")]
 struct DieboldMariano {
-    /// The HLN-corrected statistic; negative when the first model's losses are lower.
+    /// Mean difference over its standard error; negative when the first model's losses are lower.
     statistic: f64,
-    /// Two-sided p-value from Student's t with n − 1 degrees of freedom.
+    /// Two-sided p-value from Student's t with `degrees` degrees of freedom.
     p_value: f64,
     /// Number of loss differences.
     n: usize,
-    /// Forecast horizon.
-    horizon: usize,
+    /// Degrees of freedom.
+    degrees: usize,
 }
 
 #[pymethods]
 impl DieboldMariano {
     fn __repr__(&self) -> String {
         format!(
-            "DieboldMariano(statistic={:.6}, p_value={:.6}, n={}, horizon={})",
-            self.statistic, self.p_value, self.n, self.horizon
+            "DieboldMariano(statistic={:.6}, p_value={:.6}, n={}, degrees={})",
+            self.statistic, self.p_value, self.n, self.degrees
         )
     }
 }
 
-/// The Diebold–Mariano test with the Harvey–Leybourne–Newbold correction.
+/// The Diebold–Mariano test with a variance that allows for dependence between days.
 #[pyfunction]
-fn diebold_mariano(differences: &Bound<'_, PyAny>, horizon: i64) -> PyResult<DieboldMariano> {
+fn diebold_mariano(differences: &Bound<'_, PyAny>) -> PyResult<DieboldMariano> {
     let (d, _) = array(differences, "differences", 1)?;
-    let horizon = integer(horizon, "horizon", "at least 1")?;
-    let t = probcast::diebold_mariano(&d, horizon).map_err(refused)?;
-    Ok(DieboldMariano { statistic: t.statistic, p_value: t.p_value, n: t.n, horizon: t.horizon })
+    let t = probcast::diebold_mariano(&d).map_err(refused)?;
+    Ok(DieboldMariano { statistic: t.statistic, p_value: t.p_value, n: t.n, degrees: t.degrees })
 }
 
 /// A Giacomini–White conditional test result.
@@ -1266,7 +1261,7 @@ impl Forecaster for Calendar {
             let lag = target.since(d).expect("within calendar window").get_days().unsigned_abs();
             window[days - usize::try_from(lag).expect("at most 366 days")]
         })
-        .with_window(i32::from(self.window_days), self.min_samples)?
+        .with_window(self.window_days, self.min_samples)?
         .forecast(task)
     }
 }
@@ -1358,12 +1353,83 @@ impl TaskView {
     }
 }
 
+/// What ends a run early: the exception to re-raise, and whether an ordinary exception of a Python
+/// model or its invalid forecast is one (`on_error="raise"`) or only that day's failure.
+struct Stop {
+    error: std::cell::RefCell<Option<PyErr>>,
+    raise: bool,
+}
+
+impl Stop {
+    fn new(raise: bool) -> Self {
+        Self { error: std::cell::RefCell::new(None), raise }
+    }
+
+    /// Ends the run with `error`.
+    fn with(&self, error: PyErr) -> probcast::Error {
+        self.error.borrow_mut().get_or_insert(error);
+        probcast::Error::Interrupted
+    }
+}
+
+/// A base model that asks Python for pending signals (Ctrl-C) before each forecast, the reforecasts
+/// inside a calibration included.
+struct Guarded<'a> {
+    inner: &'a dyn Forecaster,
+    stop: &'a Stop,
+}
+
+impl Forecaster for Guarded<'_> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn forecast(&self, task: &Task<'_>) -> probcast::Result<probcast::Quantiles> {
+        Python::attach(|py| -> PyResult<()> { py.check_signals() }).map_err(|e| self.stop.with(e))?;
+        self.inner.forecast(task)
+    }
+}
+
 /// A Python model behind the crate's `Forecaster`: called one at a time with the GIL held. An
-/// `Exception` is that day's failure; any other `BaseException` (`KeyboardInterrupt`, `SystemExit`)
-/// is held, every later call fails at once, and the run re-raises it when it returns.
+/// `Exception` is that day's failure unless the run raises errors; any other `BaseException`
+/// (`KeyboardInterrupt`, `SystemExit`) ends the run.
 struct PyForecaster<'a> {
     model: &'a PyModel,
-    stop: std::cell::RefCell<Option<PyErr>>,
+    stop: &'a Stop,
+}
+
+impl PyForecaster<'_> {
+    fn fail(&self, task: &Task<'_>, reason: &str, error: impl FnOnce() -> PyErr) -> probcast::Error {
+        if self.stop.raise {
+            self.stop.with(error())
+        } else {
+            probcast::Error::no_forecast(&self.model.name, task.day, reason)
+        }
+    }
+
+    fn call(&self, py: Python<'_>, task: &Task<'_>) -> probcast::Result<Vec<f64>> {
+        let called = Py::new(py, TaskView::of(py, task)).and_then(|view| self.model.call.call1(py, (view,)));
+        let read = called.and_then(|out| array(out.bind(py), "the model's forecast", 2));
+        let (values, shape) = read.map_err(|e| {
+            if !e.is_instance_of::<pyo3::exceptions::PyException>(py) {
+                return self.stop.with(e);
+            }
+            let kind = e.get_type(py).name().map_or_else(|_| "Exception".to_owned(), |n| n.to_string());
+            let message = e.value(py).str().map_or_else(|_| String::new(), |m| m.to_string());
+            self.fail(task, &capped(&format!("{kind}: {message}")), || e)
+        })?;
+        if shape == [task.day.len(), task.levels.len()] {
+            return Ok(values);
+        }
+        let reason = format!(
+            "the model returned {} × {} values, expected {} intervals × {} levels",
+            shape[0],
+            shape[1],
+            task.day.len(),
+            task.levels.len()
+        );
+        Err(self.fail(task, &reason, || PyValueError::new_err(format!("{}: {reason}", self.model.name))))
+    }
 }
 
 impl Forecaster for PyForecaster<'_> {
@@ -1372,38 +1438,14 @@ impl Forecaster for PyForecaster<'_> {
     }
 
     fn forecast(&self, task: &Task<'_>) -> probcast::Result<probcast::Quantiles> {
-        let fail = |reason: String| probcast::Error::no_forecast(&self.model.name, task.day, reason);
-        if self.stop.borrow().is_some() {
-            return Err(fail("the run was interrupted".to_owned()));
-        }
-        let values = Python::attach(|py| -> Result<Vec<f64>, String> {
-            let view = Py::new(py, TaskView::of(py, task)).map_err(|e| e.to_string())?;
-            let out = self.model.call.call1(py, (view,)).map_err(|e| {
-                if e.is_instance_of::<pyo3::exceptions::PyException>(py) {
-                    let kind =
-                        e.get_type(py).name().map_or_else(|_| "Exception".to_owned(), |n| n.to_string());
-                    let message = e.value(py).str().map_or_else(|_| String::new(), |m| m.to_string());
-                    capped(&format!("{kind}: {message}"))
-                } else {
-                    *self.stop.borrow_mut() = Some(e);
-                    "the run was interrupted".to_owned()
-                }
-            })?;
-            let (values, shape) =
-                array(out.bind(py), "the model's forecast", 2).map_err(|e| e.to_string())?;
-            if shape != [task.day.len(), task.levels.len()] {
-                return Err(format!(
-                    "the model returned {} × {} values, expected {} intervals × {} levels",
-                    shape[0],
-                    shape[1],
-                    task.day.len(),
-                    task.levels.len()
-                ));
+        let values = Python::attach(|py| self.call(py, task))?;
+        probcast::Quantiles::new(task.levels.clone(), values).map_err(|e| {
+            if self.stop.raise {
+                self.stop.with(PyValueError::new_err(format!("{}: {e}", self.model.name)))
+            } else {
+                e
             }
-            Ok(values)
         })
-        .map_err(fail)?;
-        probcast::Quantiles::new(task.levels.clone(), values)
     }
 }
 
@@ -1435,14 +1477,16 @@ type ModelSpec<'a> = (Model<'a>, Option<(usize, usize, Option<f64>, f64)>);
 fn with_models<T>(
     specs: &[ModelSpec<'_>],
     inputs: Option<&Covariates>,
+    raise: bool,
     run: impl FnOnce(&[&dyn Forecaster]) -> probcast::Result<T>,
 ) -> PyResult<T> {
     let weather: [&dyn Forecaster; 2] = [&probcast::Vanilla, &probcast::PooledVanilla];
     let named = Baseline::ALL.iter().map(|b| b as &dyn Forecaster).chain(weather);
+    let stop = Stop::new(raise);
     let python: Vec<Option<PyForecaster<'_>>> = specs
         .iter()
         .map(|(model, _)| match model {
-            Model::Python(m) => Some(PyForecaster { model: m, stop: std::cell::RefCell::new(None) }),
+            Model::Python(m) => Some(PyForecaster { model: m, stop: &stop }),
             _ => None,
         })
         .collect();
@@ -1461,11 +1505,12 @@ fn with_models<T>(
             }
         })
         .collect::<PyResult<Vec<_>>>()?;
+    let guarded: Vec<_> = bases.iter().map(|inner| Guarded { inner: *inner, stop: &stop }).collect();
     let mut wrappers = Vec::new();
-    for (base, (_, settings)) in bases.iter().zip(specs) {
+    for (base, (_, settings)) in guarded.iter().zip(specs) {
         wrappers.push(match settings {
             Some((days, lookback, rate, min_observed)) => {
-                let model = probcast::Conformal::new(*base, *days)
+                let model = probcast::Conformal::new(base, *days)
                     .and_then(|m| m.within(*lookback))
                     .and_then(|m| m.with_min_observed(*min_observed))
                     .map_err(refused)?;
@@ -1474,12 +1519,12 @@ fn with_models<T>(
             None => None,
         });
     }
-    let models: Vec<&dyn Forecaster> = bases
+    let models: Vec<&dyn Forecaster> = guarded
         .iter()
         .zip(&wrappers)
         .map(|(base, wrapper)| match wrapper {
             Some(m) => m as &dyn Forecaster,
-            None => *base,
+            None => base,
         })
         .collect();
     let result = if let Some(inputs) = inputs {
@@ -1489,12 +1534,11 @@ fn with_models<T>(
     } else {
         run(&models)
     };
-    // A KeyboardInterrupt or SystemExit inside a model reaches the caller once the run returns;
-    // the days scored before it stay on the board.
-    if let Some(stop) = python.iter().flatten().find_map(|p| p.stop.take()) {
-        return Err(stop);
+    // The exception that ended the run reaches the caller as it was raised.
+    match stop.error.take() {
+        Some(error) => Err(error),
+        None => result.map_err(refused),
     }
-    result.map_err(refused)
 }
 
 #[pyclass(frozen)]
@@ -1703,9 +1747,10 @@ impl Board {
         levels: Vec<f64>,
         publications: Option<&Publications>,
         covariates: Option<&Covariates>,
+        raise_errors: bool,
     ) -> PyResult<()> {
         let args = Backtest::new(history, start, step_minutes, first, last, tz, day_step_minutes, &levels)?;
-        args.run(&models, covariates, |models, history| {
+        args.run(&models, covariates, raise_errors, |models, history| {
             if let Some(p) = publications {
                 self.0.run_as_of(series, models, history, &args.days, &args.levels, &p.0)
             } else {
@@ -1760,32 +1805,133 @@ impl Board {
         d.set_item("difference", p.difference.map(|v| v.value))?;
         d.set_item("difference_low", p.difference.and_then(|v| v.low))?;
         d.set_item("difference_high", p.difference.and_then(|v| v.high))?;
-        d.set_item("valid_draws", p.difference.map_or(0, |v| v.valid_draws))?;
-        d.set_item("resamples", probcast::RESAMPLES)?;
+        d.set_item("interval_days", p.difference.map(|v| v.days))?;
         d.set_item("coverage", coverage(py, &p.coverage)?)?;
         d.set_item("reference_coverage", coverage(py, &p.reference_coverage)?)?;
         Ok(d)
+    }
+
+    /// Judges the best model of each series before `start` on the days from then on.
+    fn selection(&self, start: &str, metric: &str) -> PyResult<Selection> {
+        let metric = metric.parse().map_err(refused)?;
+        self.0.selection(metric, date(start)?).map(Selection).map_err(refused)
     }
 
     /// Ranks the models by `metric`.
     fn rank(&self, metric: &str) -> PyResult<Ranking> {
         self.0.rank(metric.parse().map_err(refused)?).map(Ranking).map_err(refused)
     }
+}
 
-    fn relative_intervals<'py>(
-        &self,
-        py: Python<'py>,
-        metric: &str,
-        block_days: i64,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let c = self
-            .0
-            .relative_intervals(
-                metric.parse().map_err(refused)?,
-                integer(block_days, "block_days", "positive")?,
-            )
-            .map_err(refused)?;
-        comparison(py, &c)
+/// A model choice per series, judged on later days.
+#[pyclass(frozen, module = "probcast", name = "Selection")]
+struct Selection(probcast::Selection);
+
+fn strategy<'py>(py: Python<'py>, s: &probcast::Strategy) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("expected", s.expected)?;
+    d.set_item("realised", s.realised.value)?;
+    d.set_item("realised_low", s.realised.low)?;
+    d.set_item("realised_high", s.realised.high)?;
+    d.set_item("interval_days", s.realised.days)?;
+    Ok(d)
+}
+
+#[pymethods]
+impl Selection {
+    /// The metric's identifier.
+    #[getter]
+    fn metric(&self) -> &'static str {
+        self.0.metric.id()
+    }
+
+    /// The gate every forecast passed, as text.
+    #[getter]
+    fn gate(&self) -> String {
+        self.0.gate.to_string()
+    }
+
+    /// The reference model.
+    #[getter]
+    fn reference(&self) -> &str {
+        &self.0.reference.model
+    }
+
+    /// How the reference was chosen, as in `Ranking.reference_choice`.
+    #[getter]
+    fn reference_choice<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        reference_dict(py, &self.0.reference)
+    }
+
+    /// The first judged day.
+    #[getter]
+    fn start<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        py.import("datetime")?.getattr("date")?.call_method1("fromisoformat", (self.0.from.to_string(),))
+    }
+
+    /// The best model of each series before the start: its expected and realised ratio.
+    #[getter]
+    fn per_series<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        strategy(py, &self.0.per_series)
+    }
+
+    /// The best single model before the start.
+    #[getter]
+    fn champion(&self) -> &str {
+        &self.0.champion
+    }
+
+    /// The champion in every series: its expected and realised ratio.
+    #[getter]
+    fn single<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        strategy(py, &self.0.single)
+    }
+
+    /// The ratio of the best model of each series from the start on, known only afterwards.
+    #[getter]
+    fn hindsight(&self) -> f64 {
+        self.0.hindsight
+    }
+
+    /// The share of the hindsight gain the choice per series kept, on the log scale, or None.
+    #[getter]
+    fn kept(&self) -> Option<f64> {
+        self.0.kept
+    }
+
+    /// One dict per series; `pandas.DataFrame(selection.rows)` makes a frame.
+    #[getter]
+    fn rows<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        self.0
+            .rows
+            .iter()
+            .map(|r| {
+                let d = PyDict::new(py);
+                d.set_item("series", &r.series)?;
+                d.set_item("model", &r.model)?;
+                d.set_item("days_before", r.days_before)?;
+                d.set_item("days_after", r.days_after)?;
+                d.set_item("substituted", r.substituted)?;
+                d.set_item("expected", r.expected)?;
+                d.set_item("realised", r.realised)?;
+                d.set_item("best", &r.best)?;
+                d.set_item("hindsight", r.hindsight)?;
+                Ok(d)
+            })
+            .collect()
+    }
+
+    fn __str__(&self) -> String {
+        self.0.to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Selection(metric={:?}, series={}, realised={:.3})",
+            self.0.metric.id(),
+            self.0.rows.len(),
+            self.0.per_series.realised.value
+        )
     }
 }
 
@@ -1829,10 +1975,11 @@ impl Backtest {
         &self,
         models: &[ModelSpec<'_>],
         covariates: Option<&Covariates>,
+        raise: bool,
         f: impl FnOnce(&[&dyn Forecaster], probcast::Series<'_>) -> probcast::Result<()>,
     ) -> PyResult<()> {
         let history = probcast::Series::new(self.start, self.step_minutes, &self.values).map_err(refused)?;
-        with_models(models, covariates, |models| f(models, history))
+        with_models(models, covariates, raise, |models| f(models, history))
     }
 }
 
@@ -1871,9 +2018,10 @@ impl Stress {
         levels: Vec<f64>,
         publications: Option<&Publications>,
         covariates: Option<&Covariates>,
+        raise_errors: bool,
     ) -> PyResult<()> {
         let args = Backtest::new(history, start, step_minutes, first, last, tz, day_step_minutes, &levels)?;
-        args.run(&models, covariates, |models, history| {
+        args.run(&models, covariates, raise_errors, |models, history| {
             if let Some(p) = publications {
                 self.0.run_as_of(series, models, history, &args.days, &args.levels, &p.0)
             } else {
@@ -1897,22 +2045,6 @@ impl Stress {
     /// Each model compared with itself by `metric`.
     fn report(&self, metric: &str) -> PyResult<StressReport> {
         self.0.report(metric.parse().map_err(refused)?).map(StressReport).map_err(refused)
-    }
-
-    fn relative_intervals<'py>(
-        &self,
-        py: Python<'py>,
-        metric: &str,
-        block_days: i64,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let c = self
-            .0
-            .relative_intervals(
-                metric.parse().map_err(refused)?,
-                integer(block_days, "block_days", "positive")?,
-            )
-            .map_err(refused)?;
-        comparison(py, &c)
     }
 }
 
@@ -1946,12 +2078,6 @@ impl StressReport {
         self.0.days
     }
 
-    /// Day resamples behind each interval.
-    #[getter]
-    fn resamples(&self) -> usize {
-        self.0.resamples
-    }
-
     /// One dict per model, most robust first; `pandas.DataFrame(report.rows)` makes a frame.
     #[getter]
     fn rows<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
@@ -1964,7 +2090,7 @@ impl StressReport {
                 d.set_item("days", r.days)?;
                 d.set_item("refused", r.refused)?;
                 d.set_item("audit", audit(py, &r.audit)?)?;
-                d.set_item("valid_draws", r.change.map_or(0, |v| v.valid_draws))?;
+                d.set_item("interval_days", r.change.map(|v| v.days))?;
                 d.set_item("change", r.change.map(|e| e.value))?;
                 d.set_item("change_low", r.change.and_then(|e| e.low))?;
                 d.set_item("change_high", r.change.and_then(|e| e.high))?;
@@ -1994,6 +2120,64 @@ impl StressReport {
             self.0.rows.len()
         )
     }
+}
+
+fn reference_dict<'py>(py: Python<'py>, reference: &probcast::Reference) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let choice = match &reference.choice {
+        probcast::Choice::Fixed => "named",
+        probcast::Choice::Only => "only",
+        probcast::Choice::Absent => "absent",
+        probcast::Choice::Validated { candidates, first, last, days } => {
+            let losses = PyDict::new(py);
+            for (model, loss) in candidates {
+                losses.set_item(model, loss)?;
+            }
+            d.set_item("candidates", losses)?;
+            d.set_item("first", first.to_string())?;
+            d.set_item("last", last.to_string())?;
+            d.set_item("days", days)?;
+            "validated"
+        }
+        _ => "unknown",
+    };
+    d.set_item("choice", choice)?;
+    Ok(d)
+}
+
+fn ranking_row<'py>(py: Python<'py>, r: &probcast::Row) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("model", &r.model)?;
+    d.set_item("days", r.days)?;
+    d.set_item("failed", r.failed)?;
+    d.set_item("mean", r.mean)?;
+    d.set_item("audit", audit(py, &r.audit)?)?;
+    d.set_item("interval_days", r.relative.map(|v| v.days))?;
+    d.set_item("relative", r.relative.map(|e| e.value))?;
+    d.set_item("relative_low", r.relative.and_then(|e| e.low))?;
+    d.set_item("relative_high", r.relative.and_then(|e| e.high))?;
+    d.set_item("skill", r.skill.map(|e| e.value))?;
+    d.set_item("skill_low", r.skill.and_then(|e| e.low))?;
+    d.set_item("skill_high", r.skill.and_then(|e| e.high))?;
+    d.set_item("pairwise", r.pairwise)?;
+    d.set_item("rating", r.rating.map(|e| e.elo))?;
+    d.set_item("rating_low", r.rating.and_then(|e| e.low))?;
+    d.set_item("rating_high", r.rating.and_then(|e| e.high))?;
+    d.set_item("races", r.rating.map(|e| e.races))?;
+    d.set_item("provisional", r.rating.map(|e| e.provisional))?;
+    d.set_item("calibration", r.calibration)?;
+    d.set_item("coverage", coverage(py, &r.coverage)?)?;
+    d.set_item("p_value", r.p_value)?;
+    d.set_item("mcs", r.mcs)?;
+    d.set_item("impossible", r.impossible)?;
+    d.set_item("cost", r.cost)?;
+    d.set_item("regret", r.regret.map(|e| e.value))?;
+    d.set_item("regret_low", r.regret.and_then(|e| e.low))?;
+    d.set_item("regret_high", r.regret.and_then(|e| e.high))?;
+    d.set_item("tw_pinball", r.tw_pinball)?;
+    d.set_item("exceedance", r.exceedance.as_ref().map(|e| reliability_dict(py, e)).transpose()?)?;
+    d.set_item("extrapolated", r.extrapolated)?;
+    Ok(d)
 }
 
 /// The ranking: one row per model, best first.
@@ -2029,26 +2213,7 @@ impl Ranking {
     /// candidates' validation losses and the validation dates.
     #[getter]
     fn reference_choice<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        let choice = match &self.0.reference.choice {
-            probcast::Choice::Fixed => "named",
-            probcast::Choice::Only => "only",
-            probcast::Choice::Absent => "absent",
-            probcast::Choice::Validated { candidates, first, last, days } => {
-                let losses = PyDict::new(py);
-                for (model, loss) in candidates {
-                    losses.set_item(model, loss)?;
-                }
-                d.set_item("candidates", losses)?;
-                d.set_item("first", first.to_string())?;
-                d.set_item("last", last.to_string())?;
-                d.set_item("days", days)?;
-                "validated"
-            }
-            _ => "unknown",
-        };
-        d.set_item("choice", choice)?;
-        Ok(d)
+        reference_dict(py, &self.0.reference)
     }
 
     /// Reason the model confidence set is unavailable.
@@ -2069,12 +2234,6 @@ impl Ranking {
         self.0.days
     }
 
-    /// Day resamples behind each interval.
-    #[getter]
-    fn resamples(&self) -> usize {
-        self.0.resamples
-    }
-
     /// One row per model with the ranking's gate and reference: `NumPy` columns, or a frame of
     /// `backend` ("polars", "pandas", "pyarrow") through narwhals.
     #[pyo3(signature = (*, backend = None))]
@@ -2087,47 +2246,12 @@ impl Ranking {
     /// One dict per model, best first; `pandas.DataFrame(ranking.rows)` makes a frame.
     #[getter]
     fn rows<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        self.0
-            .rows
-            .iter()
-            .map(|r| {
-                let d = PyDict::new(py);
-                d.set_item("model", &r.model)?;
-                d.set_item("days", r.days)?;
-                d.set_item("failed", r.failed)?;
-                d.set_item("mean", r.mean)?;
-                d.set_item("audit", audit(py, &r.audit)?)?;
-                d.set_item("valid_draws", r.relative.map_or(0, |v| v.valid_draws))?;
-                d.set_item("relative", r.relative.map(|e| e.value))?;
-                d.set_item("relative_low", r.relative.and_then(|e| e.low))?;
-                d.set_item("relative_high", r.relative.and_then(|e| e.high))?;
-                d.set_item("skill", r.skill.map(|e| e.value))?;
-                d.set_item("skill_low", r.skill.and_then(|e| e.low))?;
-                d.set_item("skill_high", r.skill.and_then(|e| e.high))?;
-                d.set_item("pairwise", r.pairwise)?;
-                d.set_item("rating", r.rating.map(|e| e.elo))?;
-                d.set_item("rating_low", r.rating.map(|e| e.low))?;
-                d.set_item("rating_high", r.rating.map(|e| e.high))?;
-                d.set_item("races", r.rating.map(|e| e.races))?;
-                d.set_item("provisional", r.rating.map(|e| e.provisional))?;
-                d.set_item("calibration", r.calibration)?;
-                d.set_item("coverage", coverage(py, &r.coverage)?)?;
-                d.set_item("p_value", r.p_value)?;
-                d.set_item("mcs", r.mcs)?;
-                d.set_item("impossible", r.impossible)?;
-                d.set_item("cost", r.cost)?;
-                d.set_item("regret", r.regret.map(|e| e.value))?;
-                d.set_item("regret_low", r.regret.and_then(|e| e.low))?;
-                d.set_item("regret_high", r.regret.and_then(|e| e.high))?;
-                d.set_item("tw_pinball", r.tw_pinball)?;
-                d.set_item(
-                    "exceedance",
-                    r.exceedance.as_ref().map(|e| reliability_dict(py, e)).transpose()?,
-                )?;
-                d.set_item("extrapolated", r.extrapolated)?;
-                Ok(d)
-            })
-            .collect()
+        self.0.rows.iter().map(|r| ranking_row(py, r)).collect()
+    }
+
+    /// The row of one model, or None.
+    fn row<'py>(&self, py: Python<'py>, model: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.0.row(model).map(|r| ranking_row(py, r)).transpose()
     }
 
     /// The board's failures, as dicts.
@@ -2164,6 +2288,7 @@ fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Board>()?;
     m.add_class::<Copula>()?;
     m.add_class::<Ranking>()?;
+    m.add_class::<Selection>()?;
     m.add_class::<Stress>()?;
     m.add_class::<StressReport>()?;
     m.add_class::<DieboldMariano>()?;

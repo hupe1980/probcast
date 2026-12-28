@@ -38,7 +38,7 @@ pub enum Error {
     /// A calendar window cannot supply the requested samples or exceeds one leap year.
     CalendarWindow {
         /// Preceding local dates.
-        window_days: i32,
+        window_days: u16,
         /// Required matching observations per slot.
         min_samples: usize,
     },
@@ -139,6 +139,10 @@ pub enum Error {
         /// Why not, e.g. "yesterday is not in the history".
         reason: String,
     },
+    /// A model asks the run to end, for example because the user pressed Ctrl-C.
+    /// [`Board::run`](crate::Board::run) returns it and leaves the board as it was; it is never
+    /// recorded as the model's failure.
+    Interrupted,
     /// Two versions of an archived forecast with the same issue time.
     DuplicateVersion {
         /// The model.
@@ -286,7 +290,7 @@ impl fmt::Display for Error {
                 f,
                 "row {row}: the quantile at level {upper_level} ({upper}) is below the one at level \
                  {lower_level} ({lower}); quantiles must not decrease with the level \
-                 (Quantiles::rearranged sorts them, if that is what you want)"
+                 (sort each row if that is what you want)"
             ),
             Self::Step { minutes } => write!(
                 f,
@@ -299,6 +303,7 @@ impl fmt::Display for Error {
             Self::NoForecast { model, day, reason } => {
                 write!(f, "{model} cannot forecast {day}: {reason}")
             }
+            Self::Interrupted => f.write_str("the run was interrupted"),
             Self::DuplicateVersion { model, day, issued_at } => {
                 write!(f, "{model} already has a forecast of {day} issued at {issued_at}")
             }
@@ -317,7 +322,7 @@ impl fmt::Display for Error {
                 f,
                 "row {row}: the limit {limit} lies beyond the outermost quantile {quantile} (level {level}), \
                  so the forecast only bounds the probability of exceeding it; add outer levels such as \
-                 0.01 and 0.99, score paths, or choose Tails::Extrapolated"
+                 0.01 and 0.99, score paths, or allow extrapolated tails"
             ),
             Self::Argument { what, expected, value } => {
                 write!(f, "{what} is {value}: it must be {expected}")

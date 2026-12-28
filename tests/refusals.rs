@@ -50,7 +50,7 @@ fn crossing_names_row_levels_and_values() {
     assert_eq!(e, Error::Crossing { row: 17, lower_level: 0.5, lower: 42.0, upper_level: 0.6, upper: 41.0 });
     let m = msg(&e);
     assert!(m.contains("row 17") && m.contains("0.6 (41)") && m.contains("0.5 (42)"), "{m}");
-    assert!(m.contains("rearranged"), "{m}");
+    assert!(m.contains("sort each row"), "{m}");
 }
 
 #[test]
@@ -186,6 +186,6 @@ fn impossible_clock_times_and_lags_are_refused() {
     for days in [i32::MIN, -7_000_000, 7_000_000, i32::MAX] {
         assert!(matches!(day.local_time_before(days, 0, 0), Err(Error::Time { .. })), "{days}");
         assert!(matches!(day.same_local_time(day.start(), days), Err(Error::Time { .. })), "{days}");
-        assert!(history.lagged(&day, days).iter().all(|v| v.is_nan()), "{days}");
     }
+    assert!(history.lagged(&day, u16::MAX).iter().all(|v| v.is_nan()));
 }

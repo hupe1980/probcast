@@ -40,8 +40,7 @@ fn displaced_peaks() {
         assert_eq!(row.relative.unwrap().value, 0.5);
         assert_eq!(row.audit[0].paired_slots, 196);
         if metric == Metric::PeakTiming {
-            assert_eq!(row.relative.unwrap().low, Some(0.5));
-            assert_eq!(b.relative_intervals(metric, 1).unwrap().rows[0].estimate, row.relative);
+            assert_eq!(row.relative.unwrap().days, row.audit[0].paired_days);
         }
     }
 }
@@ -79,7 +78,6 @@ fn incomplete_and_perfect() {
             && rank.to_string().contains("zero")
             && rank.to_string().contains("feeder")
     );
-    assert!(b.relative_intervals(Metric::PeakMagnitude, 1).is_err());
     let c = &row.coverage[0];
     assert_eq!((c.hits, c.cases), (190, 191));
     assert!((c.coverage - 190. / 191.).abs() < 1e-14);
@@ -128,7 +126,7 @@ fn interval_denominators_and_missing_medians() {
 }
 
 #[test]
-fn one_perfect_day_affects_draws_only() {
+fn one_perfect_day_keeps_the_ratio() {
     let mut board = Board::new(Cutoff::Metered(11, 30));
     for (i, error) in [(1, 0.), (2, 4.)] {
         let day = Day::berlin(date(2026, 5, i)).unwrap();
@@ -142,15 +140,14 @@ fn one_perfect_day_affects_draws_only() {
     let r = board.rank(Metric::PeakMagnitude).unwrap();
     let e = r.row("mine").unwrap().relative.unwrap();
     assert_eq!(e.value, 0.5);
-    assert!(e.valid_draws > 0 && e.valid_draws < r.resamples);
-    assert_eq!((e.low, e.high), (None, None));
+    assert_eq!((e.low, e.high, e.days), (None, None, 2));
     assert!(!r.to_string().contains("zero reference loss"));
 }
 
 #[test]
 fn calendar_window_and_cutoff() {
     let model = CalendarClimatology::new(|_| 0);
-    for (days, minimum) in [(0, 1), (56, 0), (3, 4), (367, 1), (i32::MAX, usize::MAX)] {
+    for (days, minimum) in [(0, 1), (56, 0), (3, 4), (367, 1), (u16::MAX, usize::MAX)] {
         assert!(model.clone().with_window(days, minimum).is_err());
     }
     assert!(model.clone().with_window(366, 366).is_ok());

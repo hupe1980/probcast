@@ -147,18 +147,6 @@ def test_an_exception_fails_its_day_and_the_run_goes_on():
     assert len(scored) == 36
 
 
-def test_an_interrupt_stops_the_run_and_keeps_the_days_scored():
-    def interrupted(task):
-        if task.date == FIRST + dt.timedelta(days=9):
-            raise KeyboardInterrupt
-        return np.tile([40.0, 50.0, 60.0], (24, 1))
-
-    board = pc.Board("metered@11:30", reference="naive-week")
-    with pytest.raises(KeyboardInterrupt):
-        run(board, ["naive-week", interrupted], days=42)
-    assert all(board.get("load", "interrupted", FIRST + dt.timedelta(days=i)) is not None for i in range(9))
-
-
 def test_a_reason_is_bounded_escaped_and_kept_out_of_the_summary():
     def loud(task):
         raise RuntimeError("\x1b[31mtoken-4711 " + "x" * 1_000_000)

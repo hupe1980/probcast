@@ -25,7 +25,7 @@ dark_theme = "ayu-dark"
 [extra]
 repository = "https://github.com/hupe1980/probcast"
 crate_name = "probcast"
-version = "0.11.0"
+version = "0.12.0"
 crates_io = "https://crates.io/crates/probcast"
 docs_rs = "https://docs.rs/probcast"
 license = "MIT OR Apache-2.0"

@@ -21,7 +21,7 @@
 <meta property="og:image" content="{{ get_url(path='og.png') }}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="probcast: probabilistic energy forecasting">
+<meta property="og:image:alt" content="probcast: probabilistic energy forecast evaluation">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{% block head_tw_title %}Energy forecast evaluation in Rust and Python · {{ config.title }}{% endblock %}">
 <meta name="twitter:image" content="{{ get_url(path='og.png') }}">
@@ -48,7 +48,7 @@
   "url": {{ (config.base_url ~ "/") | json_encode | safe }},
   "version": {{ config.extra.version | json_encode | safe }},
   "sameAs": [{{ config.extra.crates_io | json_encode | safe }}, "https://pypi.org/project/probcast/"],
-  "keywords": ["probabilistic energy forecasting", "peak load forecasting", "forecast evaluation", "backtesting", "weighted interval score", "conformal calibration"]
+  "keywords": ["probabilistic energy forecasting", "peak load forecasting", "forecast evaluation", "backtesting", "forecast model selection", "weighted interval score", "CRPS", "conformal calibration"]
 }
 </script>
 {% endblock %}

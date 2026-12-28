@@ -23,7 +23,7 @@ just bench > run.jsonl
 |---|---|
 | validate, score, small | Validation including an owned input copy, scoring a validated 35,040 × 9 forecast, and interactive 96 × 3 scoring |
 | board, stress | Four baselines over 365 Berlin delivery days, then a separate paired run with missing hours and its report |
-| dense, sparse | Ranking 20 models over 365 days with 200 resamples. In sparse, one candidate misses every seventh day. Setup is outside timing. |
+| dense, sparse | Ranking 20 models over 365 days with intervals, ratings and the confidence set. In sparse, one candidate misses every seventh day. Setup is outside timing. |
 | paths | Energy and variogram scores for 200 paths of 96 steps |
 | convert, python | NumPy normalization alone and the full scoring call on contiguous doubles, float32 and strided input |
 

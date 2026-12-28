@@ -1,10 +1,10 @@
 +++
 title = "Comparison"
-description = "Rank energy forecasts on shared days by relative WIS, cost, peak error and coverage, with bootstrap intervals, Diebold–Mariano tests and stress tests in Rust."
+description = "Rank energy forecasts on shared days by relative WIS, cost and peak error, with intervals for dependent days, Diebold–Mariano tests and model selection."
 weight = 40
 
 [extra]
-seo_title = "Compare energy forecasts by WIS, peak error and coverage"
+seo_title = "Compare and rank energy forecast models fairly"
 +++
 
 A [`Board`](https://docs.rs/probcast/latest/probcast/struct.Board.html) holds one set of scores
@@ -43,7 +43,7 @@ Under a tariff that charges `short` per unit the outcome exceeds the commitment 
 it falls short, the commitment with the lowest expected cost is the quantile at `short / (short + long)` (Gneiting &
 Raftery 2007, *JASA* 102(477), §6.1). `Board::with_tariff(Tariff::new(short, long)?)` commits that
 quantile, interpolated between levels. Each row shows the mean cost per priced day and the regret
-per day against the reference on the days both were priced, with a day-bootstrap interval; if the
+per day against the reference on the days both were priced, with a 95 % interval; if the
 reference misses a day, the two cover different days. `Metric::Cost` ranks by money.
 
 {% <rust> %}
@@ -161,9 +161,11 @@ the last in full. Multi-series tables omit `mean`, `p` and `MCS`.
 | `cost/day`, `regret/day` | with a [tariff](#money) |
 | `MCS` | [model confidence set](#which-models-are-the-best) p-value; the line under the table names the 90 % set |
 
-Intervals come from 200 resamples of calendar days, paired across models and series (EnergyBench
-§3.7: models on the same day share its weather), with a fixed seed. The rating counts wins; the
-relative score weighs their size.
+Intervals of ratios, differences and regrets
+[allow for dependence between days](#when-nearby-days-move-together). Rating intervals come from 200
+seeded refits (EnergyBench §3.7) on circular runs of ⌈n^⅓⌉ consecutive days (Politis & Romano 1992,
+§2). The rating counts wins, so a model can rate highest
+and still lose more in total; rank by the relative score.
 
 ## How do I score a daily peak forecast? {#daily-peaks-and-coverage}
 
@@ -301,9 +303,8 @@ assert_eq!((pair.coverage[0].hits, pair.reference_coverage[0].hits), (384, 0));
 {% </rust> %}
 
 `coverage` and `reference_coverage` use the same observations. MAE weights observed slots equally;
-RMSE takes the root after pooling squared errors. The
-[paired bootstrap](https://repository.library.noaa.gov/view/noaa/52592/noaa_52592_DS1.pdf#page=14)
-draws 200 resamples of the series' dates; the bounds are the 2.5th and 97.5th percentiles.
+RMSE takes the root after pooling squared errors. The bounds
+[allow for dependence between days](#when-nearby-days-move-together).
 
 ## Why is a relative score or interval missing? {#when-a-ratio-or-interval-is-unavailable}
 
@@ -318,59 +319,53 @@ ratios.
 |---|---|
 | No paired day on one series | no aggregate relative score |
 | Zero total reference loss on shared days | difference available, ratio undefined |
-| Zero candidate loss, positive reference loss | ratio 0 |
-| One paired day in a contributing series | point estimate only |
-| A draw has no shared days | no bounds |
-| A draw has zero reference loss | no ratio bounds; difference bounds may exist |
+| Zero candidate loss, positive reference loss | ratio 0 without bounds; difference with bounds, except for RMSE |
+| One or two paired days in a contributing series | point estimate only |
+| Losses that vary only from one day to the next, such as an exact alternation | point estimate only |
 
-Compare `estimate.valid_draws` with `ranking.resamples`. A missing score is not evidence of a tie.
+`estimate.days` counts the paired days behind the interval, the fewest of any series (Python
+`row["interval_days"]`). A missing score is not evidence of a tie.
 
 ## What if nearby days move together? {#when-nearby-days-move-together}
 
-Check the intervals with circular block resampling: `Board::relative_intervals(metric, block_days)`.
+They do, because they share weather, holidays and level shifts, and every interval allows for it.
 
-Default intervals resample days independently, which a multi-day weather event can violate. Fixed
-blocks start on uniformly drawn dates and wrap from the last date to the first (Politis & Romano,
-1992, §2); each draw uses the same dates for every model and series, and the last block is cut to
-length. Length 1 reproduces the default.
+On hourly German load and prices of 2019, the daily WIS difference between two baselines has a lag-1
+correlation of 0.26 to 0.30. The intervals use the long-run variance of Coroneo & Iacone (2020,
+*Journal of Applied Econometrics* 35(4), 391–409, eqs. 8–9): how strongly the daily values swing at
+the slowest `m = ⌊n^⅓⌋` frequencies, with a Student t distribution of `2m` degrees of freedom. A
+ratio's interval is computed on the log scale. Nothing is random, and there is nothing to tune.
 
-{% <rust> %}
-```rust
-use probcast::{Board, Cutoff, Day, Levels, Metric, Quantiles, jiff::{civil::date, tz::TimeZone}};
-let mut board = Board::new(Cutoff::Metered(11, 30));
-for d in 1..=28 {
-    let day = Day::new(date(2026, 2, d), TimeZone::UTC, 60)?;
-    for (name, error) in [("naive-week", 2.0), ("mine", 1.0 + f64::from(d % 5))] {
-        let q = Quantiles::new(Levels::new(&[0.5])?, vec![error; 24])?;
-        board.add("load", name, &day, board.cutoff().issued_at(&day)?, &q, &[0.0; 24])?;
-    }
-}
-for length in [1, 2, 7] {
-    let result = board.relative_intervals(Metric::Mae, length)?;
-    println!("{} days: {:?}", length, result.rows[0].estimate);
-}
-# Ok::<(), probcast::Error>(())
-```
-{% </rust> %}
+Share of simulated 95 % intervals of a loss ratio that miss the true ratio, which should be 5 %:
 
-It needs a complete consecutive panel and at least two full blocks, though two give little
-information; use roughly stationary periods where wrapping is defensible. Fewer than 200 valid
-draws with a point estimate means a draw had zero reference loss. Pick block lengths beforehand,
-not the narrowest interval afterwards. Ratings, MCS and tests are unchanged.
-`Stress::relative_intervals` does the same for degraded over complete loss, with the same model on
-complete inputs as the reference.
+| Days | Independent days | Correlation 0.3 | Correlation 0.6 |
+|---:|---:|---:|---:|
+| 14 | 6 % | 8 % | 14 % |
+| 28 | 5 % | 7 % | 12 % |
+| 60 | 5 % | 6 % | 7 % |
+| 180 | 5 % | 5 % | 6 % |
+| 365 | 5 % | 5 % | 6 % |
+
+With fewer than two months of strongly dependent days, read an interval that barely excludes 1 as
+undecided. Days are taken in date order and gaps are closed, not filled. The method assumes that the
+relative accuracy does not drift; if it does, rank the periods separately.
 
 ## Which models could be the best? {#which-models-are-the-best}
 
 The model confidence set (MCS) keeps every model the data cannot separate from the best.
 
 Starting from all models, it tests equal performance and, while the test rejects, drops the worst
-(Hansen, Lunde & Nason 2011, *Econometrica* 79(2)). probcast uses the range statistic over pairwise
-t-statistics of mean daily losses, as the authors' 2014 corrigendum recommends, on the board's day
-resamples. A model's p-value is the largest test p-value up to its elimination; the last survivor's
+(Hansen, Lunde & Nason 2011, *Econometrica* 79(2), with the range statistic their 2014 corrigendum
+recommends). A model's p-value is the largest test p-value up to its elimination; the last survivor's
 is 1. It belongs to the set at confidence 1 − α when its p-value is at least α.
 
-The set needs one series, two dates and two models with losses on every date. Identical losses tie.
+The pairwise t-statistics [allow for dependence between days](#when-nearby-days-move-together) and
+the p-values come from 999 random rotations (Langsrud 2005, *Statistics and Computing* 15(1)), a
+combination specific to probcast. With three equally good models, 30 days and a day-to-day
+correlation of 0.3, it wrongly drops one at the 10 % level in 12 % of simulations. For two models it is
+the Diebold–Mariano test.
+
+The set needs one series, three dates and two models with losses on every date. Identical losses tie.
 Two different loss sequences whose difference has zero variance leave the p-values empty, with the
 reason in `ranking.mcs_reason`.
 
@@ -380,8 +375,58 @@ Pass the daily loss differences (A − B) to `diebold_mariano` or `giacomini_whi
 
 | Test | Question | Details |
 |---|---|---|
-| `diebold_mariano(&differences, horizon)` | do the mean losses differ? | Diebold–Mariano (1995) with the Harvey–Leybourne–Newbold (1997) small-sample correction, Student-t tail with n − 1 degrees of freedom. A negative statistic favours A. Refuses fewer than three differences or zero variance |
-| `giacomini_white(&differences)` | does yesterday's difference predict today's? | conditional predictive ability (Giacomini & White 2006, *Econometrica* 74(6), Theorem 1) with test function `(1, d_t)`; χ²(2), exact p-value. Rejects even at zero mean difference when one model is predictably better on some days; Lago et al. (2021) recommend it for day-ahead prices |
+| `diebold_mariano(&differences)` | do the mean losses differ? | Diebold–Mariano (1995) with a variance that [allows for dependence between days](#when-nearby-days-move-together) and a Student t distribution with 2⌊n^⅓⌋ degrees of freedom. A negative statistic favours A. Refuses fewer than three differences and differences without slow variation |
+| `giacomini_white(&differences)` | does yesterday's difference predict today's? | conditional predictive ability (Giacomini & White 2006, *Econometrica* 74(6), Theorem 1) with test function `(1, d_t)`; χ²(2), exact p-value. Rejects even at zero mean difference when one model is predictably better on some days; Lago et al. (2021) recommend it for day-ahead prices. It assumes that yesterday's losses were known at the issue time, which holds for prices but not for metered data |
+
+## Does choosing a model per series pay off? {#selection}
+
+Choose on the days before a date and judge on the days after it:
+`board.selection(Metric::Mae, date(2026, 6, 15))`, in Python `board.selection(date(2026, 6, 15), "mae")`.
+
+The best of several noisy losses is partly luck (the optimizer's curse; Smith & Winkler 2006,
+*Management Science* 52(3)), so a choice always looks good on the days that made it. Only later days
+show what it is worth (Tashman 2000, *International Journal of Forecasting* 16(4)).
+
+{% <rust> %}
+```rust
+use probcast::{Board, Cutoff, Day, Levels, Metric, Quantiles, jiff::civil::date};
+
+let mut board = Board::new(Cutoff::Metered(10, 0)).with_reference("naive-week");
+for d in 1..=28 {
+    let day = Day::berlin(date(2026, 6, d))?;
+    let received = board.cutoff().issued_at(&day)?;
+    let wobble = f64::from(d % 3) / 10.0;
+    for (home, model, error) in [
+        ("home-1", "naive-week", 4.0 + wobble), ("home-1", "ridge", 3.0 - wobble),
+        ("home-2", "naive-week", 2.0 + wobble), ("home-2", "ridge", if d < 15 { 1.8 } else { 2.4 }),
+    ] {
+        let q = Quantiles::from_rows(Levels::new(&[0.5])?, [[error]; 96])?;
+        board.add(home, model, &day, received, &q, &[0.0; 96])?;
+    }
+}
+let choice = board.selection(Metric::Mae, date(2026, 6, 15))?;
+print!("{choice}");
+assert!(choice.per_series.realised.value > choice.per_series.expected);
+# Ok::<(), probcast::Error>(())
+```
+{% </rust> %}
+
+| Output | Meaning |
+|---|---|
+| `per_series` | the best model of each series: `expected` is its loss ratio before the date, `realised` the ratio from the date on, with a 95 % interval |
+| `champion`, `single` | the best single model before the date, and its ratios when it serves every series |
+| `hindsight` | the best model of each series from the date on, known only afterwards and helped by luck |
+| `kept` | the share of the hindsight gain the choice kept, `ln(realised) / ln(hindsight)`; negative when it lost against the reference |
+| `rows` | per series: the model, the days before and after, and the days the reference had to serve |
+
+With 50 simulated series and five equally good models, two weeks of choosing promise a ratio of 0.91;
+the next two weeks give 0.99 (0.98–1.01). If `single` does as well as `per_series`, one model for all
+is enough.
+
+- The reference serves a day the chosen model has no forecast for, so failing on hard days does not help.
+- Validation days that chose the reference count in neither period.
+- The interval takes the choice as given.
+- A series without a reference loss in either period is refused by name.
 
 ## How do models cope with late or missing inputs? {#degraded-inputs}
 

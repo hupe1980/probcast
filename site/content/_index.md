@@ -24,6 +24,14 @@ q = "What does a relative WIS of 0.94 mean?"
 a = "The model has 6% lower loss than the reference on shared observations: a skill of 0.06. Check the paired days and the uncertainty interval before choosing a model."
 
 [[extra.faq]]
+q = "How do I know if one forecast is significantly better?"
+a = "Check whether the 95% interval of the relative loss excludes 1, or run the Diebold-Mariano test on the daily loss differences. Both allow for dependence between days. With less than two months of data, treat a close result as undecided."
+
+[[extra.faq]]
+q = "Should I choose a different forecast model for each site?"
+a = "Only if the choice pays off on days it has not seen. Board.selection picks the best model per series before a date and reports its loss ratio after it, beside one model for all series."
+
+[[extra.faq]]
 q = "How do I rank my own Python model?"
 a = "Write a function that takes a pc.Task and returns one row per interval and one column per level. Pass it to Board.run with the baselines; it sees only the history known at the issue time."
 

@@ -93,6 +93,17 @@ fn exceedance_probabilities_read_the_forecast_between_its_levels() -> Result<()>
     let brier = p.brier(&[400.0, 310.0, f64::NAN])?;
     let want = f64::midpoint((p.probabilities()[0] - 1.0).powi(2), p.probabilities()[1].powi(2));
     assert!(close(brier, want, 1e-15));
+    // Several quantiles at the limit: F jumps there, to the highest of their levels.
+    for (row, limit, want) in [
+        ([0.0, 0.0, 0.0], 0.0, 0.1),
+        ([0.0, 0.0, 5.0], 0.0, 0.5),
+        ([0.0, 5.0, 5.0], 5.0, 0.1),
+        ([0.0, 5.0, 5.0], 0.0, 0.9),
+    ] {
+        let q = Quantiles::from_rows(Levels::new(&[0.1, 0.5, 0.9])?, [row])?;
+        let p = q.exceedance(&Limit::constant(limit)?, Tails::Refuse)?.probabilities()[0];
+        assert!(close(p, want, 1e-15), "{row:?} {limit}: {p}");
+    }
     // Paths: the share strictly above.
     let paths = Paths::new(1, vec![1.0, 2.0, 3.0, 4.0])?;
     assert_eq!(paths.exceedance(&Limit::constant(2.0)?)?.probabilities(), [0.5]);

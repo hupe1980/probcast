@@ -1,86 +1,63 @@
-//! Tests of equal predictive ability: Diebold–Mariano with the Harvey–Leybourne–Newbold
-//! correction, and the Giacomini–White conditional test.
+//! Tests of equal predictive ability: Diebold–Mariano with a variance that allows for dependence
+//! between days, and the Giacomini–White conditional test.
 
-use crate::stats::ln_gamma;
+use crate::inference::{FEWEST_DAYS, LongRun};
+use crate::stats::student_t_p;
 use crate::{Error, Result};
 
 /// The result of [`diebold_mariano`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct DieboldMariano {
-    /// The HLN-corrected statistic; negative when the first forecast's losses are lower.
+    /// `√n · d̄ / σ̂`; negative when the first forecast's losses are lower.
     pub statistic: f64,
-    /// The two-sided p-value under Student's t with `n − 1` degrees of freedom.
+    /// The two-sided p-value under Student's t with [`Self::degrees`] degrees of freedom.
     pub p_value: f64,
     /// The number of loss differences.
     pub n: usize,
-    /// The forecast horizon in steps (1 for one forecast per day scored daily).
-    pub horizon: usize,
+    /// Degrees of freedom, `2⌊n^{1/3}⌋`.
+    pub degrees: usize,
 }
 
 /// Tests whether two forecasts have equal expected loss, from their loss differences
-/// `d_t = L(first)_t − L(second)_t`.
-///
-/// Diebold & Mariano (1995), JBES 13(3), eq. 6: `DM = d̄ / sqrt((γ̂(0) + 2 Σ_{k=1}^{h−1} γ̂(k)) / n)`;
-/// Harvey, Leybourne & Newbold (1997), IJF 13(2), eq. 9: multiplied by
-/// `sqrt((n + 1 − 2h + h(h − 1)/n) / n)` and compared with Student's t with `n − 1` degrees of
-/// freedom. For day-ahead forecasts scored per day, pass the daily mean losses and `horizon = 1`
+/// `d_t = L(first)_t − L(second)_t` in time order: for day-ahead forecasts, one mean loss per day
 /// (the multivariate form of Ziel & Weron 2018, Energy Economics 70, §3.3).
+///
+/// The statistic of Diebold & Mariano (1995, JBES 13(3), §1) with the long-run variance and reference
+/// distribution of Coroneo & Iacone (2020, Journal of Applied Econometrics 35(4), eqs. 8–9): the
+/// periodogram averaged over the first `m = ⌊n^{1/3}⌋` Fourier frequencies, and Student's t with
+/// `2m` degrees of freedom, so it allows for correlated days. With strong dependence and fewer than
+/// about 28 days it still rejects too often.
 ///
 /// ```
 /// let d = [-0.8, -1.1, -0.4, -0.9, -1.3, -0.2, -0.7, -1.0];
-/// let t = probcast::diebold_mariano(&d, 1)?;
-/// assert!(t.statistic < 0.0 && t.p_value < 0.001);
+/// let t = probcast::diebold_mariano(&d)?;
+/// assert!(t.statistic < 0.0 && t.p_value < 0.01);
+/// assert_eq!((t.n, t.degrees), (8, 4));
 /// # Ok::<(), probcast::Error>(())
 /// ```
 ///
 /// # Errors
-/// [`Error::Argument`] when `horizon` is 0 or not below the number of differences, or the
-/// differences have no variance; [`Error::Length`] with fewer than three; [`Error::NotFinite`]
-/// for a NaN or infinity.
-pub fn diebold_mariano(differences: &[f64], horizon: usize) -> Result<DieboldMariano> {
+/// [`Error::Length`] with fewer than three differences; [`Error::NotFinite`] for a NaN or infinity;
+/// [`Error::Argument`] when the differences are constant or vary only faster than the first `m`
+/// frequencies, so that no variance can be estimated.
+pub fn diebold_mariano(differences: &[f64]) -> Result<DieboldMariano> {
     let n = differences.len();
-    if n < 3 {
-        return Err(Error::Length { what: "loss differences (at least 3)", expected: 3, found: n });
-    }
-    #[expect(clippy::cast_precision_loss, reason = "a horizon is small")]
-    if horizon == 0 || horizon >= n {
-        return Err(Error::Argument {
-            what: "the horizon",
-            expected: "at least 1 and below the number of differences",
-            value: horizon as f64,
-        });
+    if n < FEWEST_DAYS {
+        return Err(Error::Length { what: "loss differences (at least 3)", expected: FEWEST_DAYS, found: n });
     }
     if let Some((row, &value)) = differences.iter().enumerate().find(|(_, d)| !d.is_finite()) {
         return Err(Error::NotFinite { what: "a loss difference", row, level: None, value });
     }
-    #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
-    let (nf, hf) = (n as f64, horizon as f64);
-    let mean = differences.iter().sum::<f64>() / nf;
-    let gamma = |k: usize| {
-        differences[k..].iter().zip(differences).map(|(a, b)| (a - mean) * (b - mean)).sum::<f64>() / nf
-    };
-    let long_run = gamma(0) + 2.0 * (1..horizon).map(gamma).sum::<f64>();
-    if !long_run.is_finite()
-        || (long_run == 0. && horizon == 1 && differences.iter().any(|d| d - differences[0] != 0.))
-    {
-        return Err(Error::Arithmetic { metric: "Diebold-Mariano", stage: "loss variance", row: None });
-    }
-    if long_run <= 0.0 {
-        return Err(Error::Argument {
-            what: "the long-run variance of the loss differences",
-            expected: "positive",
-            value: long_run,
-        });
-    }
-    let dm = mean / (long_run / nf).sqrt();
-    let statistic = dm * ((nf + 1.0 - 2.0 * hf + hf * (hf - 1.0) / nf) / nf).sqrt();
-    let nu = nf - 1.0;
-    let p_value = beta_regularized(nu / (nu + statistic * statistic), nu / 2.0, 0.5);
-    if !statistic.is_finite() || !p_value.is_finite() {
+    let run = LongRun::of(differences).filter(|r| r.se > 0.).ok_or(Error::Argument {
+        what: "the long-run variance of the loss differences",
+        expected: "positive",
+        value: 0.,
+    })?;
+    if !run.t.is_finite() {
         return Err(Error::Arithmetic { metric: "Diebold-Mariano", stage: "test statistic", row: None });
     }
-    Ok(DieboldMariano { statistic, p_value, n, horizon })
+    Ok(DieboldMariano { statistic: run.t, p_value: student_t_p(run.t, run.degrees), n, degrees: run.degrees })
 }
 
 /// The result of [`giacomini_white`].
@@ -108,12 +85,16 @@ pub struct GiacominiWhite {
 /// model is predictably better on some days; Lago, Marcjasz, De Schutter & Weron (2021, Applied
 /// Energy 293) recommend it for day-ahead price forecasts.
 ///
+/// The χ² distribution needs `d_t` to be known when forecast `t + 1` is issued. Prices of day `t`
+/// are; the load of day `t` is not at 11:30 that day, so with metered data a rejection can also come
+/// from errors two overlapping forecasts share.
+///
 /// ```
 /// // A model better on alternate days: equal on average, but predictably so.
 /// let d: Vec<f64> = (0..200).map(|i| if i % 2 == 0 { -1.0 } else { 1.0 }).collect();
 /// let gw = probcast::giacomini_white(&d)?;
 /// assert!(gw.mean.abs() < 1e-12 && gw.p_value < 0.001);
-/// assert!(probcast::diebold_mariano(&d, 1)?.p_value > 0.5); // DM sees nothing
+/// assert!(probcast::diebold_mariano(&d).is_err()); // no slow variation: DM has no variance to test with
 /// # Ok::<(), probcast::Error>(())
 /// ```
 ///
@@ -159,77 +140,4 @@ pub fn giacomini_white(differences: &[f64]) -> Result<GiacominiWhite> {
         return Err(Error::Arithmetic { metric: "Giacomini-White", stage: "test statistic", row: None });
     }
     Ok(GiacominiWhite { statistic, p_value: (-statistic / 2.0).exp(), n: len, mean })
-}
-
-/// The regularized incomplete beta function `I_x(a, b)` (Press et al. 2007, §6.4, eqs. 6.4.5–6),
-/// its continued fraction evaluated by the modified Lentz method (§5.2).
-fn beta_regularized(x: f64, a: f64, b: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    let front = (ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp();
-    if x < (a + 1.0) / (a + b + 2.0) {
-        front * continued_fraction(x, a, b) / a
-    } else {
-        1.0 - front * continued_fraction(1.0 - x, b, a) / b
-    }
-}
-
-fn continued_fraction(x: f64, a: f64, b: f64) -> f64 {
-    const TINY: f64 = 1e-300;
-    let (qab, qap, qam) = (a + b, a + 1.0, a - 1.0);
-    let mut c = 1.0;
-    let mut d = 1.0 - qab * x / qap;
-    if d.abs() < TINY {
-        d = TINY;
-    }
-    d = 1.0 / d;
-    let mut h = d;
-    for m in 1..=300 {
-        let m = f64::from(m);
-        let m2 = 2.0 * m;
-        let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
-        d = 1.0 + aa * d;
-        d = if d.abs() < TINY { TINY } else { d };
-        c = 1.0 + aa / c;
-        c = if c.abs() < TINY { TINY } else { c };
-        d = 1.0 / d;
-        h *= d * c;
-        let aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
-        d = 1.0 + aa * d;
-        d = if d.abs() < TINY { TINY } else { d };
-        c = 1.0 + aa / c;
-        c = if c.abs() < TINY { TINY } else { c };
-        d = 1.0 / d;
-        let delta = d * c;
-        h *= delta;
-        if (delta - 1.0).abs() < 1e-15 {
-            break;
-        }
-    }
-    h
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Two-sided p of Student's t at `t` with `nu` degrees of freedom.
-    fn p(t: f64, nu: f64) -> f64 {
-        beta_regularized(nu / (nu + t * t), nu / 2.0, 0.5)
-    }
-
-    #[test]
-    fn student_t_matches_tables() {
-        // Critical values of the two-sided 5 % and 1 % tests (any statistics table).
-        for (t, nu, alpha) in
-            [(12.706, 1.0, 0.05), (2.228, 10.0, 0.05), (2.042, 30.0, 0.05), (2.750, 30.0, 0.01)]
-        {
-            assert!((p(t, nu) - alpha).abs() < 2e-4, "t={t} nu={nu}: {}", p(t, nu));
-        }
-        assert!((p(0.0, 5.0) - 1.0).abs() < 1e-12);
-    }
 }

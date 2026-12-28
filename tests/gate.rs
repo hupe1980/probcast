@@ -85,7 +85,7 @@ fn too_few_days_to_choose_a_reference_is_an_error_with_a_way_out() -> Result<()>
     let board = validated(4.0).with_validation(40)?;
     let error = board.rank(Metric::Mae).unwrap_err();
     assert!(error.to_string().contains("needs more than 40 dates to hold out, found 40"), "{error}");
-    assert!(error.to_string().contains("name one with with_reference"), "{error}");
+    assert!(error.to_string().contains("name the reference or hold out fewer"), "{error}");
     assert_eq!(validated(4.0).with_validation(39)?.rank(Metric::Mae)?.days, 1);
     let named = validated(4.0).with_reference("climatology");
     let ranking = named.rank(Metric::Mae)?;

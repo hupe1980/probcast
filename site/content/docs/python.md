@@ -33,7 +33,8 @@ scores.wis, scores.mae, scores.pinball, scores.intervals
 
 `levels` defaults to `pc.DECILES`. A NaN observation is refused unless `skip_missing=True`, which
 skips it and counts it in `scores.missing`. A masked array is refused: fill it with NaN first
-(`a.astype(float).filled(np.nan)`).
+(`a.astype(float).filled(np.nan)`). Text, dates and complex numbers are refused too, and so are two
+pandas inputs whose indexes differ.
 
 ## How do I load timestamped readings? {#check-timestamped-observations}
 
@@ -132,16 +133,25 @@ whole seconds, grouped by instant, so both copies of a repeated local hour survi
 `pc.forecast` runs a baseline for one delivery day:
 
 ```python
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
+import numpy as np
+import probcast as pc
+
+start = datetime(2026, 1, 31, 23, tzinfo=UTC)    # midnight in Berlin
+steps = np.arange(120 * 96)                      # made-up load: 120 days of quarter-hours
+rng = np.random.default_rng(0)
+history = 500 + 100 * np.sin(2 * np.pi * steps / 96) + rng.normal(0, 20, len(steps))
 
 q = pc.forecast(
     "naive-week", history,                       # one value every step_minutes, NaN = missing
-    start=datetime(2026, 2, 1, tzinfo=timezone.utc), step_minutes=15,
+    start=start, step_minutes=15,
     day=date(2026, 3, 29), tz="Europe/Berlin",   # a 92-quarter-hour day
-    known_until=datetime(2026, 3, 28, 10, 30, tzinfo=timezone.utc),
+    known_until=datetime(2026, 3, 28, 10, 30, tzinfo=UTC),
 )
 q.shape                                          # (92, 9)
 ```
+
+The examples below use this `history`.
 
 `pc.BASELINES` lists the names; `pc.baselines("metered@10:00")` those a cutoff compares against.
 A calendar baseline groups days by your own kinds, for example holidays:
@@ -157,11 +167,15 @@ calendar = pc.CalendarClimatology(
 Your own point forecast gets quantiles from its past errors:
 
 ```python
-q = pc.conformal(my_point, past_errors,          # one value per interval; observed − forecast
-                 start=errors_start, step_minutes=60, day=date(2026, 6, 29))
-pc.point("naive-week", history, start=t0, step_minutes=15, day=d)   # a baseline's point forecast
-pc.lagged(history, 7, start=t0, step_minutes=15, day=d)             # same local time a week earlier
-pc.by_local_time(history, start=t0, step_minutes=15, day=d)         # always 96 quarter-hours
+day = date(2026, 5, 20)
+grid = dict(start=start, step_minutes=15, day=day)
+my_point = np.full(96, 500.0)                    # one value per interval of the day
+past_errors = history - 500.0                    # observed − forecast, from start
+q = pc.conformal(my_point, past_errors, **grid)
+
+pc.point("naive-week", history, **grid)          # a baseline's point forecast
+pc.lagged(history, 7, **grid)                    # the same local time a week earlier
+pc.by_local_time(history, **grid)                # always 96 quarter-hours
 ```
 
 See [baselines](@/docs/baselines.md) and [short histories](@/docs/baselines.md#short-histories).
@@ -169,18 +183,22 @@ See [baselines](@/docs/baselines.md) and [short histories](@/docs/baselines.md#s
 ## Paths
 
 ```python
-copula = pc.Copula.fit(past, outcomes)           # days × steps × levels, days × steps
+outcomes = history[:60 * 96].reshape(60, 96)     # days × steps
+past = np.quantile(outcomes, pc.DECILES, axis=0).T
+copula = pc.Copula.fit(np.tile(past, (60, 1, 1)), outcomes)   # days × steps × levels
 copula = pc.Copula.ar1(96, 0.95)                 # or: one correlation, no history
-paths = pc.sample(today, copula, paths=200, seed=1)   # today: 96 × levels; paths: 200 × 96
+paths = pc.sample(q, copula, paths=200, seed=1)  # q: 96 × levels; paths: 200 × 96
+observed = pc.by_local_time(history, **grid)
 pc.energy_score(paths, observed), pc.variogram_score(paths, observed)
+pc.energy_score(paths, observed, weight=pc.Weight.above(590.0))   # peaks only
 
 # Or ask a model twice: no past forecasts needed.
-paths = pc.ask_twice("climatology", history, start=start, step_minutes=15, day=day, cutoff="metered@10:00")
-pc.path_scores(paths, observed, limit=800.0)     # crps, maximum, total, ramp, minimum,
-                                                 # crossing (minutes) and brier with limit=
+paths = pc.ask_twice("climatology", history, cutoff="metered@10:00", **grid)
+pc.path_scores(paths, observed, limit=590.0, step_minutes=15)   # crps, maximum, total, ramp, minimum;
+                                                 # with a limit crossing (minutes) and brier
 ```
 
-A board scores every model's paths with `pc.Board(cutoff, paths=pc.PathScoring(200, limit=800.0))`.
+A board scores every model's paths with `pc.Board(cutoff, paths=pc.PathScoring(200, limit=590.0))`.
 See [paths](@/docs/paths.md).
 
 ## How do I compare models in a backtest? {#compare}
@@ -188,15 +206,17 @@ See [paths](@/docs/paths.md).
 A `pc.Board` forecasts every day with every model behind one gate and ranks them:
 
 ```python
+first, last = date(2026, 3, 10), date(2026, 5, 25)
 mine = pc.Archive("my-model")                    # your forecasts, with their issue times
-for day, issued_at, forecast in my_forecasts:
-    mine.add(day, issued_at, forecast)           # 92, 96 or 100 × 9 in Berlin
+for d in (first + timedelta(days=i) for i in range((last - first).days + 1)):
+    issued_at = datetime(d.year, d.month, d.day, tzinfo=UTC) - timedelta(hours=16)
+    rows = len(pc.day_slots(d))                  # 92, 96 or 100 in Berlin
+    mine.add(d, issued_at, np.tile(np.linspace(400, 600, 9), (rows, 1)))
 
 board = pc.Board("metered@11:30",                # the gate: issued 11:30 the day before
                  tariff=pc.Tariff(under=120, over=40),   # optional: cost and regret per day
                  bounds=(0, float("inf")))       # optional: share of impossible values
-board.run("load", history, start=start, step_minutes=15,
-          first=date(2026, 8, 1), last=date(2026, 10, 30),
+board.run("load", history, start=start, step_minutes=15, first=first, last=last,
           models=[*pc.METERED_BASELINES, mine])
 ranking = board.rank("wis")
 print(ranking.summary())
@@ -233,33 +253,45 @@ def recent_mean(task):                           # task: what the gate lets a mo
     return np.full((len(task.starts), len(task.levels)), level) + spread   # intervals × levels
 
 board.run("load", history, start=start, step_minutes=15, first=first, last=last,
-          models=["naive-week", recent_mean, pc.Model(my_gbm.predict_quantiles, name="gbm")])
+          models=[recent_mean, pc.Model(lambda task: recent_mean(task) + 5, name="shifted")])
+print(board.rank("wis").row("recent_mean")["relative"])
 ```
 
-The task holds `history` (read-only, from `history_start` every `step_minutes`, ending at the issue
-time), `date`, `tz`, `starts`, `levels`, `issued_at`, `covariate(name)` (each interval's input as
-published by the issue time, NaN otherwise) and `differenced`. The name is `name=`, a `name`
-attribute or the function's name; lambdas, duplicates and baseline names are refused.
+The task holds:
+
+- `history`, read-only, from `history_start` every `step_minutes`. Behind `metered@HH:MM` it ends at
+  the issue time, behind `prices@HH:MM` at the start of the delivery day.
+- `date`, `tz`, `starts`, `levels`, `issued_at` and `differenced`.
+- `covariate(name)`: each interval's input as published by the issue time, NaN where late.
+  `covariate_names` lists the inputs; another name raises `KeyError`.
+
+The name is `name=`, a `name` attribute or the function's name; lambdas, duplicates and baseline
+names are refused.
 
 A crossed, misshaped or non-finite forecast fails that day, and so does an exception, with its
-type and message; the run goes on. `KeyboardInterrupt` stops it and keeps the days already scored.
-Python models also work in `pc.Stress`, `pc.Conformal(model, 14)` and `pc.ask_twice`.
+type and message; the run goes on. To debug a model, pass `on_error="raise"`: the first such error
+is raised with its traceback.
+
+A run is complete or leaves no trace: after an error or Ctrl-C, correct the cause and make the same
+call again. Python models also work in `pc.Stress`, `pc.Conformal(model, 14)` and `pc.ask_twice`.
 
 ### Events: peaks, limits and spikes
 
 `pc.EventScoring` adds threshold-weighted and Brier scores for one series:
 
 ```python
-peaks = pc.EventScoring(weight=pc.Weight.above(400.0), limit=410.0)   # or limit=one value per interval
-board = pc.Board("metered@11:30", events={"F168": peaks})
-board.run("F168", history, start=start, step_minutes=15, first=first, last=last)
-row = board.rank("brier").rows[0]
+above = pc.Weight.above(590.0)
+peaks = pc.EventScoring(weight=above, limit=600.0, tails="extrapolated")   # or one limit per interval
+events = pc.Board("metered@11:30", events={"F168": peaks})
+events.run("F168", history, start=start, step_minutes=15, first=first, last=last)
+row = events.rank("brier").rows[0]
 row["exceedance"]                                # {"score", "miscalibration", "discrimination", …}
-board.rank("tw-pinball")                         # threshold-weighted pinball
-pc.exceedance(forecast, 410.0, levels=pc.DECILES)       # Exceedance(probabilities, extrapolated)
-pc.tw_pinball(forecast, observed, weight=pc.Weight.above(400.0))
-pc.brier(probabilities, observed, 410.0), pc.brier_reliability(probabilities, events)
-pc.tw_crps(samples, observed_value, pc.Weight.above(400.0))
+events.rank("tw-pinball")                        # threshold-weighted pinball
+
+p = pc.exceedance(q, 600.0, tails="extrapolated").probabilities   # one forecast, one day
+pc.brier(p, observed, 600.0), pc.brier_reliability(p, observed > 600.0)
+pc.tw_pinball(q, observed, weight=above)
+pc.tw_crps(paths[:, 40], observed[40], above)
 ```
 
 Every interval of every ranked day is scored, not only days with an overload. A limit beyond a
@@ -281,16 +313,28 @@ pair = board.paired("load", "naive-two-day", "peak-magnitude")   # against the b
 print(pair["difference"], pair["difference_low"], pair["difference_high"], pair["audit"])
 ```
 
-A negative difference favours the candidate. A bound is `None` when too few resamples are valid;
-`pair["valid_draws"]` counts them. See
+A negative difference favours the candidate. A bound is `None` with fewer than three paired days
+(`pair["interval_days"]`). See
 [shared dates](@/docs/comparison.md#compare-one-feeder-on-shared-dates).
+
+### Does choosing a model per series pay off?
+
+`board.selection(start, metric)` picks each series' best model on the days before `start` and judges
+the pick on the days after:
+
+```python
+choice = board.selection(date(2026, 4, 20), "wis")
+print(choice)                                    # expected and realised ratios
+choice.per_series["realised"], choice.rows[0]["model"]
+```
+
+See [how to read the result](@/docs/comparison.md#selection).
 
 ### Uncertainty and significance
 
-`board.relative_intervals("wis", block_days=7)` gives block-bootstrap intervals of each ratio on a
-complete consecutive panel. `pc.diebold_mariano(differences, horizon=1)` and
-`pc.giacomini_white(differences)` test two models' daily loss differences. See
-[comparison](@/docs/comparison.md).
+Every interval [allows for dependence between days](@/docs/comparison.md#when-nearby-days-move-together).
+`pc.diebold_mariano(differences)` and `pc.giacomini_white(differences)` test the daily loss
+differences of two models.
 
 ### Degraded inputs
 
@@ -298,8 +342,7 @@ complete consecutive panel. `pc.diebold_mariano(differences, horizon=1)` and
 
 ```python
 stress = pc.Stress("late:24h", "metered@11:30")  # or "missing:10%", "no-covariates"
-stress.run("load", history, start=start, step_minutes=15,
-           first=date(2026, 8, 1), last=date(2026, 10, 30))
+stress.run("load", history, start=start, step_minutes=15, first=first, last=last)
 print(stress.report("wis"))                      # per model: change (95 %), calibration, width
 stress.degraded.rank("wis")
 ```
@@ -307,12 +350,12 @@ stress.degraded.rank("wis")
 ## Diagnostics
 
 ```python
-r = pc.reliability(forecast, observed, levels)   # score = MCB − DSC + UNC, per level and mean
+r = pc.reliability(q, observed)                  # score = MCB − DSC + UNC, per level and mean
 r.levels[0]["forecast"], r.levels[0]["recalibrated"]   # the reliability diagram
-a, b = pc.murphy(f_a, observed, 0.9), pc.murphy(f_b, observed, 0.9)
+a, b = pc.murphy(q, observed, 0.9), pc.murphy(q + 10, observed, 0.9)
 a.dominates(b), a.first_violation(b)             # no worse at any threshold; first loss or None
-fixed = pc.recalibrate(forecast, past_forecasts, past_observed, levels)   # conformal repair
-fixed = pc.track(today, past_days, past_outcomes, levels)                 # repair that follows drift
+fixed = pc.recalibrate(q, np.tile(past, (60, 1)), outcomes.ravel())   # conformal repair
+fixed = pc.track(q, [past] * 60, list(outcomes))  # repair that follows drift
 ```
 
 See [diagnostics](@/docs/diagnostics.md).
@@ -322,14 +365,14 @@ See [diagnostics](@/docs/diagnostics.md).
 `pc.read_archives` reads statsforecast, neuralforecast and mlforecast cross-validation output as it
 is:
 
-```python
+```py
 cv = sf.cross_validation(df=train, h=96, n_windows=30, level=[80])   # unique_id, ds, cutoff, y, …
 batch = pc.read_archives(cv, tz="Europe/Berlin", step_minutes=15, columns=pc.Columns.nixtla())
 ```
 
 `{model}-lo-80` and `{model}-hi-80` become levels 0.1 and 0.9. The bare `{model}` column, usually
-a mean, is the median only with `pc.Columns.nixtla(median=True)`. `cutoff` is the issue time; `ds`
-and `cutoff` need a time zone. A hubverse model-output table reads with
+a mean, is the median only with `pc.Columns.nixtla(median=True)`; name models without intervals, as in
+`median=["TimeGPT"]`. `cutoff` is the issue time; it and `ds` need a time zone. A hubverse model-output table reads with
 `pc.Columns.hubverse(series="location", slot="target_end_date", issued_at="reference_date")`; rows
 other than `output_type == "quantile"` are refused.
 
@@ -341,10 +384,11 @@ board.scores(backend="polars")       # or "pandas", "pyarrow": a frame, null whe
 ranking.table(backend="pandas")      # one row per model, with gate and reference
 ```
 
-A failed day carries its reason and no scores. Without `backend` the columns are NumPy arrays and
-no frame library is imported.
+The table also holds every path score (`path_…`) and event score (`event_…`). A failed day carries
+its reason and no scores. Without `backend` the columns are NumPy arrays.
 
 ## Errors
 
-Every refusal is a `ValueError` naming what is wrong, where (row, level, day) and the value, for
-example `row 17: the quantile at level 0.6 (41) is below the one at level 0.5 (42); …`.
+Every refused input is a `ValueError` naming what is wrong, where (row, level, day) and the value, for
+example `row 17: the quantile at level 0.6 (41) is below the one at level 0.5 (42); …`. An argument of
+the wrong type, such as text for a step, is a `TypeError`. A model that uses its own board during a run gets a `RuntimeError`.

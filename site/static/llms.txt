@@ -1,6 +1,6 @@
 # probcast
 
-> probcast is a Rust library and Python package (MIT OR Apache-2.0) that evaluates probabilistic energy forecasts of electricity load, solar (PV) and wind generation, and prices. It scores quantile forecasts (pinball loss, weighted interval score, coverage) and sampled paths (CRPS, energy and variogram scores, threshold-weighted and event scores), backtests models against day-ahead baselines at their historical issue times, ranks them with paired bootstrap intervals and checks calibration. Install with `cargo add probcast` (Rust 1.85+) or `pip install probcast` (Python 3.11+; reads polars, pandas, pyarrow and duckdb frames).
+> probcast is a Rust library and Python package (MIT OR Apache-2.0) that evaluates probabilistic energy forecasts of electricity load, solar (PV) and wind generation, and prices. It scores quantile forecasts (pinball loss, weighted interval score, coverage) and sampled paths (CRPS, energy and variogram scores, threshold-weighted and event scores), backtests models against day-ahead baselines at their historical issue times, ranks them with confidence intervals that allow for dependence between days, tests whether choosing a model per series pays off, and checks calibration. Install with `cargo add probcast` (Rust 1.85+) or `pip install probcast` (Python 3.11+; reads polars, pandas, pyarrow and duckdb frames).
 
 ## Docs
 
@@ -13,8 +13,10 @@
 - [Baselines](https://hupe1980.github.io/probcast/docs/baselines/): issue times without look-ahead, calendar climatology, observation publications, vendor forecasts
 - [Feeder forecasts](https://hupe1980.github.io/probcast/docs/feeders/): weather baselines, walk-forward calibration, peak alarms on incomplete meter data
 - [Calibration with missing meter readings](https://hupe1980.github.io/probcast/docs/feeders/#how-do-i-calibrate-with-missing-meter-readings): minimum observed fraction and delayed weather
-- [Comparison](https://hupe1980.github.io/probcast/docs/comparison/): boards, rankings, paired intervals, model confidence sets, stress tests
+- [Comparison](https://hupe1980.github.io/probcast/docs/comparison/): boards, rankings, paired differences, model confidence sets, Diebold–Mariano and Giacomini–White tests, stress tests
 - [The gate and the reference](https://hupe1980.github.io/probcast/docs/comparison/#the-gate-and-the-reference): late forecasts refused, reference chosen on validation days, skill scores
+- [Intervals for dependent days](https://hupe1980.github.io/probcast/docs/comparison/#when-nearby-days-move-together): how confidence intervals of loss ratios are computed and how well they hold
+- [Model selection per series](https://hupe1980.github.io/probcast/docs/comparison/#selection): choose on past days, judge on later ones, compare with one model for all
 - [Events](https://hupe1980.github.io/probcast/docs/comparison/#events-peaks-limits-and-spikes): threshold-weighted pinball and CRPS, exceedance probabilities and their Brier score
 - [Money](https://hupe1980.github.io/probcast/docs/comparison/#money): cost and regret of each forecast under an imbalance tariff
 - [Coverage by hour, month and week](https://hupe1980.github.io/probcast/docs/comparison/#coverage-by-hour-month-and-week): Wilson-flagged coverage, windows meeting nominal, Christoffersen tests

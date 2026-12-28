@@ -8,6 +8,8 @@ A mapping of column name to sequence is read the same way, for code without a fr
 from __future__ import annotations
 
 import datetime as _dt
+import decimal
+import numbers as _numbers
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -38,6 +40,43 @@ def seconds(value: _dt.datetime, field: str) -> int:
     return delta.days * 86400 + delta.seconds
 
 
+def _masked(value: Any) -> bool:
+    """Whether ``value``, or an array inside its nested lists, hides an entry behind a mask."""
+    if isinstance(value, np.ma.MaskedArray):
+        return bool(np.ma.is_masked(value))
+    return isinstance(value, (list, tuple)) and any(
+        _masked(v) for v in value if isinstance(v, (list, tuple, np.ma.MaskedArray)))
+
+
+def real(value: Any, name: str) -> np.ndarray:
+    """``value`` as C-contiguous float64. Only real numbers and booleans pass, ``None`` and
+    ``pandas.NA`` become NaN; text, dates, durations, complex numbers and masked entries raise
+    ``ValueError`` naming ``name``."""
+    if _masked(value):
+        raise ValueError(f"{name} contains masked entries. Supply explicit NaN for missing observations")
+    try:
+        a = np.asarray(value)
+    except ValueError as e:
+        raise ValueError(f"{name} must be a regular array of numbers: {e}") from None
+    if a.dtype.kind == "O":
+        flat = np.empty(a.size, dtype=np.float64)
+        for i, v in enumerate(a.ravel()):
+            if v is None or type(v).__name__ == "NAType":
+                flat[i] = np.nan
+            elif isinstance(v, (_numbers.Real, np.bool_, decimal.Decimal)):
+                try:
+                    flat[i] = float(v)
+                except (OverflowError, ValueError) as e:
+                    raise ValueError(f"{name} must be numbers convertible to float64: {e}") from None
+            else:
+                raise ValueError(f"{name} must be real numbers, found {type(v).__name__} at position {i}")
+        return flat.reshape(a.shape)
+    if a.dtype.kind not in "fiub":
+        kind = {"U": "text", "S": "bytes", "T": "text", "M": "dates", "m": "durations", "c": "complex numbers"}
+        raise ValueError(f"{name} must be real numbers, not {kind.get(a.dtype.kind, a.dtype)}")
+    return np.ascontiguousarray(a, dtype=np.float64) if a.ndim else a.astype(np.float64)
+
+
 @dataclass(frozen=True)
 class Columns:
     """Which column of a forecast frame holds what. ``Columns()`` is probcast's long format: one
@@ -55,7 +94,7 @@ class Columns:
     slot: str = "slot"
     level: str | None = "level"
     value: str = "value"
-    median: bool = False
+    median: bool | tuple[str, ...] = False
     layout: str = "long"
 
     @classmethod
@@ -64,14 +103,17 @@ class Columns:
         return cls()
 
     @classmethod
-    def nixtla(cls, *, median: bool = False) -> Columns:
+    def nixtla(cls, *, median: bool | Sequence[str] = False) -> Columns:
         """A Nixtla cross-validation frame: ``unique_id``, ``ds``, ``cutoff`` and per model the
         columns ``{model}``, ``{model}-lo-{p}`` and ``{model}-hi-{p}`` (statsforecast,
         neuralforecast, mlforecast; evaluated by utilsforecast). An interval of p % gives the
         levels (1 − p/100)/2 and (1 + p/100)/2. The bare ``{model}`` column is the model's point
-        forecast, often a mean: it becomes the 0.5 level only with ``median=True``."""
+        forecast, often a mean: it becomes the 0.5 level only with ``median=True``, for the models
+        that have intervals, or ``median=["TimeGPT"]``, for the columns named."""
+        if isinstance(median, str):
+            raise ValueError(f"median={median!r}: pass True or a list of column names, such as [{median!r}]")
         return cls(series="unique_id", model=None, issued_at="cutoff", slot="ds", level=None, value="",
-                   median=median, layout="nixtla")
+                   median=median if isinstance(median, bool) else tuple(median), layout="nixtla")
 
     @classmethod
     def hubverse(cls, *, series: str, slot: str, issued_at: str, model: str = "model_id") -> Columns:
@@ -156,12 +198,7 @@ class _Frame:
         """float64; a null is NaN where ``missing`` allows it, else refused. Strings are refused."""
         column = self._get(name)
         if self.native is None:
-            if isinstance(column, np.ma.MaskedArray):
-                raise ValueError(f"{name}: a masked array hides values; write NaN for a missing one")
-            try:
-                values = np.asarray(column, dtype=np.float64)
-            except (TypeError, ValueError) as error:
-                raise ValueError(f"{name}: expected numbers") from error
+            values = real(column, name)
             if values.ndim != 1:
                 raise ValueError(f"{name}: expected one value per row")
         else:
@@ -303,14 +340,22 @@ def _nixtla(table: _Frame, columns: Columns) -> dict[str, Any]:
                 raise ValueError(f"{name}: an interval of {p} % is not between 0 and 100")
             tau = (1 - p / 100) / 2 if match.group(2) == "lo" else (1 + p / 100) / 2
             models.setdefault(match.group(1), []).append((tau, name))
-    if columns.median:
-        # The point column is the 0.5 level only when the caller says it is a median.
-        for name in table.names:
-            if name not in fixed and not interval.match(name):
-                models.setdefault(name, []).append((0.5, name))
+    # The point column is the 0.5 level only when the caller says it is a median. Nothing marks an
+    # extra column of the frame, so only a model with intervals or a named column is read.
+    if columns.median is True:
+        if not models:
+            raise ValueError("no interval columns say which columns are models: name them, "
+                             "such as Columns.nixtla(median=['AutoARIMA'])")
+        medians = [name for name in models if table.has(name)]
+    else:
+        medians = list(columns.median or ())
+    for name in medians:
+        if name in fixed or interval.match(name):
+            raise ValueError(f"{name}: not a point forecast column")
+        models.setdefault(name, []).append((0.5, name))
     if not models:
         raise ValueError("no model columns: expected {model}-lo-{p} and {model}-hi-{p}"
-                         + ("" if columns.median else ", or a point column with Columns.nixtla(median=True)"))
+                         ", or point columns named by Columns.nixtla(median=[...])")
     model_names = np.array(sorted(models))
     n = table.rows
     parts = {k: [] for k in ("series", "model", "issued", "slot", "level", "value", "row")}
@@ -328,11 +373,11 @@ def _nixtla(table: _Frame, columns: Columns) -> dict[str, Any]:
     return cells
 
 
-def archive_groups(cells: dict[str, Any], levels: Sequence[float] | None,
+def archive_groups(cells: dict[str, Any], levels: Sequence[int] | None,
                    slots: Any) -> tuple[list[float], list[tuple[int, int, str, int, int, np.ndarray]]]:
     """Group the cells into complete forecasts: (series, model, day, issue, receipt, forecast).
 
-    ``slots(times)`` maps sorted unique slot instants to (day, slot, count). Cells are matched by
+    ``levels`` holds checked basis points, or None for those in the cells. ``slots(times)`` maps sorted unique slot instants to (day, slot, count). Cells are matched by
     key after one sort; a duplicate key, a missing cell and a crossed pair are refused naming the
     original row."""
     if not cells["ordered"]:
@@ -344,9 +389,7 @@ def archive_groups(cells: dict[str, Any], levels: Sequence[float] | None,
     if len(late):
         raise ValueError(f"row {row[late[0]]}: received_at precedes issued_at")
     bp, present = _levels(cells["level"], row)
-    expected = present if levels is None else np.rint(np.asarray(list(levels), dtype=float) * 10_000).astype(np.int64)
-    if levels is not None:
-        _levels(np.asarray(list(levels), dtype=float))
+    expected = present if levels is None else np.asarray(levels, dtype=np.int64)
     position = np.searchsorted(expected, bp)
     position = np.minimum(position, len(expected) - 1)
     unexpected = np.flatnonzero(expected[position] != bp)
@@ -419,27 +462,34 @@ def table(columns: dict[str, list], backend: Any) -> Any:
 
 
 _SCORES = ("cases", "missing", "mae", "rmse", "bias", "wis", "mean_pinball", "cost", "outside")
-_PATHS = ("crps", "maximum", "crossing")
+_PATHS = ("crps", "maximum", "crossing", "total", "ramp", "minimum", "tw_crps", "brier")
+_EVENTS = ("event_tw_pinball", "event_brier", "events")
 
 
 def score_table(entries: list, failures: list, refusals: list, backend: Any) -> Any:
     """One row per scored or failed (series, model, day): every daily score, the case counts and
-    the failure or refusal reason; null where a score was not computed."""
-    refused = {(r["series"], r["model"], r["day"]): r["reason"] for r in refusals}
+    the failure or refusal reasons; null where a score was not computed."""
+    refused: dict[tuple, list[str]] = {}
+    for r in refusals:
+        refused.setdefault((r["series"], r["model"], r["day"]), []).append(r["reason"])
     rows = []
     for series, model, day, scores in entries:
         day = _dt.date.fromisoformat(day)
-        row = {"series": series, "model": model, "day": day}
-        row.update({name: getattr(scores, name) for name in _SCORES})
-        paths = scores.paths or {}
-        row.update({f"path_{k}": paths.get(k) for k in _PATHS})
-        row["reason"] = refused.get((series, model, day))
-        rows.append(row)
-    for failure in failures:
-        rows.append({"series": failure["series"], "model": failure["model"], "day": failure["day"],
-                     **dict.fromkeys(_SCORES), **{f"path_{k}": None for k in _PATHS}, "reason": failure["reason"]})
+        paths, events = scores.paths or {}, scores.events or {}
+        weighted = events.get("tw_pinball")
+        rows.append({
+            "series": series, "model": model, "day": day,
+            **{name: getattr(scores, name) for name in _SCORES},
+            **{f"path_{k}": paths.get(k) for k in _PATHS},
+            "event_tw_pinball": sum(weighted) / len(weighted) if weighted else None,
+            "event_brier": events.get("brier"), "events": events.get("events"),
+            "reason": "; ".join(refused.get((series, model, day), ())) or None,
+        })
+    empty = dict.fromkeys((*_SCORES, *(f"path_{k}" for k in _PATHS), *_EVENTS))
+    rows.extend({"series": f["series"], "model": f["model"], "day": f["day"], **empty, "reason": f["reason"]}
+                for f in failures)
     rows.sort(key=lambda r: (r["series"], r["model"], r["day"]))
-    names = ["series", "model", "day", *_SCORES, *(f"path_{k}" for k in _PATHS), "reason"]
+    names = ["series", "model", "day", *empty, "reason"]
     return table({name: [r[name] for r in rows] for name in names}, backend)
 
 
@@ -451,7 +501,7 @@ def ranking_table(rows: list, gate: str, reference: str, backend: Any) -> Any:
         flat = {"model": row["model"], "gate": gate, "reference": reference}
         flat.update({k: v for k, v in row.items() if k != "model" and (v is None or isinstance(v, (int, float, str)))})
         for interval in row.get("coverage") or []:
-            flat[f"coverage_{round(100 * interval['nominal'])}"] = interval["coverage"]
+            flat[f"coverage_{100 * interval['nominal']:.10g}"] = interval["coverage"]
         out.append(flat)
     names = list(dict.fromkeys(k for r in out for k in r))
     return table({name: [r.get(name) for r in out] for name in names}, backend)

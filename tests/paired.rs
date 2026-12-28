@@ -27,7 +27,7 @@ fn staggered_and_perfect() {
     assert_eq!((p.audit.paired_days, p.audit.paired_slots, p.audit.reference_unavailable), (2, 196, 1));
     let delta = p.difference.unwrap();
     assert_eq!(delta.value, 2.);
-    assert!(delta.valid_draws > 0 && delta.valid_draws < 200 && delta.low.is_none() && delta.high.is_none());
+    assert!(delta.days == 2 && delta.low.is_none() && delta.high.is_none());
     assert_eq!((p.coverage[0].hits, p.coverage[0].cases), (96, 196));
     assert_eq!(p.reference_coverage[0].hits, 196);
     add(&mut b, "other", "mine", 27, 100., 96);
@@ -45,7 +45,7 @@ fn pooled_rmse_and_partial_days() {
     let p = b.paired("a", "mine", Metric::Rmse).unwrap();
     let delta = p.difference.unwrap();
     assert!((delta.value - (3_f64.sqrt() - 4.)).abs() < 1e-12);
-    assert_eq!((delta.low, delta.high), (Some(-3.), Some(-1.)));
+    assert_eq!((delta.low, delta.high), (None, None)); // two days
     assert_eq!(p.coverage[0].cases, 128);
     let peaks = b.paired("a", "mine", Metric::PeakMagnitude).unwrap();
     assert_eq!((peaks.audit.incomplete_truth, peaks.coverage[0].cases), (1, 96));
@@ -76,7 +76,7 @@ fn one_day_is_only_a_point() {
     let r = b.rank(Metric::Mae).unwrap();
     let e = r.row("mine").unwrap().relative.unwrap();
     assert_eq!((e.value, e.low, e.high), (0.5, None, None));
-    assert!(r.to_string().contains("one paired day"));
+    assert!(r.to_string().contains("1 paired day"));
 }
 
 #[test]

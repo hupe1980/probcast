@@ -336,7 +336,7 @@ impl<'a> Series<'a> {
     }
 
     /// For each interval of `day`, the value at the same local time `days` days earlier
-    /// ([`Day::same_local_time`]); NaN where it is not observed.
+    /// ([`Day::same_local_time`]); NaN where it is not observed. A lag never looks forward.
     ///
     /// ```
     /// use probcast::{Day, Series, jiff::civil::date};
@@ -349,7 +349,8 @@ impl<'a> Series<'a> {
     /// # Ok::<(), probcast::Error>(())
     /// ```
     #[must_use]
-    pub fn lagged(&self, day: &Day, days: i32) -> Vec<f64> {
+    pub fn lagged(&self, day: &Day, days: u16) -> Vec<f64> {
+        let days = i32::from(days);
         // Two 24-hour days keep one distance throughout; only clock changes need a lookup each.
         let hours_24 = |d: &Day| d.end.duration_since(d.start) == SignedDuration::from_hours(24);
         let past = day.same_local_time(day.start, days).ok().and_then(|t| {

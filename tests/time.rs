@@ -85,9 +85,11 @@ fn lagged_is_the_lookup_at_the_same_local_time_on_every_day_of_a_year() {
         let values: Vec<f64> = (0..n).map(f64::from).collect();
         let history = Series::new(days[0].start(), 30, &values).unwrap();
         for day in &days[8..] {
-            for lag in [0, 1, 7, 8] {
-                let by_hand: Vec<f64> =
-                    day.starts().map(|t| history.at(day.same_local_time(t, lag).unwrap()).unwrap()).collect();
+            for lag in [0_u16, 1, 7, 8] {
+                let by_hand: Vec<f64> = day
+                    .starts()
+                    .map(|t| history.at(day.same_local_time(t, lag.into()).unwrap()).unwrap())
+                    .collect();
                 assert_eq!(history.lagged(day, lag), by_hand, "{day} − {lag}");
             }
         }

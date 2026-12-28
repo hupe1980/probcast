@@ -12,7 +12,7 @@ use crate::stats::quantile_sorted;
 use crate::{Day, Error, Levels, Quantiles, Result, Series, Task};
 
 /// Days of history a baseline calibrates on.
-pub const WINDOW_DAYS: i32 = 28;
+pub const WINDOW_DAYS: u16 = 28;
 /// Below this many errors in a local hour, the hour borrows every hour's errors.
 const MIN_PER_HOUR: usize = 5;
 /// Fewest errors a conformal baseline needs.
@@ -210,7 +210,7 @@ impl Baseline {
 #[derive(Debug, Clone)]
 pub struct CalendarClimatology<F> {
     kind: F,
-    window_days: i32,
+    window_days: u16,
     min_samples: usize,
 }
 
@@ -228,11 +228,8 @@ impl<F: Fn(Date) -> u8> CalendarClimatology<F> {
     ///
     /// # Errors
     /// Returns [`Error::CalendarWindow`] unless `1 <= min_samples <= window_days <= 366`.
-    pub fn with_window(mut self, window_days: i32, min_samples: usize) -> Result<Self> {
-        if !(1..=366).contains(&window_days)
-            || min_samples == 0
-            || min_samples > usize::try_from(window_days).unwrap_or_default()
-        {
+    pub fn with_window(mut self, window_days: u16, min_samples: usize) -> Result<Self> {
+        if !(1..=366).contains(&window_days) || min_samples == 0 || min_samples > usize::from(window_days) {
             return Err(Error::CalendarWindow { window_days, min_samples });
         }
         self.window_days = window_days;
@@ -249,8 +246,9 @@ impl<F: Fn(Date) -> u8> Forecaster for CalendarClimatology<F> {
         let target = task.day.date();
         let kind = (self.kind)(target);
         let Self { window_days, min_samples, .. } = *self;
-        let lags = (1..=window_days)
-            .filter(|&n| target.checked_sub(jiff::Span::new().days(n)).is_ok_and(|d| (self.kind)(d) == kind));
+        let lags = (1..=window_days).filter(|&n| {
+            target.checked_sub(jiff::Span::new().days(i64::from(n))).is_ok_and(|d| (self.kind)(d) == kind)
+        });
         let seen = recent(&task.history, task.day, lags);
         empirical(&seen, task.levels, min_samples, |slot, count| {
             Error::no_forecast(
@@ -281,7 +279,7 @@ fn empirical(
 
 /// For each interval of `day`, the values at its local time on the selected prior days,
 /// ascending.
-fn recent(history: &Series<'_>, day: &Day, lags: impl Iterator<Item = i32>) -> Vec<Vec<f64>> {
+fn recent(history: &Series<'_>, day: &Day, lags: impl Iterator<Item = u16>) -> Vec<Vec<f64>> {
     // Reserve once per slot for fixed lags. A filtered calendar can match very few dates.
     let capacity = lags.size_hint().0;
     let mut seen: Vec<_> = (0..day.len()).map(|_| Vec::with_capacity(capacity)).collect();
@@ -505,9 +503,17 @@ impl Forecaster for Ensemble<'_> {
     }
 
     fn forecast(&self, task: &Task<'_>) -> Result<Quantiles> {
-        let forecasts: Vec<Quantiles> = self.members.iter().filter_map(|m| m.forecast(task).ok()).collect();
+        let mut forecasts = Vec::with_capacity(self.members.len());
+        let mut reason = "fewer than two members have a forecast".to_owned();
+        for member in &self.members {
+            match member.forecast(task) {
+                Ok(q) => forecasts.push(q),
+                Err(Error::Interrupted) => return Err(Error::Interrupted),
+                Err(e) => reason.extend(["; ", &e.to_string()]),
+            }
+        }
         if forecasts.len() < 2 {
-            return Err(Error::no_forecast(self.name(), task.day, "fewer than two members have a forecast"));
+            return Err(Error::no_forecast(self.name(), task.day, reason));
         }
         median_ensemble(&forecasts.iter().collect::<Vec<_>>())
     }

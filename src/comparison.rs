@@ -1,8 +1,8 @@
 //! Shared case accounting and paired uncertainty for rankings and stress reports.
 use crate::{
-    Board, Coverage, Error, Estimate, Metric, RESAMPLES, Result, Scores,
-    board::{SEED, coverage, percentiles},
-    stats::SplitMix64,
+    Board, Coverage, Error, Estimate, Metric, Result, Scores,
+    board::coverage,
+    inference::{FEWEST_DAYS, LongRun},
 };
 use jiff::civil::Date;
 use std::collections::BTreeSet;
@@ -30,34 +30,11 @@ pub struct Audit {
     pub reason: Option<&'static str>,
 }
 
-/// One paired loss ratio with its supporting counts.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComparisonRow {
-    /// Candidate model.
-    pub model: String,
-    /// Point ratio and percentile bounds where defined.
-    pub estimate: Option<Estimate>,
-    /// Breakdown by series.
-    pub audit: Vec<Audit>,
-}
-
-/// Paired delivery-date resampling, with a fixed seed shared across the panel.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Comparison {
-    /// Loss being compared.
-    pub metric: Metric,
-    /// Independent dates or circular blocks.
-    pub method: &'static str,
-    /// Length in local delivery days.
-    pub block_days: usize,
-    /// Distinct delivery dates.
-    pub days: usize,
-    /// Random generator seed.
-    pub seed: u64,
-    /// Requested draws.
-    pub resamples: usize,
-    /// Rows in model order.
-    pub rows: Vec<ComparisonRow>,
+/// One model's loss ratio against its reference, with the supporting counts.
+pub(crate) struct PanelRow {
+    pub(crate) model: String,
+    pub(crate) estimate: Option<Estimate>,
+    pub(crate) audit: Vec<Audit>,
 }
 
 /// Losses and central interval coverage on the same dates of one series.
@@ -127,9 +104,9 @@ impl Board {
     /// refitting models or computing ratings. A perfect reference still permits
     /// a difference. Missing overlap leaves the means and difference absent.
     ///
-    /// Both models share each draw of this series’ dates (Bellier et al. 2023,
-    /// §3d and appendix, adapted to independent days per Genov et al. 2026, §3.7).
-    /// The 95% interval requires two paired dates and all draws to be valid.
+    /// The 95 % interval of the difference allows for dependence between days (Coroneo & Iacone 2020,
+    /// eqs. 8–9; see [`Estimate`]). It needs three paired dates, and for RMSE a nonzero loss on
+    /// both sides.
     ///
     /// ```
     /// use probcast::{Board, Cutoff, Day, Levels, Metric, Quantiles, jiff::civil::date};
@@ -165,7 +142,7 @@ impl Board {
             Panel { candidate: self, reference: None, metric, dates: truth.days.keys().copied().collect() };
         let mut candidate = Vec::new();
         let mut reference = Vec::new();
-        let pair = panel.pair(series, model, false, |a, b| {
+        let pair = panel.pair(series, model, |a, b| {
             candidate.push(a);
             reference.push(b);
         })?;
@@ -183,31 +160,23 @@ impl Board {
         if pair.totals.is_empty() {
             return Ok(result);
         }
-        let means = |w: &[u32]| -> Result<Option<(f64, f64, f64)>> {
-            let (mut x, mut y, mut n) = (LossSum::default(), LossSum::default(), 0);
-            for (&(i, a, b), scores) in pair.totals.iter().zip(&candidate) {
-                x.add(a * f64::from(w[i]));
-                y.add(b * f64::from(w[i]));
-                n += w[i] as usize * if metric.is_daily() { 1 } else { scores.cases };
-            }
-            if n == 0 {
-                return Ok(None);
-            }
-            paired_means(metric, &x, &y, n).map(Some)
-        };
-        let mut w = vec![1; panel.dates.len()];
-        let Some((a, b, delta)) = means(&w)? else { return Err(invalid("empty paired sample")) };
-        let mut rng = SplitMix64(SEED);
-        let mut draws = Vec::with_capacity(RESAMPLES);
-        for _ in 0..RESAMPLES {
-            weights(&mut w, 1, || rng.below(panel.dates.len()));
-            if let Some((_, _, d)) = means(&w)? {
-                draws.push(d);
-            }
+        let cases: Vec<usize> =
+            candidate.iter().map(|s| if metric.is_daily() { 1 } else { s.cases }).collect();
+        let (mut x, mut y) = (LossSum::default(), LossSum::default());
+        for &(_, a, b) in &pair.totals {
+            x.add(a);
+            y.add(b);
         }
+        let n = cases.iter().sum::<usize>();
+        let (a, b, delta) = paired_means(metric, &x, &y, n)?;
         result.mean = Some(a);
         result.reference_mean = Some(b);
-        result.difference = Some(estimate(delta, draws, result.audit.paired_days >= 2));
+        let influences = difference_influences(metric, &pair.totals, &cases, n, (a, b, delta));
+        result.difference = Some(Estimate::around(
+            delta,
+            influences.as_deref().unwrap_or_default(),
+            result.audit.paired_days,
+        ));
         Ok(result)
     }
 
@@ -254,7 +223,6 @@ impl<'a> Panel<'a> {
         &self,
         series: &str,
         model: &str,
-        strict: bool,
         mut matched: impl FnMut(&'a Scores, &'a Scores),
     ) -> Result<Pair> {
         let reference = self.reference.unwrap_or(self.candidate);
@@ -311,13 +279,6 @@ impl<'a> Panel<'a> {
                 (_, None) => audit.reference_unavailable += 1,
             }
         }
-        if strict && totals.len() != self.dates.len() {
-            return Err(Error::Comparison {
-                reason: format!(
-                    "{series:?} {model:?}: block intervals require a complete panel with an available metric"
-                ),
-            });
-        }
         audit.reason = if !reference.models.contains(reference_model) {
             Some("reference absent")
         } else if unsupported {
@@ -339,129 +300,188 @@ impl<'a> Panel<'a> {
         Ok(Pair { totals, audit })
     }
 
-    pub(crate) fn estimates(&self, block: Option<usize>) -> Result<Comparison> {
-        let n = self.dates.len();
-        let len = block.unwrap_or(1);
-        if block.is_some() {
-            if len == 0 || len > n / 2 || self.candidate.models.is_empty() {
-                return Err(invalid(
-                    "block_days must be positive with at least two full blocks and one model",
-                ));
-            }
-            if self.dates.windows(2).any(|p| p[0].tomorrow().ok() != Some(p[1])) {
-                return Err(invalid("block intervals require consecutive delivery dates"));
-            }
-        }
-        let mut samples = Vec::new();
-        let ones = vec![1; n];
-        for model in &self.candidate.models {
-            let pairs = self
-                .candidate
-                .truth
-                .keys()
-                .map(|s| self.pair(s, model, block.is_some(), |_, _| {}))
-                .collect::<Result<Vec<_>>>()?;
-            let point = if pairs.is_empty() || pairs.iter().any(|p| p.audit.reason.is_some()) {
-                None
-            } else {
-                relative(&pairs, self.metric, &ones)?
-            };
-            samples.push((model, pairs, point, Vec::with_capacity(RESAMPLES)));
-        }
-        let mut rng = SplitMix64(SEED);
-        let mut w = ones;
-        for _ in 0..RESAMPLES {
-            weights(&mut w, len, || rng.below(n));
-            for (_, pairs, point, draws) in &mut samples {
-                if point.is_some() {
-                    if let Some(value) = relative(pairs, self.metric, &w)? {
-                        draws.push(value);
-                    }
+    pub(crate) fn days(&self) -> usize {
+        self.dates.len()
+    }
+
+    /// Each model's ratio against its reference, in model order.
+    pub(crate) fn estimates(&self) -> Result<Vec<PanelRow>> {
+        self.candidate
+            .models
+            .iter()
+            .map(|model| {
+                let pairs = self
+                    .candidate
+                    .truth
+                    .keys()
+                    .map(|s| self.pair(s, model, |_, _| {}))
+                    .collect::<Result<Vec<_>>>()?;
+                let estimate = if pairs.is_empty() || pairs.iter().any(|p| p.audit.reason.is_some()) {
+                    None
+                } else {
+                    Some(relative(&pairs.iter().collect::<Vec<_>>(), self.metric, self.dates.len())?)
+                };
+                Ok(PanelRow {
+                    model: model.clone(),
+                    estimate,
+                    audit: pairs.into_iter().map(|p| p.audit).collect(),
+                })
+            })
+            .collect()
+    }
+}
+
+/// One model's losses in one series beside the reference's, before and from a date on. The reference
+/// serves the days the model has no loss for, as somebody must in operation.
+pub(crate) struct Served {
+    before: Pair,
+    after: Pair,
+    /// Dates from the split on that the reference serves.
+    pub(crate) substituted: usize,
+}
+
+impl Served {
+    /// Dates with a reference loss before and from the split on.
+    pub(crate) const fn days(&self) -> (usize, usize) {
+        (self.before.audit.paired_days, self.after.audit.paired_days)
+    }
+
+    /// Why a period has no ratio.
+    pub(crate) fn reason(&self) -> Option<(&'static str, &'static str)> {
+        [("before", &self.before), ("from", &self.after)]
+            .into_iter()
+            .find_map(|(period, pair)| pair.audit.reason.map(|reason| (period, reason)))
+    }
+}
+
+/// Every model's [`Served`] losses in `series`, in model order.
+pub(crate) fn served(panel: &Panel<'_>, series: &str, from: Date) -> Result<Vec<Served>> {
+    let board = panel.candidate;
+    let own = panel.pair(series, board.reference_name(), |_, _| {})?;
+    board
+        .models
+        .iter()
+        .map(|model| {
+            let paired = panel.pair(series, model, |_, _| {})?;
+            let mut losses = paired.totals.into_iter().peekable();
+            let (mut before, mut after) = (Vec::new(), Vec::new());
+            let mut substituted = 0;
+            for &(i, _, reference) in &own.totals {
+                let loss = losses.next_if(|t| t.0 == i).map(|t| t.1);
+                if panel.dates[i] < from {
+                    before.push((i, loss.unwrap_or(reference), reference));
+                } else {
+                    substituted += usize::from(loss.is_none());
+                    after.push((i, loss.unwrap_or(reference), reference));
                 }
             }
-        }
-        let rows = samples
-            .into_iter()
-            .map(|(model, pairs, point, draws)| ComparisonRow {
-                model: model.clone(),
-                estimate: point
-                    .map(|value| estimate(value, draws, pairs.iter().all(|p| p.audit.paired_days >= 2))),
-                audit: pairs.into_iter().map(|p| p.audit).collect(),
-            })
-            .collect();
-        Ok(Comparison {
-            metric: self.metric,
-            method: if len == 1 { "iid days" } else { "circular blocks" },
-            block_days: len,
-            days: n,
-            seed: SEED,
-            resamples: RESAMPLES,
-            rows,
+            let period = |totals: Vec<(usize, f64, f64)>| {
+                let reason = if totals.is_empty() {
+                    Some(own.audit.reason.unwrap_or("no reference scores on eligible days"))
+                } else {
+                    totals.iter().all(|t| t.2 == 0.).then_some("zero reference loss")
+                };
+                let audit = Audit { paired_days: totals.len(), reason, ..Audit::default() };
+                Pair { totals, audit }
+            };
+            Ok(Served { before: period(before), after: period(after), substituted })
         })
-    }
+        .collect()
 }
 
-/// Circular block resampling (Politis & Romano 1992, §2). Independent starts,
-/// common across models and series. Truncate only the final block.
-fn weights(w: &mut [u32], len: usize, mut start: impl FnMut() -> usize) {
-    w.fill(0);
-    if len == 1 {
-        for _ in 0..w.len() {
-            w[start()] += 1;
-        }
-        return;
-    }
-    for offset in (0..w.len()).step_by(len) {
-        let first = start();
-        for j in 0..len.min(w.len() - offset) {
-            w[(first + j) % w.len()] += 1;
-        }
-    }
+/// The combined ratio of one [`Served`] per series before the split, and from the split on.
+pub(crate) fn served_ratios(panel: &Panel<'_>, picks: &[&Served]) -> Result<(Estimate, Estimate)> {
+    let (metric, dates) = (panel.metric, panel.days());
+    let before: Vec<&Pair> = picks.iter().map(|s| &s.before).collect();
+    let after: Vec<&Pair> = picks.iter().map(|s| &s.after).collect();
+    Ok((relative(&before, metric, dates)?, relative(&after, metric, dates)?))
 }
 
-pub(crate) fn estimate(value: f64, samples: Vec<f64>, enough_days: bool) -> Estimate {
-    let valid_draws = samples.len();
-    let bounds = (enough_days && valid_draws == RESAMPLES).then(|| percentiles(samples));
-    Estimate { value, valid_draws, low: bounds.map(|b| b.0), high: bounds.map(|b| b.1) }
+/// The effect of each paired date on a difference of pooled means (the delta method, van der Vaart
+/// 1998, Theorem 3.1): `T (a_t − b_t − δ n_t) / N` over `T` dates and `N` cases. A root's effect is that
+/// of its mean square over twice the root, so RMSE has none when either root is 0.
+#[expect(clippy::cast_precision_loss, reason = "bounded panel counts")]
+fn difference_influences(
+    metric: Metric,
+    totals: &[(usize, f64, f64)],
+    cases: &[usize],
+    n: usize,
+    (mean, reference, delta): (f64, f64, f64),
+) -> Option<Vec<f64>> {
+    let scale = totals.len() as f64 / n as f64;
+    if metric == Metric::Rmse && (mean == 0. || reference == 0.) {
+        return None;
+    }
+    let pairs = totals.iter().zip(cases);
+    Some(
+        pairs
+            .map(|(&(_, a, b), &k)| {
+                let k = k as f64;
+                if metric == Metric::Rmse {
+                    scale * 0.5 * ((a / mean - mean * k) - (b / reference - reference * k))
+                } else {
+                    scale * ((a - b) - delta * k)
+                }
+            })
+            .collect(),
+    )
 }
 
-/// Paired ratio of sums (Lago et al. 2021, §5), geometric mean across series.
-fn relative(pairs: &[Pair], metric: Metric, w: &[u32]) -> Result<Option<f64>> {
+/// Paired ratio of sums (Lago et al. 2021, §5), geometric mean across series. Its interval is
+/// symmetric on the log scale: by the delta method a date moves the log ratio of `S` series by
+/// `Σ_s (a_t / A − b_t / B) / S`, halved for RMSE.
+#[expect(clippy::cast_precision_loss, reason = "bounded number of series and dates")]
+fn relative(pairs: &[&Pair], metric: Metric, dates: usize) -> Result<Estimate> {
+    let range = || Error::Arithmetic { metric: metric.name(), stage: "paired ratio", row: None };
+    let count = pairs.len() as f64;
     let mut logs = 0.;
     let mut zero = false;
-    let range = || Error::Arithmetic { metric: metric.name(), stage: "paired ratio", row: None };
+    let mut single = 0.;
+    let mut effects: Vec<Option<f64>> = vec![None; dates];
     for p in pairs {
-        let (mut num, mut den) = (0., 0.);
-        for &(i, a, b) in &p.totals {
-            num += a * f64::from(w[i]);
-            den += b * f64::from(w[i]);
-        }
+        let (num, den) = p.totals.iter().fold((0., 0.), |(x, y), &(_, a, b)| (x + a, y + b));
         if !den.is_finite() || !num.is_finite() {
             return Err(range());
         }
-        if den == 0. {
-            return Ok(None);
-        }
-        let r = metric.ratio(num / den);
+        let raw = num / den;
+        let r = metric.ratio(raw);
         if !r.is_finite() || (r == 0. && num > 0.) {
             return Err(range());
         }
-        if pairs.len() == 1 {
-            return Ok(Some(r));
-        }
+        single = r;
         if r == 0. {
             zero = true;
-        } else {
-            logs += r.ln();
+            continue;
+        }
+        logs += r.ln();
+        let share = if metric == Metric::Rmse { 0.5 } else { 1. } / count;
+        for &(i, a, b) in &p.totals {
+            *effects[i].get_or_insert(0.) += share * ((a - raw * b) / num);
         }
     }
-    #[expect(clippy::cast_precision_loss, reason = "bounded number of series")]
-    let count = pairs.len() as f64;
-    let value = if zero { 0. } else { (logs / count).exp() };
+    let value = if pairs.len() == 1 {
+        single
+    } else if zero {
+        0.
+    } else {
+        (logs / count).exp()
+    };
     if !value.is_finite() || (!zero && value == 0.) {
         return Err(range());
     }
-    Ok(Some(value))
+    let days = pairs.iter().map(|p| p.audit.paired_days).min().unwrap_or(0);
+    let mut effects: Vec<f64> = effects.into_iter().flatten().collect();
+    let dates = effects.len() as f64;
+    for e in &mut effects {
+        *e *= dates;
+    }
+    // One or two days of a series fit their own ratio almost exactly and would look certain.
+    let half = LongRun::of(&effects).filter(|_| days >= FEWEST_DAYS && !zero).map(|r| r.half_width());
+    let bounds = half.map(|h| (value * (-h).exp(), value * h.exp()));
+    if bounds.is_some_and(|(_, high)| !high.is_finite()) {
+        return Err(range());
+    }
+    Ok(Estimate { value, low: bounds.map(|b| b.0), high: bounds.map(|b| b.1), days })
 }
 
 #[cfg(test)]
@@ -484,25 +504,34 @@ mod tests {
         assert!(error.to_string().contains("100000 dates"));
     }
 
+    /// Daily losses correlated by `rho` with a known mean ratio: how often the interval holds it.
     #[test]
-    fn exhaustive_circular_pairs() {
-        let x = [1., 2., 4., 8.];
-        let pair = Pair {
-            totals: x.into_iter().enumerate().map(|(i, a)| (i, a, 2.)).collect(),
-            audit: Audit::default(),
-        };
-        for a in 0..4 {
-            for b in 0..4 {
-                let mut w = [0; 4];
-                let mut starts = [a, b].into_iter();
-                weights(&mut w, 2, || starts.next().unwrap());
-                let expected = (x[a] + x[(a + 1) % 4] + x[b] + x[(b + 1) % 4]) / 8.;
-                assert_eq!(relative(std::slice::from_ref(&pair), Metric::Mae, &w).unwrap(), Some(expected));
+    fn ratio_intervals_cover_under_dependence() {
+        let mut rng = crate::stats::SplitMix64(7);
+        let (n, trials) = (180, 2000);
+        for rho in [0.0_f64, 0.3, 0.6] {
+            let mut held = 0;
+            for _ in 0..trials {
+                let mut z = vec![0.; 2 * (n + 20)];
+                rng.normals(&mut z);
+                let mut state = 0.;
+                let mut totals = Vec::new();
+                for (t, e) in z.chunks(2).enumerate() {
+                    state = rho * state + (1. - rho * rho).sqrt() * e[0];
+                    if t >= 20 {
+                        let common: f64 = (0.5 * state).exp();
+                        totals.push((t - 20, 0.8 * common * (0.25 * e[1]).exp(), common));
+                    }
+                }
+                // The candidate's own noise is independent of the level both share.
+                let truth = 0.8 * (0.25_f64 * 0.25 / 2.).exp();
+                let audit = Audit { paired_days: n, ..Audit::default() };
+                let e = relative(&[&Pair { totals, audit }], Metric::Mae, n).unwrap();
+                held += usize::from(e.low.unwrap() <= truth && truth <= e.high.unwrap());
             }
+            #[expect(clippy::cast_precision_loss, reason = "test counts")]
+            let coverage = held as f64 / f64::from(trials);
+            assert!((0.92..=0.98).contains(&coverage), "rho {rho}: {coverage}");
         }
-        let mut w = [0; 5];
-        let mut starts = [4, 1, 3].into_iter();
-        weights(&mut w, 2, || starts.next().unwrap());
-        assert_eq!(w, [1; 5]);
     }
 }

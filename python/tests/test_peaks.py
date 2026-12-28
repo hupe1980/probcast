@@ -98,9 +98,9 @@ def test_paired_feeder():
             q = np.tile([error - 1, error, error + 1], (n, 1))
             board.add("a", model, dt.date(2026, 10, day), q, np.zeros(n), received_at=EARLY, levels=[.1, .5, .9])
     p = board.paired("a", "mine", "peak-magnitude")
-    assert (p["difference"], p["difference_low"], p["difference_high"]) == (1.5, 1, 2)
+    assert (p["difference"], p["difference_low"], p["difference_high"]) == (1.5, None, None)
     assert p["reference_mean"] == 0 and p["mean"] == 1.5
-    assert p["valid_draws"] == p["resamples"] == 200
+    assert p["interval_days"] == p["audit"]["paired_days"] == 2
     assert p["audit"]["reason"] == "zero reference loss"
     assert p["reference_coverage"][0]["hits"] == 196
     assert p["coverage"][0]["hits"] == 96

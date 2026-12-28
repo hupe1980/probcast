@@ -1,7 +1,7 @@
 //! Evaluate probabilistic energy forecasts (electricity load, solar PV, wind and day-ahead prices)
 //! in Rust: score quantile forecasts by pinball loss, weighted interval score (WIS), CRPS and
 //! coverage, check calibration, and run leakage-free backtests that rank models against
-//! baselines with paired bootstrap intervals.
+//! baselines with intervals that allow for dependence between days.
 //!
 //! Every score follows its published definition, cited in its documentation; an input it cannot
 //! use is refused with an [`Error`] that says why.
@@ -63,7 +63,7 @@
 mod board;
 mod classification;
 mod comparison;
-pub use comparison::{Audit, Comparison, ComparisonRow, Paired};
+pub use comparison::{Audit, Paired};
 mod copula;
 mod covariates;
 mod coverage;
@@ -73,12 +73,14 @@ mod dm;
 mod error;
 mod events;
 mod forecaster;
+mod inference;
 mod levels;
 mod paths;
 mod publications;
 mod quantiles;
 mod replay;
 mod score;
+mod selection;
 mod stats;
 mod stress;
 mod task;
@@ -88,7 +90,7 @@ mod vanilla;
 
 pub use board::{
     Board, COVERAGE_TOLERANCE, COVERAGE_WINDOW_DAYS, Choice, Coverage, Estimate, Failure, MAX_MODELS, Metric,
-    PathScoring, RESAMPLES, Ranking, Rating, Reference, Row, VALIDATION_DAYS, Window,
+    PathScoring, Ranking, Rating, Reference, Row, VALIDATION_DAYS, Window,
 };
 pub use classification::{Confusion, PeakClassification, PeakReport};
 pub use copula::Copula;
@@ -113,6 +115,7 @@ pub use publications::{Publications, Reading};
 pub use quantiles::Quantiles;
 pub use replay::Conformal;
 pub use score::{IntervalScores, PathScores, PeakErrors, PointErrors, Scores, Wis, interval_score, pinball};
+pub use selection::{Selection, SelectionRow, Strategy};
 pub use stress::{Degradation, Stress, StressReport, StressRow};
 pub use task::{Archive, Cutoff, ForecastVersion, Task};
 pub use time::{Day, Series};

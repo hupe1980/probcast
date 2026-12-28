@@ -70,7 +70,7 @@ The period is short: read the intervals, not the order. Backtest and live days c
 models without deciles are left out.
 
 - **Relative WIS**: the model's weighted interval score over naive-week's on the same days, geometric
-  mean over zones, with a 95 % [day-bootstrap interval](@/docs/comparison.md#reading-the-ranking).
+  mean over zones, with a 95 % [interval](@/docs/comparison.md#reading-the-ranking).
 - **80 % interval covers**: the share of outcomes between the 0.1 and 0.9 quantiles; ideally 80 %.
 - **MCB, DSC**: [miscalibration and discrimination](@/docs/diagnostics.md) as a share of the
   uncertainty, mean over zones.
@@ -190,8 +190,6 @@ def ranking(table: pd.DataFrame) -> str:
             interval = "unavailable" if r["relative"] is None else f"{r['relative']:.3f}"
             if r["relative_low"] is not None:
                 interval += f" ({r['relative_low']:.3f}–{r['relative_high']:.3f})"
-            elif r["relative"] is not None:
-                interval += f" ({r['valid_draws']}/{ranked.resamples} valid draws)"
             out.append(f"| `{r['model']}` | {interval} | {percent(covered)} | {percent(mcb)} | {percent(dsc)} |")
         out.append("")
     return "\n".join(out)

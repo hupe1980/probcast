@@ -19,6 +19,8 @@
   "description": {{ page.description | default(value=config.description) | json_encode | safe }},
   "url": {{ page.permalink | json_encode | safe }},
   "inLanguage": "en",
+  "image": {{ get_url(path='og.png') | json_encode | safe }},
+  "author": { "@type": "Person", "name": {{ config.author | json_encode | safe }} },
   "isPartOf": { "@type": "WebSite", "name": {{ config.title | json_encode | safe }}, "url": "{{ config.base_url }}/" },
   "about": {
     "@type": "SoftwareSourceCode",

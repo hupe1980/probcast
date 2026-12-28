@@ -347,7 +347,8 @@ impl Quantiles {
     /// The probability of exceeding `limit` in each row, `1 − F(L)`: the forecast read as a
     /// distribution linear in the normal score `Φ⁻¹(τ)` between its quantiles, the rule
     /// [`crate::Tariff::commitment`] and [`Quantiles::sample`](crate::Quantiles::sample) use, so a
-    /// limit equal to the τ-quantile has probability `1 − τ`. Φ follows Marsaglia (2004).
+    /// limit equal to the τ-quantile has probability `1 − τ`, the highest such τ when several
+    /// quantiles share the value (0 at night, say). Φ follows Marsaglia (2004).
     ///
     /// A limit beyond the outermost quantile is refused under [`Tails::Refuse`]; see the
     /// [`Exceedance`] example.
@@ -379,7 +380,12 @@ impl Quantiles {
                 }
                 extrapolated = true;
             }
-            probabilities.push(normal_cdf(-position(q, &knots, l)));
+            // F is right-continuous: at a value several quantiles share it is the highest of their levels.
+            let z = match q.partition_point(|&x| x <= l).checked_sub(1) {
+                Some(j) if q[j] >= l => knots[j],
+                _ => position(q, &knots, l),
+            };
+            probabilities.push(normal_cdf(-z));
         }
         Ok(Exceedance::new(probabilities, limit, extrapolated))
     }

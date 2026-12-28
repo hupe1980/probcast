@@ -4,6 +4,9 @@ description = "Guides to probabilistic energy forecast evaluation in Rust and Py
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"
+
+[extra]
+seo_title = "Energy forecast evaluation guides"
 +++
 
 Start with a working example in [Rust](@/docs/getting-started.md) or [Python](@/docs/python.md).
@@ -14,6 +17,7 @@ Start with a working example in [Rust](@/docs/getting-started.md) or [Python](@/
 - How do I rank models fairly? [The gate, the reference and the ranking](@/docs/comparison.md).
 - How do I score peaks and overloads? [Daily peaks](@/docs/comparison.md#daily-peaks-and-coverage) and [peak alarms](@/docs/feeders.md#count-overloads).
 - How do I backtest load with weather and missing readings? [Feeder forecasts](@/docs/feeders.md).
+- Should each feeder or home get its own model? [Model selection, judged on later days](@/docs/comparison.md#selection).
 - How do I evaluate scenarios? [Paths from any quantile model](@/docs/paths.md).
 - How do I backtest a vendor forecast? [Forecasts made elsewhere](@/docs/baselines.md#forecasts-made-elsewhere).
 
@@ -26,7 +30,7 @@ Before 1.0 the API can change between minor versions; the
 
 **Checked.** Every score is tested against hand computations or closed forms, and an input a score
 cannot use is refused with a reason. Rankings refuse late forecasts, choose the reference before
-the ranked days and give each ratio a paired day-bootstrap interval. Scores of 17,230
+the ranked days and give each ratio an interval that allows for dependence between days. Scores of 17,230
 [EnergyBench](@/docs/energybench.md) forecast days agree with the published ones within 1e-9.
 
 **Not claimed.** probcast measures models; its baselines are not competitive forecasters. Paths

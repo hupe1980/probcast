@@ -455,7 +455,7 @@ impl Quantiles {
                 rmse: sq.scale * (sq.squares / n).sqrt(),
                 bias: err / n,
             }),
-            wis: symmetric.then(|| Wis {
+            wis: symmetric.then_some(Wis {
                 score: (dispersion + over + under) / norm,
                 dispersion: dispersion / norm,
                 overprediction: over / norm,

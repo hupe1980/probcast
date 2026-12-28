@@ -1,6 +1,6 @@
 //! Stress tests: the same backtest with complete and with degraded inputs, compared model by model.
 
-use crate::comparison::{Audit, Comparison, Panel};
+use crate::comparison::{Audit, Panel};
 use core::fmt;
 use core::str::FromStr;
 
@@ -9,8 +9,7 @@ use jiff::SignedDuration;
 use crate::board::{calibration, clean, opt, write_failures};
 use crate::stats::SplitMix64;
 use crate::{
-    Board, Cutoff, Day, Error, Estimate, Failure, Forecaster, Levels, Metric, RESAMPLES, Result, Scores,
-    Series, Task,
+    Board, Cutoff, Day, Error, Estimate, Failure, Forecaster, Levels, Metric, Result, Scores, Series, Task,
 };
 
 /// Seed of the missing-hour draw: fixed, so the same hours go missing in every run.
@@ -280,6 +279,35 @@ impl Stress {
         days: &[Day],
         levels: &Levels,
     ) -> Result<()> {
+        self.transaction(series, models, days, |stress| {
+            stress.score_days(series, models, history, days, levels)
+        })
+    }
+
+    /// Runs `score` on both boards; on an error both are as they were before.
+    fn transaction(
+        &mut self,
+        series: &str,
+        models: &[&dyn Forecaster],
+        days: &[Day],
+        score: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let complete = self.complete.mark(series, models, days)?;
+        let degraded = self.degraded.mark(series, models, days)?;
+        score(self).inspect_err(|_| {
+            self.complete.rollback(series, models, days, complete);
+            self.degraded.rollback(series, models, days, degraded);
+        })
+    }
+
+    fn score_days(
+        &mut self,
+        series: &str,
+        models: &[&dyn Forecaster],
+        history: Series<'_>,
+        days: &[Day],
+        levels: &Levels,
+    ) -> Result<()> {
         let cutoff = self.complete.cutoff();
         // Missing hours depend on the hour alone: degrade the whole history once and cut it per day,
         // which gives each day the same task as degrading it after the cut.
@@ -320,27 +348,29 @@ impl Stress {
         publications: &crate::Publications,
     ) -> Result<()> {
         let cutoff = self.complete.cutoff();
-        let mut buffer = Vec::new();
-        if matches!(self.degradation.0, Kind::Missing(_)) {
-            buffer.resize(truth.len(), f64::NAN);
-        }
-        publications.replay(truth, days, levels, cutoff, |task, y, changes| {
-            self.complete.score_task(series, models, task, y)?;
-            // A physical hour keeps its mask across corrections. Update only the new
-            // releases, including any early prices that become eligible on a later day.
-            let mut degraded = *task;
-            if let Kind::Missing(bp) = self.degradation.0 {
-                for r in changes {
-                    if !missing_hour(r.start.as_second().div_euclid(3600), bp) {
-                        if let Some(i) = truth.index(r.start) {
-                            buffer[i] = r.value;
+        self.transaction(series, models, days, |this| {
+            let mut buffer = Vec::new();
+            if matches!(this.degradation.0, Kind::Missing(_)) {
+                buffer.resize(truth.len(), f64::NAN);
+            }
+            publications.replay(truth, days, levels, cutoff, |task, y, changes| {
+                this.complete.score_task(series, models, task, y)?;
+                // A physical hour keeps its mask across corrections. Update only the new
+                // releases, including any early prices that become eligible on a later day.
+                let mut degraded = *task;
+                if let Kind::Missing(bp) = this.degradation.0 {
+                    for r in changes {
+                        if !missing_hour(r.start.as_second().div_euclid(3600), bp) {
+                            if let Some(i) = truth.index(r.start) {
+                                buffer[i] = r.value;
+                            }
                         }
                     }
+                    degraded.history = task.history.with_values(&buffer[..task.history.len()]);
                 }
-                degraded.history = task.history.with_values(&buffer[..task.history.len()]);
-            }
-            self.degradation.restrict(&mut degraded);
-            self.degraded.score_task(series, models, &degraded, y)
+                this.degradation.restrict(&mut degraded);
+                this.degraded.score_task(series, models, &degraded, y)
+            })
         })
     }
 
@@ -356,20 +386,12 @@ impl Stress {
         &self.degraded
     }
 
-    /// Paired block intervals for degraded over complete loss (Politis & Romano 1992, §2).
-    ///
-    /// # Errors
-    /// Refuses incomplete panels, invalid blocks and arithmetic failures.
-    pub fn relative_intervals(&self, metric: Metric, block_days: usize) -> Result<Comparison> {
-        Panel::new(&self.degraded, Some(&self.complete), metric)?.estimates(Some(block_days))
-    }
-
     /// Each model compared with itself by metric on the days scored both ways.
     ///
     /// # Errors
     /// Refuses unrepresentable totals and oversized panels.
     pub fn report(&self, metric: Metric) -> Result<StressReport> {
-        let comparison = Panel::new(&self.degraded, Some(&self.complete), metric)?.estimates(None)?;
+        let panel = Panel::new(&self.degraded, Some(&self.complete), metric)?;
         let complete = self.complete.entries();
         let failures: Vec<Failure> = self
             .degraded
@@ -379,7 +401,7 @@ impl Stress {
             .cloned()
             .collect();
         let mut rows = Vec::new();
-        for row in comparison.rows {
+        for row in panel.estimates()? {
             let mut c = Vec::new();
             let mut d = Vec::new();
             let mut logs = 0.;
@@ -437,8 +459,7 @@ impl Stress {
             degradation: self.degradation,
             metric,
             series: self.complete.truth.len(),
-            days: comparison.days,
-            resamples: RESAMPLES,
+            days: panel.days(),
             rows,
             failures,
         })
@@ -465,7 +486,7 @@ pub struct StressRow {
     /// Days it forecast with complete inputs but refused with degraded ones.
     pub refused: usize,
     /// Degraded over complete metric, as ratios of sums on the paired days (geometric mean across
-    /// series), with the 95 % interval of the paired day resamples. Above 1: worse when degraded.
+    /// series), with its 95 % interval. Above 1: worse when degraded.
     pub change: Option<Estimate>,
     /// Mean absolute gap between quantile coverage and level with complete inputs, paired days:
     /// Özdemir & Al-Shareeda's coverage error `|PICP − 0.8|` (2026, §4.3, eq. 28) over every level.
@@ -489,8 +510,6 @@ pub struct StressReport {
     pub series: usize,
     /// Calendar days requested.
     pub days: usize,
-    /// Day resamples behind each interval.
-    pub resamples: usize,
     /// Rows, smallest change first; models without one last.
     pub rows: Vec<StressRow>,
     /// Forecasts refused only with degraded inputs.
@@ -509,8 +528,8 @@ impl fmt::Display for StressReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "Stress test {} · {} degraded / complete · {} series · {} days · {} day resamples",
-            self.degradation, self.metric, self.series, self.days, self.resamples
+            "Stress test {} · {} degraded / complete · {} series · {} days",
+            self.degradation, self.metric, self.series, self.days
         )?;
         let width = self.rows.iter().map(|r| clean(&r.model).chars().count()).max().unwrap_or(5).max(5);
         writeln!(f, "  {:<width$}  days refused  change (95 %)        calib. → degraded   width", "model")?;

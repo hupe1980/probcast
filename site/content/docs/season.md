@@ -45,16 +45,17 @@ These missing readings are separate from the skipped hour on the local clock.
 ## What were the results? {#what-counted}
 
 Relative WIS of the nine deciles: the model's total loss over naive-week's on the same
-observations, lower is better, with 95 % intervals from 200 paired day resamples.
+observations, lower is better, with 95 % intervals that
+[allow for dependence between days](@/docs/comparison.md#when-nearby-days-move-together).
 
 | Target and model | Failed days | Paired days | Paired hours | Relative WIS | 95% interval |
 |---|---:|---:|---:|---:|---:|
 | Load · naive-week | 0 | 365 | 8,760 | 1.000 | 1.000–1.000 |
-| Load · climatology | 0 | 365 | 8,760 | 1.722 | 1.540–1.995 |
-| Load · naive-two-day | 0 | 365 | 8,760 | 2.582 | 2.273–2.978 |
-| Price · blend | 2 | 363 | 8,710 | 0.790 | 0.744–0.840 |
-| Price · climatology | 0 | 364 | 8,734 | 0.807 | 0.740–0.874 |
-| Price · naive-day | 1 | 363 | 8,710 | 0.918 | 0.835–1.015 |
+| Load · climatology | 0 | 365 | 8,760 | 1.722 | 1.301–2.279 |
+| Load · naive-two-day | 0 | 365 | 8,760 | 2.582 | 1.767–3.775 |
+| Price · blend | 2 | 363 | 8,710 | 0.790 | 0.736–0.847 |
+| Price · climatology | 0 | 364 | 8,734 | 0.807 | 0.735–0.887 |
+| Price · naive-day | 1 | 363 | 8,710 | 0.918 | 0.810–1.039 |
 | Price · naive-week | 1 | 364 | 8,734 | 1.000 | 1.000–1.000 |
 
 At `metered@11:30`, load observations stop at the last interval that has ended.
@@ -67,17 +68,16 @@ Blend requires both inputs and refuses both dates. Climatology issued every day
 but loses 7 April from the paired comparison. The ratios use different subsets.
 
 **Does blend beat climatology directly?** With climatology as the reference,
-blend's WIS ratio was 0.978 across 8,710 shared hours. The 95% day interval
-of 0.928–1.036 includes 1. This replay leaves the ordering uncertain.
+blend's WIS ratio was 0.978 across 8,710 shared hours. The 95% interval
+of 0.910–1.051 includes 1. This replay leaves the ordering uncertain.
 The extra Python comparison uses `pc.Board("prices@11:30", reference="climatology")`.
 
-## How sensitive are the intervals to nearby days moving together? {#sensitivity-to-nearby-days}
+## Why are the load intervals so wide? {#sensitivity-to-nearby-days}
 
-Block resampling widens the load intervals, but naive-two-day stays at least twice as bad as
-naive-week. On load, 95% intervals for naive-two-day were 2.273–2.978, 2.090–3.090 and
-2.059–3.218 for block lengths 1, 2 and 7. All 200 draws were defined at each length.
-The [circular block method](@/docs/comparison.md#when-nearby-days-move-together)
-requires a complete consecutive panel, so prices, with forecast refusals, get none.
+Load errors come in runs: a cold week or a holiday period hurts a baseline for days. The daily
+differences on load correlate with those of the day before (0.3) and even more with those a week
+before (0.5 to 0.6), so a year of them holds less information than 365 independent days. Both other
+baselines are still clearly worse than naive-week on load.
 
 **Source and limits.** [Open Power System Data, Time series, 2020-10-06](https://doi.org/10.25832/time_series/2020-10-06),
 based on ENTSO-E Transparency data. This retrospective snapshot does not recreate

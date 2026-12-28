@@ -96,7 +96,7 @@ fn random_forecasts_and_observations_never_panic() {
         let [a, b, c, d] = [rng.value(), rng.value(), rng.value(), rng.value()];
         let _ = pinball(a, b, c);
         let _ = interval_score(a, b, c, d);
-        let _ = diebold_mariano(&raw, rng.below(4));
+        let _ = diebold_mariano(&raw);
     }
     for metric in [
         Metric::Mae,

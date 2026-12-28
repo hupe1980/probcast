@@ -4,7 +4,7 @@ use probcast::jiff::civil::{Date, date};
 use probcast::jiff::{SignedDuration, Timestamp};
 use probcast::{
     Baseline, Board, Choice, Cutoff, Day, Ensemble, Error, Forecaster, Levels, MAX_MODELS, Metric, Quantiles,
-    RESAMPLES, Result, Series, Task,
+    Result, Series, Task,
 };
 
 /// A flat median forecast `error` away from the outcome: MAE = |error|.
@@ -310,8 +310,7 @@ fn ranking_twenty_models_over_a_year() {
 
 #[test]
 fn energybench_settings_follow_the_paper() {
-    // §3.7: 200 day resamples. §3.2: forecasts issued 11:30 local time the day before.
-    assert_eq!(RESAMPLES, 200);
+    // §3.2: forecasts issued 11:30 local time the day before.
     let d = Day::berlin(date(2026, 6, 2)).unwrap();
     let issued = Cutoff::Metered(11, 30).issued_at(&d).unwrap();
     assert_eq!(issued.to_string(), "2026-06-01T09:30:00Z");
@@ -483,7 +482,7 @@ fn rejects_disjoint_masks_without_mutation() {
 }
 
 #[test]
-fn sparse_draws_and_zero_series_are_explicit() {
+fn sparse_and_zero_series_are_explicit() {
     let mut b = Board::new(Cutoff::Metered(11, 30));
     for i in 1..=4 {
         for (m, e) in [("mine", 1.), ("naive-week", 2.)] {
@@ -499,8 +498,7 @@ fn sparse_draws_and_zero_series_are_explicit() {
     assert_eq!((a.paired_days, a.candidate_unavailable, a.reference_unavailable), (1, 1, 2));
     let e = r.relative.unwrap();
     assert_eq!(e.low, None);
-    assert!(e.valid_draws > 0 && e.valid_draws < RESAMPLES);
-    assert!(b.relative_intervals(Metric::Mae, 2).is_err());
+    assert_eq!(e.days, 1);
     for (m, e) in [("mine", 1.), ("naive-week", 0.)] {
         b.add("z", m, &grid(day(1)), probcast::jiff::Timestamp::MIN, &point(e), &[0.; 24]).unwrap();
     }
@@ -508,28 +506,6 @@ fn sparse_draws_and_zero_series_are_explicit() {
     let r = rank.row("mine").unwrap();
     assert!(r.relative.is_none());
     assert_eq!(r.audit[1].reason, Some("zero reference loss"));
-}
-
-#[test]
-fn circular_panels_require_consecutive_dates_and_bounded_blocks() {
-    let mut b = Board::new(Cutoff::Metered(11, 30));
-    for i in [1, 2, 4, 5, 3] {
-        for m in ["mine", "naive-week"] {
-            b.add("s", m, &grid(day(i)), probcast::jiff::Timestamp::MIN, &point(f64::from(i)), &[0.; 24])
-                .unwrap();
-        }
-        if i == 5 {
-            assert!(b.relative_intervals(Metric::Mae, 2).is_err());
-        }
-    }
-    for n in [0, 3, usize::MAX] {
-        assert!(b.relative_intervals(Metric::Mae, n).is_err());
-    }
-    for n in [1, 2] {
-        let r = b.relative_intervals(Metric::Mae, n).unwrap();
-        let e = r.rows[0].estimate.unwrap();
-        assert_eq!((e.low, e.high, e.valid_draws), (Some(1.), Some(1.), RESAMPLES));
-    }
 }
 
 #[test]
@@ -565,7 +541,6 @@ fn task_levels_and_missing_truth_are_audited() {
     assert_eq!((ranking.days, row.failed, row.days), (2, 1, 0));
     assert_eq!((row.audit[0].missing_truth, row.audit[0].both_unavailable), (1, 1));
     assert_eq!(row.audit[0].reason, Some("reference absent"));
-    assert!(board.relative_intervals(Metric::Wis, 1).is_err());
 }
 
 #[test]

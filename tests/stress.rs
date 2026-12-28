@@ -277,17 +277,13 @@ fn names_cannot_rewrite_the_printed_report() {
 }
 
 #[test]
-fn paired_blocks_across_clock_change() {
+fn slots_across_a_clock_change_are_counted() {
     let days = days();
     let y = values(96 * 96);
     let history = Series::new(start(&days), 15, &y).unwrap();
     let mut s = Stress::new(Degradation::late(24), Cutoff::Prices(11, 30));
     s.run("s", &[&LastWeek], history, &days, &Levels::deciles()).unwrap();
     let row = s.report(Metric::Wis).unwrap().rows.remove(0);
-    for block in [1, 2, 7] {
-        let r = s.relative_intervals(Metric::Wis, block).unwrap();
-        assert_eq!(r.rows[0].estimate, row.change);
-        assert_eq!(r.rows[0].audit[0].paired_slots, 60 * 96 - 4);
-    }
-    assert!(s.relative_intervals(Metric::Wis, 31).is_err());
+    assert_eq!(row.audit[0].paired_slots, 60 * 96 - 4);
+    assert_eq!(row.change.unwrap().days, 60);
 }

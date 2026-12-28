@@ -1,4 +1,4 @@
-//! Backtests, paired model comparisons and resampling.
+//! Backtests, rankings and the reference they are measured against.
 
 use core::fmt;
 use core::str::FromStr;
@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use jiff::civil::Date;
 
-use crate::comparison::{Audit, Comparison, Panel};
+use crate::comparison::{Audit, Panel, PanelRow};
 use crate::coverage::{Groups, summary};
+use crate::inference::{FEWEST_DAYS, LongRun, cube_root_floor, rotation_p_values, terms};
 use crate::score::PathScores;
 use crate::stats::SplitMix64;
 use crate::twice::Differences;
@@ -21,8 +22,8 @@ use crate::{
 
 /// The most models one board holds: rating cost grows with the square of the model count.
 pub const MAX_MODELS: usize = 100;
-/// Paired day resamples behind every interval (EnergyBench §3.7).
-pub const RESAMPLES: usize = 200;
+/// Resamples of the days behind rating intervals (EnergyBench §3.7).
+const RESAMPLES: usize = 200;
 pub(crate) const SEED: u64 = 0x2611_0778_4000_0001;
 
 /// What a ranking compares.
@@ -332,6 +333,15 @@ pub struct Board {
     failures: Vec<Failure>,
     failed_keys: BTreeSet<(String, String, Date)>,
     refusals: Vec<Failure>,
+}
+
+/// The state of a board before a run: what [`Board::rollback`] returns to.
+pub(crate) struct Mark {
+    failures: usize,
+    refusals: usize,
+    models: BTreeSet<String>,
+    /// The run's dates whose outcomes the series already had; `None` for a new series.
+    known: Option<BTreeSet<Date>>,
 }
 
 #[derive(Debug, Clone)]
@@ -751,9 +761,25 @@ impl Board {
     ///
     /// Forecasts made elsewhere join as an [`Archive`](crate::Archive).
     ///
+    /// A run is complete or leaves no trace: on any error the board is as it was before the call.
+    /// Days already scored and repeated model names are refused before the first forecast.
+    ///
     /// # Errors
-    /// As [`Board::add`] and [`Cutoff::issued_at`].
+    /// As [`Board::add`] and [`Cutoff::issued_at`]; [`Error::Interrupted`] when a model returns it.
     pub fn run(
+        &mut self,
+        series: &str,
+        models: &[&dyn Forecaster],
+        history: Series<'_>,
+        days: &[Day],
+        levels: &Levels,
+    ) -> Result<()> {
+        let mark = self.mark(series, models, days)?;
+        self.score_days(series, models, history, days, levels)
+            .inspect_err(|_| self.rollback(series, models, days, mark))
+    }
+
+    fn score_days(
         &mut self,
         series: &str,
         models: &[&dyn Forecaster],
@@ -789,8 +815,67 @@ impl Board {
         publications: &crate::Publications,
     ) -> Result<()> {
         let cutoff = self.cutoff;
+        let mark = self.mark(series, models, days)?;
         publications
             .replay(truth, days, levels, cutoff, |task, y, _| self.score_task(series, models, task, y))
+            .inspect_err(|_| self.rollback(series, models, days, mark))
+    }
+
+    /// What a run may change, before it changes it. Refuses a repeated model name and a day that is
+    /// already on the board, so nothing is forecast in vain and [`Self::rollback`] can remove every
+    /// key of the run without touching an older one.
+    pub(crate) fn mark(&self, series: &str, models: &[&dyn Forecaster], days: &[Day]) -> Result<Mark> {
+        let mut names = BTreeSet::new();
+        for model in models {
+            if !names.insert(model.name()) {
+                return Err(Error::Comparison {
+                    reason: format!("two models of the run are named {:?}", model.name()),
+                });
+            }
+            for day in days {
+                self.check_key(series, model.name(), day.date())?;
+            }
+        }
+        let known = self.truth.get(series).map(|t| {
+            days.iter().map(Day::date).filter(|d| t.days.contains_key(d)).collect::<BTreeSet<Date>>()
+        });
+        Ok(Mark {
+            failures: self.failures.len(),
+            refusals: self.refusals.len(),
+            models: self.models.clone(),
+            known,
+        })
+    }
+
+    /// Returns the board to `mark`, taken by [`Self::mark`] for the same run.
+    pub(crate) fn rollback(&mut self, series: &str, models: &[&dyn Forecaster], days: &[Day], mark: Mark) {
+        self.failures.truncate(mark.failures);
+        self.refusals.truncate(mark.refusals);
+        self.models = mark.models;
+        for model in models {
+            for day in days {
+                let key = (series.to_owned(), model.name().to_owned(), day.date());
+                self.entries.remove(&key);
+                self.failed_keys.remove(&key);
+                if let Some(predictions) = &mut self.predictions {
+                    predictions.forget(&key);
+                }
+            }
+        }
+        match mark.known {
+            None => {
+                self.truth.remove(series);
+            }
+            Some(known) => {
+                if let Some(truth) = self.truth.get_mut(series) {
+                    for day in days {
+                        if !known.contains(&day.date()) {
+                            truth.days.remove(&day.date());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Forecasts `task` with every model and scores it against `observed`, recording failures.
@@ -832,11 +917,13 @@ impl Board {
                                     self.refuse(&key, error);
                                 }
                             }
+                            Err(Error::Interrupted) => return Err(Error::Interrupted),
                             Err(error) => self.refuse(&key, error),
                         }
                     }
                     self.store(key, &q, observed, scores);
                 }
+                Err(Error::Interrupted) => return Err(Error::Interrupted),
                 Err(error) => {
                     self.failed_keys.insert((series.to_owned(), model.name().to_owned(), task.day.date()));
                     self.failures.push(Failure {
@@ -919,8 +1006,8 @@ impl Board {
         let (view, reference) = self.view(metric)?;
         let board = view.as_ref();
         let panel = Panel::new(board, None, metric)?;
-        let estimates = panel.estimates(None)?;
-        let ranking = Table::new(board, metric).ranking(board, &estimates, reference)?;
+        let estimates = panel.estimates()?;
+        let ranking = Table::new(board, metric).ranking(board, estimates, reference)?;
         for row in &ranking.rows {
             if [row.mean, row.pairwise, row.p_value, row.mcs, row.calibration, row.cost, row.impossible]
                 .into_iter()
@@ -931,16 +1018,6 @@ impl Board {
             }
         }
         Ok(ranking)
-    }
-
-    /// Paired circular block intervals on complete consecutive dates (Politis & Romano 1992, §2),
-    /// against the reference [`Board::rank`] would use.
-    ///
-    /// # Errors
-    /// Refuses gaps, unavailable losses, unsafe arithmetic or fewer than two full blocks.
-    pub fn relative_intervals(&self, metric: Metric, block_days: usize) -> Result<Comparison> {
-        let (view, _) = self.view(metric)?;
-        Panel::new(view.as_ref(), None, metric)?.estimates(Some(block_days))
     }
 
     /// Per candidate, the sum over series of the log of its mean loss on that series' validation
@@ -990,10 +1067,7 @@ impl Board {
         only.refusals.retain(|f| configured(&f.series));
         if only.truth.is_empty() {
             return Err(Error::Comparison {
-                reason: format!(
-                    "ranking by {} needs a series with event scoring (Board::with_events)",
-                    metric.name()
-                ),
+                reason: format!("ranking by {} needs a series with event scoring", metric.name()),
             });
         }
         Ok(only)
@@ -1033,7 +1107,7 @@ impl Board {
             return Err(Error::Comparison {
                 reason: format!(
                     "choosing the reference among {} needs more than {days} dates to hold out, found {}: \
-                     name one with with_reference or shorten with_validation",
+                     name the reference or hold out fewer validation days",
                     candidates.join(", "),
                     dates.len()
                 ),
@@ -1053,7 +1127,7 @@ impl Board {
                 return Err(Error::Comparison {
                     reason: format!(
                         "no baseline of the gate was scored by {} on the validation dates {first} … {last}: \
-                         name a reference with with_reference",
+                         name the reference",
                         metric.name()
                     ),
                 });
@@ -1154,7 +1228,8 @@ pub struct Reference {
 pub enum Choice {
     /// Named by the caller ([`Board::with_reference`]); no day held out.
     Fixed,
-    /// The only baseline of the gate on the board; no day held out.
+    /// The only candidate: the one baseline of the gate on the board, or the one the metric scored on
+    /// the validation dates; no day held out.
     Only,
     /// No baseline of the gate is on the board: rows say the reference is absent.
     Absent,
@@ -1179,7 +1254,7 @@ impl fmt::Display for Reference {
         let model = clean(&self.model);
         match &self.choice {
             Choice::Fixed => write!(f, "{model} (named)"),
-            Choice::Only => write!(f, "{model} (the only baseline)"),
+            Choice::Only => write!(f, "{model} (the only candidate)"),
             Choice::Absent => write!(f, "{model} (absent: no baseline of the gate on the board)"),
             Choice::Validated { candidates, first, last, days } => write!(
                 f,
@@ -1190,18 +1265,35 @@ impl fmt::Display for Reference {
     }
 }
 
-/// A value with its 95 % bootstrap interval.
+/// A mean, ratio or difference of daily losses with its 95 % interval.
+///
+/// Losses of nearby days are correlated: weather, holidays and level shifts last. The interval uses the
+/// long-run variance and Student t distribution of Coroneo & Iacone (2020, Journal of Applied
+/// Econometrics 35(4), 391–409, eqs. 8–9) on the effect of each day on the estimate, so it needs
+/// no block length and no random draws. A ratio's interval is symmetric on the log scale.
+///
+/// In simulation it holds the true ratio in 93–95 % of samples from 60 days on at a lag-1
+/// correlation of 0.6, but in only 88 % at 28 days and 81 % at 3.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct Estimate {
     /// The point estimate.
     pub value: f64,
-    /// 2.5th percentile of the resamples.
+    /// Lower bound. Both bounds are absent below three paired days in any series, for a ratio of
+    /// 0, and when the losses vary but their long-run variance cannot be estimated.
     pub low: Option<f64>,
-    /// 97.5th percentile of the resamples.
+    /// Upper bound.
     pub high: Option<f64>,
-    /// Defined draws. Endpoints require all draws and at least two paired days per series.
-    pub valid_draws: usize,
+    /// Paired days: the fewest of any series.
+    pub days: usize,
+}
+
+impl Estimate {
+    /// `value` with a symmetric interval from the effect of each day on it.
+    pub(crate) fn around(value: f64, effects: &[f64], days: usize) -> Self {
+        let half = LongRun::of(effects).map(|r| r.half_width());
+        Self { value, low: half.map(|h| value - h), high: half.map(|h| value + h), days }
+    }
 }
 
 /// A Bradley–Terry rating on the Elo scale.
@@ -1210,10 +1302,11 @@ pub struct Estimate {
 pub struct Rating {
     /// `1000 + 400·log10` of the strength (geometric mean of strengths 1).
     pub elo: f64,
-    /// 2.5th percentile of the resampled refits.
-    pub low: f64,
+    /// 2.5th percentile of 200 refits on resampled runs of consecutive days; absent below three
+    /// days.
+    pub low: Option<f64>,
     /// 97.5th percentile.
-    pub high: f64,
+    pub high: Option<f64>,
     /// Races run: (series, day) cases where it met at least one other model.
     pub races: usize,
     /// Fewer races than min(12, a fifth of the most races of any model).
@@ -1252,18 +1345,20 @@ pub struct Row {
     pub calibration: Option<f64>,
     /// Central interval coverage over all scored observations, widest first.
     pub coverage: Vec<Coverage>,
-    /// Diebold–Mariano (HLN) p-value against the reference on daily losses; one series only.
+    /// [Diebold–Mariano](crate::diebold_mariano) p-value against the reference on daily losses; one
+    /// series only.
     pub p_value: Option<f64>,
-    /// Model confidence set p-value (Hansen, Lunde & Nason 2011): the model is in the
-    /// (1 − α) set of best models when it is at least α. One series only, among the models
-    /// scored on every day of the board.
+    /// Model confidence set p-value (Hansen, Lunde & Nason 2011, by random rotations: Langsrud
+    /// 2005): the model is in the (1 − α) set of best models when it is at least α. One series only,
+    /// among the models scored on every day of the board. For two models it is the
+    /// [`Self::p_value`] of the pair, up to 999 random draws.
     pub mcs: Option<f64>,
     /// Share of quantile values outside the board's bounds ([`Board::with_bounds`]).
     pub impossible: Option<f64>,
     /// Mean tariff cost per scored day of the Bayes decision ([`Board::with_tariff`]).
     pub cost: Option<f64>,
-    /// Mean per-day cost difference against the reference on days both were costed, with the
-    /// paired day bootstrap of the ranking: positive costs more than the reference.
+    /// Mean per-day cost difference against the reference on days both were costed:
+    /// positive costs more than the reference.
     pub regret: Option<Estimate>,
     /// Mean threshold-weighted pinball loss over levels and observed intervals of the series with
     /// an event weight ([`Board::with_events`]).
@@ -1313,8 +1408,6 @@ pub struct Ranking {
     pub series: usize,
     /// Calendar days on the board.
     pub days: usize,
-    /// Day resamples behind each interval.
-    pub resamples: usize,
     /// Rows, best relative score first; models without one last.
     pub rows: Vec<Row>,
     /// Every recorded failure.
@@ -1329,8 +1422,9 @@ impl fmt::Display for Estimate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match (self.low, self.high) {
             (Some(l), Some(h)) => format!("{:.3} ({l:.3}–{h:.3})", self.value),
-            _ if self.valid_draws == RESAMPLES => format!("{:.3} (one paired day)", self.value),
-            _ => format!("{:.3} ({}/{RESAMPLES} valid)", self.value, self.valid_draws),
+            _ if self.days == 1 => format!("{:.3} (1 paired day)", self.value),
+            _ if self.days < FEWEST_DAYS => format!("{:.3} ({} paired days)", self.value, self.days),
+            _ => format!("{:.3} (no interval)", self.value),
         };
         f.pad(&text)
     }
@@ -1524,13 +1618,10 @@ impl<'a> Table<'a> {
         bradley_terry(&won, &games, start)
     }
 
-    fn ranking(&self, board: &Board, estimates: &Comparison, reference: Reference) -> Result<Ranking> {
+    fn ranking(&self, board: &Board, estimates: Vec<PanelRow>, reference: Reference) -> Result<Ranking> {
         let k = self.models.len();
         let d = self.dates.len();
         let ones = vec![1_u32; d];
-
-        // Paired day resamples: the same draws for every model and every statistic.
-        let draws = draws(d);
 
         let pairwise = self.pairwise()?;
         let races: Vec<usize> = (0..k)
@@ -1546,7 +1637,7 @@ impl<'a> Table<'a> {
             let cells = self.races();
             let point = self.ratings(&cells, &ones, None);
             let mut refits: Vec<Vec<f64>> = vec![Vec::with_capacity(RESAMPLES); k];
-            for w in &draws {
+            for w in &draws(d) {
                 for (i, p) in self.ratings(&cells, w, Some(&point)).into_iter().enumerate() {
                     refits[i].push(elo(p));
                 }
@@ -1555,11 +1646,11 @@ impl<'a> Table<'a> {
             (0..k)
                 .map(|i| {
                     (races[i] > 0).then(|| {
-                        let (low, high) = percentiles(core::mem::take(&mut refits[i]));
+                        let bounds = (d >= FEWEST_DAYS).then(|| percentiles(core::mem::take(&mut refits[i])));
                         Rating {
                             elo: elo(point[i]),
-                            low,
-                            high,
+                            low: bounds.map(|b| b.0),
+                            high: bounds.map(|b| b.1),
                             races: races[i],
                             provisional: races[i] < 12.min(most / 5),
                         }
@@ -1570,13 +1661,15 @@ impl<'a> Table<'a> {
             vec![None; k]
         };
 
-        let mcs = self.mcs(&draws)?;
+        let mcs = self.mcs()?;
         let hours = local_hours(board);
-        let mut rows: Vec<Row> = (0..k)
-            .map(|i| {
+        let mut rows: Vec<Row> = estimates
+            .into_iter()
+            .enumerate()
+            .map(|(i, estimate)| {
                 let model = &self.models[i];
                 let entries = &self.entries[i];
-                let relative = estimates.rows[i].estimate;
+                let relative = estimate.estimate;
                 let mut coverage = coverage(entries);
                 operating(board, &hours, model, &mut coverage);
                 Ok(Row {
@@ -1585,12 +1678,12 @@ impl<'a> Table<'a> {
                     failed: board.failures.iter().filter(|f| f.model == *model).count(),
                     mean: self.mean(i)?,
                     relative,
-                    audit: estimates.rows[i].audit.clone(),
+                    audit: estimate.audit,
                     skill: relative.map(|e| Estimate {
                         value: 1.0 - e.value,
                         low: e.high.map(|h| 1.0 - h),
                         high: e.low.map(|l| 1.0 - l),
-                        valid_draws: e.valid_draws,
+                        days: e.days,
                     }),
                     pairwise: pairwise[i],
                     rating: ratings[i],
@@ -1600,7 +1693,7 @@ impl<'a> Table<'a> {
                     mcs: mcs.values[i],
                     impossible: board.bounds.and_then(|_| impossible(entries)),
                     cost: board.tariff.and_then(|_| mean_cost(entries)),
-                    regret: board.tariff.and_then(|_| self.regret(board, i, &draws)),
+                    regret: board.tariff.and_then(|_| self.regret(board, i)),
                     tw_pinball: mean_tw_pinball(entries),
                     exceedance: exceedance(entries)?,
                     extrapolated: entries
@@ -1621,7 +1714,6 @@ impl<'a> Table<'a> {
             mcs_reason: mcs.reason,
             series: self.series,
             days: d,
-            resamples: RESAMPLES,
             rows,
             failures: board.failures.clone(),
             refusals: board.refusals.clone(),
@@ -1648,7 +1740,7 @@ impl<'a> Table<'a> {
                     }
                 }
             }
-            theta.push((count > 0. && sum.is_finite()).then(|| sum / count));
+            theta.push((count > 0. && sum.is_finite()).then_some(sum / count));
         }
         let base = self.reference.and_then(|r| theta[r]);
         theta
@@ -1669,32 +1761,38 @@ impl<'a> Table<'a> {
     }
 
     /// Mean per-day cost difference of model `i` against the reference, on the (series, date)
-    /// cases both were costed, with the board's paired day draws.
-    fn regret(&self, board: &Board, i: usize, draws: &[Vec<u32>]) -> Option<Estimate> {
+    /// cases both were costed.
+    #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
+    fn regret(&self, board: &Board, i: usize) -> Option<Estimate> {
         let reference = self.reference?;
-        let series: Vec<&String> = board.truth.keys().collect();
-        let cost = |m: usize, s: &str, d: Date| {
-            board.entries.get(&(s.to_owned(), self.models[m].clone(), d)).and_then(|x| x.cost)
+        let cost = |m: usize, s: &str| {
+            board.scores_for(s, &self.models[m]).filter_map(|(d, x)| Some((d, x.cost?))).collect()
         };
-        let mut pairs = Vec::new();
-        for s in &series {
-            for (di, d) in self.dates.iter().enumerate() {
-                if let (Some(a), Some(b)) = (cost(i, s, *d), cost(reference, s, *d)) {
-                    pairs.push((di, a - b));
-                }
+        // Per date, the summed difference and the number of series behind it.
+        let mut dates: BTreeMap<Date, (f64, f64)> = BTreeMap::new();
+        let mut fewest = usize::MAX;
+        for s in board.truth.keys() {
+            let (a, b): (BTreeMap<Date, f64>, BTreeMap<Date, f64>) = (cost(i, s), cost(reference, s));
+            let mut paired = 0;
+            for (d, x) in a {
+                let Some(y) = b.get(&d) else { continue };
+                let cell = dates.entry(d).or_default();
+                *cell = (cell.0 + (x - y), cell.1 + 1.);
+                paired += 1;
+            }
+            if paired > 0 {
+                fewest = fewest.min(paired);
             }
         }
-        let mean = |w: &dyn Fn(usize) -> u32| {
-            let (sum, n) = pairs.iter().fold((0.0, 0_u32), |(t, n), &(di, x)| {
-                let k = w(di);
-                (t + x * f64::from(k), n + k)
-            });
-            (n > 0).then(|| sum / f64::from(n))
-        };
-        let value = mean(&|_| 1)?;
-        let samples: Vec<f64> = draws.iter().filter_map(|w| mean(&|di| w[di])).collect();
-        let dates = pairs.iter().map(|p| p.0).collect::<BTreeSet<_>>().len();
-        Some(crate::comparison::estimate(value, samples, dates >= 2))
+        let (sum, n) = dates.values().fold((0., 0.), |(s, n), c| (s + c.0, n + c.1));
+        if n == 0. {
+            return None;
+        }
+        let mean = sum / n;
+        // The delta method for a mean of n cases on T dates, as for a paired difference.
+        let scale = dates.len() as f64 / n;
+        let effects: Vec<f64> = dates.values().map(|&(s, k)| scale * (s - mean * k)).collect();
+        Some(Estimate::around(mean, &effects, fewest))
     }
 
     fn mean(&self, i: usize) -> Result<Option<f64>> {
@@ -1719,109 +1817,70 @@ impl<'a> Table<'a> {
             .collect()
     }
 
-    /// MCS p-values (Hansen, Lunde & Nason 2011, Econometrica 79(2), Definition 4) by the
-    /// range statistic `T_R = max |t_ij|` and its elimination rule `e_R = argmax_i max_j t_ij`
-    /// (§3.1.2), which the authors' 2014 corrigendum recommends over `T_max`. `d̄_ij` is the
-    /// difference of mean daily losses, `var(d̄_ij)` its variance over the board's paired day
-    /// resamples (iid days, as for Diebold–Mariano on daily losses), and a step's p-value the share
-    /// of resamples whose centred `T*_R` reaches `T_R`. A model's MCS p-value is the largest step
-    /// p-value up to its elimination; the last model's is 1.
-    fn mcs(&self, draws: &[Vec<u32>]) -> Result<ModelSet> {
+    /// MCS p-values (Hansen, Lunde & Nason 2011, Econometrica 79(2), Definition 4) by the range
+    /// statistic `T_R = max |t_ij|` and its elimination rule `e_R = argmax_i max_j t_ij` (§3.1.2), which
+    /// the authors' 2014 corrigendum recommends over `T_max`. `t_ij` uses the long-run variance of
+    /// [`LongRun`] and a step's p-value comes from [`rotation_p_values`], not from the authors' block
+    /// bootstrap, which drops equally good models too often on 30 to 90 correlated days. A model's MCS
+    /// p-value is the largest step p-value up to its elimination; the last model's is 1.
+    fn mcs(&self) -> Result<ModelSet> {
         let k = self.models.len();
         let unavailable = |reason| Ok(ModelSet { values: vec![None; k], reason: Some(reason) });
         if self.series != 1 {
             return unavailable("requires exactly one series".into());
         }
-        if self.dates.len() < 2 {
-            return unavailable("requires at least two dates".into());
+        if self.dates.len() < FEWEST_DAYS {
+            return unavailable("requires at least three dates".into());
         }
         let candidates = self.complete_losses();
         let m = candidates.len();
         if m < 2 {
             return unavailable("requires two models with losses on every date".into());
         }
-        #[expect(clippy::cast_precision_loss, reason = "counts below 2^53")]
-        let n = self.dates.len() as f64;
-        let point: Vec<f64> = candidates.iter().map(|(_, l)| l.iter().sum::<f64>() / n).collect();
-        // boot[b][c]: candidate c's mean loss on resample b, minus its sample mean (centred).
-        let boot: Vec<Vec<f64>> = draws
-            .iter()
-            .map(|w| {
-                candidates
-                    .iter()
-                    .zip(&point)
-                    .map(|((_, l), p)| l.iter().zip(w).map(|(x, &c)| x * f64::from(c)).sum::<f64>() / n - p)
-                    .collect()
-            })
-            .collect();
-        #[expect(clippy::cast_precision_loss, reason = "at most 200 resamples")]
-        let b = boot.len() as f64;
-        // t[i][j] and the resampled |t*_ij| need sd_ij, which does not depend on the set.
-        let mut sd = vec![vec![0.0; m]; m];
+        let peak = candidates.iter().flat_map(|(_, l)| l).fold(0_f64, |a, x| a.max(x.abs()));
+        let peak = if peak > 0. { peak } else { 1. };
+        let terms: Vec<Vec<f64>> =
+            candidates.iter().map(|(_, l)| terms(&l.iter().map(|x| x / peak).collect::<Vec<_>>())).collect();
+        let mut t = vec![vec![0.0; m]; m];
+        let mut spread = vec![vec![0.0; m]; m];
         for i in 0..m {
             for j in (i + 1)..m {
-                let v = boot.iter().map(|r| (r[i] - r[j]).powi(2)).sum::<f64>() / b;
-                if !v.is_finite() || (v == 0. && boot.iter().any(|r| r[i] - r[j] != 0.)) {
-                    return Err(Error::Arithmetic {
-                        metric: self.metric.name(),
-                        stage: "MCS variance",
-                        row: None,
-                    });
-                }
-                // Identical losses are ties. A constant nonzero gap cannot be
-                // studentized, even if centering introduces a rounding residual.
                 let (left, right) = (&candidates[i].1, &candidates[j].1);
-                let gap = left[0] - right[0];
-                if (v == 0. && left != right)
-                    || (gap != 0. && left.iter().zip(right).all(|(a, b)| (a - b).to_bits() == gap.to_bits()))
-                {
+                if left == right {
+                    continue; // a tie
+                }
+                let gaps: Vec<f64> = left.iter().zip(right).map(|(a, b)| a - b).collect();
+                // A constant nonzero gap cannot be studentized.
+                let Some(run) = LongRun::of(&gaps).filter(|r| r.se > 0. && r.t.is_finite()) else {
                     return unavailable(format!(
                         "zero variance in daily loss differences between {} and {}",
                         clean(&self.models[candidates[i].0]),
                         clean(&self.models[candidates[j].0])
                     ));
-                }
-                sd[i][j] = v.sqrt();
-                sd[j][i] = sd[i][j];
+                };
+                (t[i][j], t[j][i]) = (run.t, -run.t);
+                spread[i][j] = terms[i].iter().zip(&terms[j]).map(|(a, b)| (a - b).powi(2)).sum();
+                spread[j][i] = spread[i][j];
             }
         }
-        let t = |i: usize, j: usize| if sd[i][j] > 0.0 { (point[i] - point[j]) / sd[i][j] } else { 0.0 };
         let mut alive: Vec<usize> = (0..m).collect();
+        let mut order = Vec::with_capacity(m);
+        while !alive.is_empty() {
+            let (mut worst, mut worst_t) = (0, f64::NEG_INFINITY);
+            for (at, &i) in alive.iter().enumerate() {
+                let most =
+                    alive.iter().filter(|&&j| j != i).map(|&j| t[i][j]).fold(f64::NEG_INFINITY, f64::max);
+                if most > worst_t {
+                    (worst, worst_t) = (at, most);
+                }
+            }
+            order.push(alive.remove(worst));
+        }
         let mut out = vec![None; k];
         let mut running = 0.0_f64;
-        while alive.len() > 1 {
-            let mut t_range = 0.0_f64;
-            let (mut worst, mut worst_t) = (alive[0], f64::NEG_INFINITY);
-            for &i in &alive {
-                let row =
-                    alive.iter().filter(|&&j| j != i).map(|&j| t(i, j)).fold(f64::NEG_INFINITY, f64::max);
-                t_range = t_range.max(row.abs());
-                if row > worst_t {
-                    (worst, worst_t) = (i, row);
-                }
-            }
-            let exceed = boot
-                .iter()
-                .filter(|r| {
-                    let mut most = 0.0_f64;
-                    for (a, &i) in alive.iter().enumerate() {
-                        for &j in &alive[a + 1..] {
-                            if sd[i][j] > 0.0 {
-                                most = most.max((r[i] - r[j]).abs() / sd[i][j]);
-                            }
-                        }
-                    }
-                    most >= t_range
-                })
-                .count();
-            #[expect(clippy::cast_precision_loss, reason = "at most 200 resamples")]
-            let p = exceed as f64 / b;
+        for (&i, p) in order.iter().zip(rotation_p_values(&terms, &spread, &order, &mut SplitMix64(SEED))) {
             running = running.max(p);
-            out[candidates[worst].0] = Some(running);
-            alive.retain(|&c| c != worst);
-        }
-        if let Some(&last) = alive.first() {
-            out[candidates[last].0] = Some(1.0);
+            out[candidates[i].0] = Some(running);
         }
         Ok(ModelSet { values: out, reason: None })
     }
@@ -1837,7 +1896,7 @@ impl<'a> Table<'a> {
             .zip(&self.totals[r])
             .filter_map(|(a, b)| Some(a.map(|(t, n)| t / n as f64)? - b.map(|(t, n)| t / n as f64)?))
             .collect();
-        match diebold_mariano(&differences, 1) {
+        match diebold_mariano(&differences) {
             Ok(t) => Ok(Some(t.p_value)),
             Err(Error::Length { .. } | Error::Argument { .. }) => Ok(None),
             Err(error) => Err(error),
@@ -2042,7 +2101,7 @@ fn impossible(entries: &[&Scores]) -> Option<f64> {
     let (outside, values) = entries
         .iter()
         .fold((0, 0), |(o, n), s| (o + s.outside.unwrap_or(0), n + (s.cases + s.missing) * s.levels.len()));
-    (values > 0).then(|| outside as f64 / values as f64)
+    (values > 0).then_some(outside as f64 / values as f64)
 }
 
 /// Mean threshold-weighted pinball loss over levels, pooled over observed intervals.
@@ -2052,7 +2111,7 @@ fn mean_tw_pinball(entries: &[&Scores]) -> Option<f64> {
         .filter_map(|s| Some((Metric::TwPinball.total(s, 1)?, s.cases)))
         .fold((0.0, 0), |(t, n), (x, c)| (t + x, n + c));
     #[expect(clippy::cast_precision_loss, reason = "bounded board counts")]
-    let mean = (n > 0).then(|| sum / n as f64);
+    let mean = (n > 0).then_some(sum / n as f64);
     mean
 }
 
@@ -2123,15 +2182,22 @@ pub(crate) fn calibration(entries: &[&Scores]) -> Option<f64> {
     Some(gaps / m)
 }
 
-/// [`RESAMPLES`] day weights for `d` days, drawn with replacement from the fixed seed: every
-/// statistic of a board, and of a stress test, uses the same draws.
-pub(crate) fn draws(d: usize) -> Vec<Vec<u32>> {
+/// [`RESAMPLES`] draws of `d` days, as weights: circular runs of `⌈d^{1/3}⌉` consecutive days from
+/// independent starts, the last run cut to fit (Politis & Romano 1992, §2). Runs keep the
+/// dependence between days; the cube root is the rate Hall, Horowitz & Jing (1995) derive for a
+/// variance. The seed is fixed, so a board always ranks the same.
+fn draws(d: usize) -> Vec<Vec<u32>> {
+    let floor = cube_root_floor(d.max(1));
+    let len = if floor * floor * floor < d { floor + 1 } else { floor };
     let mut rng = SplitMix64(SEED);
     (0..RESAMPLES)
         .map(|_| {
             let mut w = vec![0_u32; d];
-            for _ in 0..d {
-                w[rng.below(d)] += 1;
+            for offset in (0..d).step_by(len) {
+                let first = rng.below(d);
+                for j in 0..len.min(d - offset) {
+                    w[(first + j) % d] += 1;
+                }
             }
             w
         })
@@ -2157,7 +2223,7 @@ pub(crate) fn write_failures(f: &mut fmt::Formatter<'_>, failures: &[Failure]) -
 }
 
 /// The 2.5th and 97.5th percentiles (nearest rank) of `xs`; NaN when empty.
-pub(crate) fn percentiles(mut xs: Vec<f64>) -> (f64, f64) {
+fn percentiles(mut xs: Vec<f64>) -> (f64, f64) {
     if xs.is_empty() {
         return (f64::NAN, f64::NAN);
     }
@@ -2316,7 +2382,7 @@ fn write_notes(f: &mut fmt::Formatter<'_>, ranking: &Ranking, windows: bool, tar
     for r in rows.iter().filter(|r| r.extrapolated > 0) {
         writeln!(
             f,
-            "  {}: exceedance extrapolated beyond the outer quantiles on {} days (Tails::Extrapolated)",
+            "  {}: exceedance extrapolated beyond the outer quantiles on {} days",
             clean(&r.model),
             r.extrapolated
         )?;
@@ -2344,11 +2410,7 @@ fn write_header(f: &mut fmt::Formatter<'_>, ranking: &Ranking) -> fmt::Result {
             ranking.events.iter().map(|(s, e)| format!("{} {}", clean(s), clean(&e.to_string()))).collect();
         write!(f, " · events: {}", events.join("; "))?;
     }
-    writeln!(
-        f,
-        " · {} series · {} days · {} day resamples",
-        ranking.series, ranking.days, ranking.resamples
-    )?;
+    writeln!(f, " · {} series · {} days", ranking.series, ranking.days)?;
     Ok(())
 }
 
@@ -2462,7 +2524,10 @@ impl fmt::Display for Summary<'_> {
                 || "—".to_owned(),
                 |e| {
                     let flag = if e.provisional { "?" } else { "" };
-                    format!("{:.0}{flag} ({:.0}–{:.0})", e.elo, e.low, e.high)
+                    match (e.low, e.high) {
+                        (Some(low), Some(high)) => format!("{:.0}{flag} ({low:.0}–{high:.0})", e.elo),
+                        _ => format!("{:.0}{flag}", e.elo),
+                    }
                 },
             );
             write!(
@@ -2569,6 +2634,20 @@ mod tests {
         let ties = vec![vec![0.0, 10.0], vec![10.0, 0.0]];
         for x in bradley_terry(&[5.0, 5.0], &ties, None) {
             assert!((elo(x) - 1000.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn draws_keep_runs_of_days_together() {
+        // 27 days: nine runs of three. A run covers its days equally often around the circle.
+        for w in draws(27) {
+            assert_eq!(w.iter().sum::<u32>(), 27);
+            // Σ (w_t − w_{t−1})² ≤ 2 per run: only its two ends change the count.
+            let edges: u32 = (0..27).map(|t| w[t].abs_diff(w[(t + 26) % 27])).sum();
+            assert!(edges <= 18, "{w:?}");
+        }
+        for d in [0, 1, 2, 28, 365] {
+            assert!(draws(d).iter().all(|w| w.iter().sum::<u32>() as usize == d));
         }
     }
 

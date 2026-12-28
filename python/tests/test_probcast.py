@@ -68,9 +68,9 @@ def test_array_likes_are_converted_not_reinterpreted():
     ("forecast", "observed", "needle"),
     [
         (np.zeros((2, 3, 1)), [1.0, 2.0], "forecast must have 2 dimension(s), not 3"),
-        ("abc", [1.0], "forecast must be numbers"),
+        ("abc", [1.0], "forecast must be real numbers"),
         ([[1.0, 2.0, 3.0]], [[1.0]], "observed must have 1 dimension(s), not 2"),
-        ([[1.0, 2.0, 3.0]], ["x"], "observed must be numbers"),
+        ([[1.0, 2.0, 3.0]], ["x"], "observed must be real numbers"),
     ],
 )
 def test_wrong_arrays_are_refused_naming_the_argument(forecast, observed, needle):
@@ -155,9 +155,10 @@ def test_a_board_ranks_the_better_model_first():
             forecast = m[:, None] + np.array([-noise, 0.0, noise])
             board.add("load", model, day, forecast, y, received_at=EARLY, levels=[0.1, 0.5, 0.9], step_minutes=60)
     r = board.rank("wis")
-    assert r.metric == "wis" and r.reference == "naive-week" and (r.series, r.days, r.resamples) == (1, 30, 200)
+    assert r.metric == "wis" and r.reference == "naive-week" and (r.series, r.days) == (1, 30)
     best = r.rows[0]
     assert best["model"] == "mine" and best["relative_high"] < 1 and best["p_value"] < 0.05
+    assert best["interval_days"] == 30 and best["rating_low"] <= best["rating"] + 1e-6 <= best["rating_high"] + 2e-6
     assert set(best) >= {"model", "days", "relative", "relative_low", "skill", "rating", "calibration"}
     assert "Ranking by WIS · gate prices@11:30 · reference naive-week (named)" in str(r) and "mine" in repr(r)
     assert r.gate == "prices@11:30" and r.reference_choice == {"choice": "named"}
@@ -169,15 +170,18 @@ def test_a_board_ranks_the_better_model_first():
         board.rank("energy")
 
 
-def test_diebold_mariano_matches_scipy():
-    t = pc.diebold_mariano([0.5, 1.0, -0.2, 0.8, 0.3, 0.6])
-    assert math.isclose(t.statistic, 2.919371040605711, abs_tol=1e-9)
-    assert math.isclose(t.p_value, 0.03303787400175501, abs_tol=1e-9)
-    assert (t.n, t.horizon) == (6, 1)
+def test_diebold_mariano_matches_numpy():
+    d = np.array([0.3, 0.5, 0.4, 0.6, 0.2, 0.7, 0.5, 0.4, 0.8, 0.6, 0.1, 0.3])
+    t = pc.diebold_mariano(d)
+    # Coroneo & Iacone 2020 eqs. 8-9 by FFT: 12 days, two frequencies, four degrees of freedom.
+    long_run = np.mean(np.abs(np.fft.fft(d - d.mean())[1:3]) ** 2) / len(d)
+    assert math.isclose(t.statistic, d.mean() / math.sqrt(long_run / len(d)), rel_tol=1e-9)
+    assert math.isclose(t.p_value, 0.0016514067699646695, rel_tol=1e-9)
+    assert (t.n, t.degrees) == (12, 4)
     with pytest.raises(ValueError):
         pc.diebold_mariano([1.0, 1.0, 1.0])
-    with pytest.raises(ValueError, match="horizon is -1"):
-        pc.diebold_mariano([1.0, 2.0, 3.0], horizon=-1)
+    with pytest.raises(ValueError, match="long-run variance"):
+        pc.diebold_mariano([1.0, -1.0, 1.0, -1.0])
 
 
 NASTY = [float("nan"), float("inf"), -float("inf"), -0.0, 5e-324, 1.7976931348623157e308, -1e300, 0.0]
@@ -205,7 +209,7 @@ def test_hostile_inputs_never_panic():
         except ValueError:
             pass
         try:
-            pc.diebold_mariano([value() for _ in range(rng.randrange(0, 6))], rng.randrange(-1, 4))
+            pc.diebold_mariano([value() for _ in range(rng.randrange(0, 6))])
         except ValueError:
             pass
         if i % 100 == 0:
@@ -517,23 +521,8 @@ def test_numeric_and_grid_boundaries():
         b.add("s", "candidate", date(2026, 1, 1), [1.0] * 24, y[::-1], received_at=EARLY, levels=[0.5], step_minutes=60)
 
 
-def test_block_sensitivity():
-    b = pc.Board("metered@11:30", reference="naive-week")
-    for i in range(1, 9):
-        for m, x in [("mine", i), ("naive-week", 2)]:
-            b.add("s", m, date(2026, 1, i), [x] * 24, [0.0] * 24, received_at=EARLY, levels=[0.5], step_minutes=60)
-    row = b.rank().rows[1]
-    result = b.relative_intervals(block_days=1)
-    assert result["rows"][0]["low"] == row["relative_low"]
-    for k in (1, 2, 4):
-        r = b.relative_intervals(block_days=k)
-        assert r["days"] == 8 and r["rows"][0]["value"] == 2.25
-    with pytest.raises(ValueError, match="two full blocks"):
-        b.relative_intervals(block_days=5)
-
-
 @pytest.mark.parametrize("perfect", [True, False])
-def test_stress_block_metadata(perfect):
+def test_stress_change(perfect):
     s = pc.Stress("no-covariates", "prices@11:30", reference="naive-week")
     history = np.arange(24 * 40, dtype=float)
     s.run(
@@ -546,13 +535,11 @@ def test_stress_block_metadata(perfect):
         tz="UTC",
         models=["naive-week"],
     )
-    r = s.relative_intervals("mae", block_days=2)
-    assert r["method"] == "circular blocks" and r["days"] == 8
-    row = r["rows"][0]
+    row = s.report("mae").rows[0]
     if perfect:
-        assert row["value"] is None and row["audit"][0]["reason"] == "zero reference loss"
+        assert row["change"] is None and row["audit"][0]["reason"] == "zero reference loss"
     else:
-        assert (row["low"], row["high"]) == (1.0, 1.0)
+        assert (row["change_low"], row["change"], row["change_high"], row["interval_days"]) == (1.0, 1.0, 1.0, 8)
 
 
 def test_path_range():

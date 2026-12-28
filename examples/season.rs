@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         let history = Series::from_timestamps(&starts, 60, &values)?;
         let models: Vec<&dyn Forecaster> = panel.iter().map(|b| b as &dyn Forecaster).collect();
-        let mut board = Board::new(cutoff);
+        let mut board = Board::new(cutoff).with_reference("naive-week");
         board.run(name, &models, history, &days, &Levels::deciles())?;
         for row in board.rank(Metric::Wis)?.rows {
             let audit = row.audit.first().ok_or("no audit")?;

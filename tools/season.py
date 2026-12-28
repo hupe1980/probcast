@@ -110,17 +110,7 @@ def replay(rows):
                 row["failed"],
                 ratio,
             )
-        if name == "load":
-            for length in (1, 2, 7):
-                for row in board.relative_intervals("wis", block_days=length)["rows"]:
-                    print(
-                        length,
-                        row["model"],
-                        row["low"],
-                        row["high"],
-                        row["valid_draws"],
-                    )
-        else:
+        if name == "price":
             # Their ratios against the weekly reference cover different days.
             direct = pc.Board(cutoff, reference="climatology")
             direct.run(name, h.values, models=["blend", "climatology"], **options)

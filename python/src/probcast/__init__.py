@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+import operator
 from dataclasses import KW_ONLY, dataclass
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -34,6 +35,7 @@ from probcast._probcast import (
     Ranking,
     Reliability,
     Scores,
+    Selection,
     StressReport,
 )
 
@@ -81,6 +83,7 @@ __all__ = [
     "Ranking",
     "Reliability",
     "Scores",
+    "Selection",
     "Stress",
     "StressReport",
     "by_local_time",
@@ -119,17 +122,53 @@ METERED_BASELINES: tuple[str, ...] = tuple(_probcast.METERED_BASELINES)
 
 def _array(value: ArrayLike, name: str, ndim: int) -> np.ndarray:
     """``value`` as C-contiguous float64 of ``ndim`` dimensions, or ``ValueError`` naming it."""
-    if isinstance(value, np.ma.MaskedArray) and np.ma.is_masked(value):
-        raise ValueError(f"{name} contains masked entries. Supply explicit NaN for missing observations")
-    if isinstance(value, np.ndarray) and value.dtype.kind == "c":
-        raise ValueError(f"{name} must contain real numbers")
-    try:
-        a = np.ascontiguousarray(value, dtype=np.float64)
-    except (TypeError, ValueError, OverflowError) as e:
-        raise ValueError(f"{name} must be numbers convertible to float64: {e}") from None
+    a = _frames.real(value, name)
     if a.ndim != ndim:
         raise ValueError(f"{name} must have {ndim} dimension(s), not {a.ndim}")
     return a
+
+
+def _number(value: float, name: str) -> float:
+    return float(_array(value, name, 0))
+
+
+def _levels(levels: Sequence[float]) -> list[float]:
+    if getattr(levels, "dtype", None) in (np.float32, np.float16):
+        raise ValueError(f"levels are {levels.dtype}, which cannot hold 0.1: pass float64, "
+                         "such as np.round(levels.astype(float), 4)")
+    try:
+        return _array(list(levels), "levels", 1).tolist()
+    except TypeError:
+        raise ValueError(f"levels must be a sequence of numbers, not {type(levels).__name__}") from None
+
+
+def _seed(seed: int) -> int:
+    if not 0 <= seed < 2**64:
+        raise ValueError(f"seed is {seed}: it must be in 0 .. 2**64 - 1")
+    return seed
+
+
+def _rows(value: object) -> Any:
+    """The pandas index of ``value`` if it labels the rows, None if it only counts them."""
+    if not type(value).__module__.startswith("pandas"):
+        return None
+    index = getattr(value, "index", None)
+    counts = type(index).__name__ == "RangeIndex" and index.start == 0 and index.step == 1
+    return None if counts else index
+
+
+def _pair(forecast: ArrayLike, observed: ArrayLike, name: str = "forecast") -> tuple[np.ndarray, np.ndarray]:
+    """A forecast and its observations as arrays; refuses two pandas inputs with different rows."""
+    a, b = _rows(forecast), _rows(observed)
+    if a is not None and b is not None and len(a) == len(b):
+        try:
+            same = bool(np.all(a == b))
+        except TypeError:
+            same = False
+        if not same:
+            raise ValueError(f"{name} and observed have different pandas indexes: align them first, "
+                             f"such as observed.reindex({name}.index)")
+    return _forecast2d(forecast, name), _array(observed, "observed", 1)
 
 
 @dataclass(frozen=True, eq=False)
@@ -208,12 +247,16 @@ def score(
     median, the weighted interval score with its components, and interval scores;
     ``print(scores)`` shows them as a table.
     """
-    return _probcast.score(_forecast2d(forecast), _array(observed, "observed", 1), list(levels), skip_missing)
+    return _probcast.score(*_pair(forecast, observed), _levels(levels), skip_missing)
 
 
-def _forecast2d(forecast: ArrayLike) -> np.ndarray:
-    f = _array(forecast, "forecast", 2 if np.ndim(forecast) != 1 else 1)
-    return f.reshape(-1, 1) if f.ndim == 1 else f
+def _forecast2d(forecast: ArrayLike, name: str = "forecast") -> np.ndarray:
+    f = _frames.real(forecast, name)
+    if f.ndim == 1:
+        return f.reshape(-1, 1)
+    if f.ndim != 2:
+        raise ValueError(f"{name} must have 2 dimension(s), not {f.ndim}")
+    return f
 
 
 def reliability(forecast: ArrayLike, observed: ArrayLike, levels: Sequence[float] = DECILES) -> Reliability:
@@ -222,7 +265,7 @@ def reliability(forecast: ArrayLike, observed: ArrayLike, levels: Sequence[float
 
     Each level's dict carries its reliability diagram as ``forecast`` and ``recalibrated``.
     """
-    return _probcast.reliability(_forecast2d(forecast), _array(observed, "observed", 1), list(levels))
+    return _probcast.reliability(*_pair(forecast, observed), _levels(levels))
 
 
 def murphy(forecast: ArrayLike, observed: ArrayLike, level: float, levels: Sequence[float] = DECILES) -> Murphy:
@@ -231,7 +274,7 @@ def murphy(forecast: ArrayLike, observed: ArrayLike, level: float, levels: Seque
     every consistent scoring function for that quantile. Use ``a.first_violation(b)`` for the
     first threshold where a loses, or None. Both need the same level and outcomes in the same
     order."""
-    return _probcast.murphy(_forecast2d(forecast), _array(observed, "observed", 1), level, list(levels))
+    return _probcast.murphy(*_pair(forecast, observed), level, _levels(levels))
 
 
 def recalibrate(
@@ -242,7 +285,7 @@ def recalibrate(
     Romano et al. 2019). NaN outcomes are skipped; level τ needs at least τ/(1−τ) of them.
     Crossed rows are sorted. When the errors drift, use ``track``."""
     values, rows = _probcast.recalibrate(
-        _forecast2d(forecast), _forecast2d(past), _array(observed, "observed", 1), list(levels)
+        _forecast2d(forecast), *_pair(past, observed, "past"), _levels(levels)
     )
     return np.asarray(values, dtype=np.float64).reshape(rows, -1)
 
@@ -267,9 +310,9 @@ def track(
     """
     values, rows = _probcast.track(
         _forecast2d(forecast),
-        [_forecast2d(p) for p in past],
-        [_array(y, "observed", 1) for y in observed],
-        list(levels),
+        [_forecast2d(p, f"past day {i}") for i, p in enumerate(past)],
+        [_array(y, f"observed day {i}", 1) for i, y in enumerate(observed)],
+        _levels(levels),
         rate,
     )
     return np.asarray(values, dtype=np.float64).reshape(rows, -1)
@@ -360,7 +403,7 @@ def forecast(
         _day(day),
         tz,
         step_minutes if day_step_minutes is None else day_step_minutes,
-        list(levels),
+        _levels(levels),
         None if known_until is None else _seconds(known_until, "known_until"),
         cutoff,
         None if covariates is None else covariates._inputs,
@@ -392,7 +435,7 @@ def conformal(
         _day(day),
         tz,
         step_minutes if day_step_minutes is None else day_step_minutes,
-        list(levels),
+        _levels(levels),
     )
     return np.asarray(values, dtype=np.float64).reshape(rows, -1)
 
@@ -515,7 +558,7 @@ class Copula:
         levels, their ``observed`` outcomes as days × steps. It is the correlation of the outcomes'
         normal scores (Zhang et al. 2024) by rank, so a miscalibrated forecast does not distort it.
         Leave out days with a gap or a clock change."""
-        return cls._of(_Copula.fit(_array(past, "past", 3), _array(observed, "observed", 2), list(levels)))
+        return cls._of(_Copula.fit(_array(past, "past", 3), _array(observed, "observed", 2), _levels(levels)))
 
     @classmethod
     def ar1(cls, steps: int, rho: float) -> Copula:
@@ -563,9 +606,7 @@ def sample(
     """
     if not isinstance(copula, Copula):
         raise ValueError(f"copula must be a Copula, not {type(copula).__name__}")
-    if not 0 <= seed < 2**64:
-        raise ValueError(f"seed is {seed}: it must be in 0 .. 2**64 - 1")
-    drawn = _probcast.sample(_forecast2d(forecast), copula._copula, list(levels), paths, seed)
+    drawn = _probcast.sample(_forecast2d(forecast), copula._copula, _levels(levels), paths, _seed(seed))
     return np.frombuffer(drawn, dtype=np.float64).reshape(paths, -1).copy()
 
 
@@ -598,12 +639,12 @@ class Tariff:
 
     def commitment(self, forecast: ArrayLike, *, levels: Sequence[float] = DECILES) -> np.ndarray:
         """The Bayes decision per step: the forecast at ``level``, interpolated between levels."""
-        values, _ = _probcast.tariff(_forecast2d(forecast), None, list(levels), self.under, self.over)
+        values, _ = _probcast.tariff(_forecast2d(forecast), None, _levels(levels), self.under, self.over)
         return np.asarray(values, dtype=np.float64)
 
     def cost(self, forecast: ArrayLike, observed: ArrayLike, *, levels: Sequence[float] = DECILES) -> float:
         """The cost of the commitment against ``observed``; NaN observations cost nothing."""
-        _, cost = _probcast.tariff(_forecast2d(forecast), _array(observed, "observed", 1), list(levels),
+        _, cost = _probcast.tariff(*_pair(forecast, observed), _levels(levels),
                                    self.under, self.over)
         return cost
 
@@ -620,6 +661,9 @@ class PathScoring:
     limit: float | None = None
     seed: int = 0
 
+    def __post_init__(self) -> None:
+        _seed(self.seed)
+
 
 def crps(samples: ArrayLike, observed: float) -> float:
     """The sample CRPS of draws of one quantity (Jordan, Krüger & Lerch 2019, §3).
@@ -627,19 +671,23 @@ def crps(samples: ArrayLike, observed: float) -> float:
     >>> crps([1.0, 2.0, 3.0], 2.0)
     0.2222222222222222
     """
-    return _probcast.crps(_array(samples, "samples", 1), float(observed))
+    return _probcast.crps(_array(samples, "samples", 1), _number(observed, "observed"))
 
 
 def path_scores(paths: ArrayLike, observed: ArrayLike, *, limit: float | None = None,
-                step_minutes: int = 15, weight: Weight | None = None) -> dict:
+                step_minutes: int | None = None, weight: Weight | None = None) -> dict:
     """Scores of ``paths`` (paths × steps) against one day: the mean sample CRPS per step
     (``crps``), the CRPS of the path maximum (``maximum``), of the daily total (``total``), of the
     largest absolute ramp (``ramp``, two steps at least) and of the minimum (``minimum``; Pic et
-    al. 2025). With ``limit``: the CRPS of the first crossing time in minutes (``crossing``; a
-    path that never crosses counts the whole day) and the Brier score of the share of paths above
-    it (``brier``). With ``weight``: the mean threshold-weighted CRPS per step (``tw_crps``)."""
-    return _probcast.path_scores(np.ascontiguousarray(paths, dtype=np.float64), _array(observed, "observed", 1),
-                                 limit, step_minutes, None if weight is None else weight._spec)
+    al. 2025). With ``limit`` and ``step_minutes``: the CRPS of the first crossing time in minutes
+    (``crossing``; a path that never crosses counts the whole day) and the Brier score of the share
+    of paths above it (``brier``). With ``weight``: the mean threshold-weighted CRPS per step
+    (``tw_crps``)."""
+    if limit is not None and step_minutes is None:
+        raise ValueError("a limit scores the crossing time in minutes: give step_minutes, the length of a step")
+    return _probcast.path_scores(_array(paths, "paths", 2), _array(observed, "observed", 1),
+                                 None if limit is None else (_number(limit, "limit"), step_minutes),
+                                 None if weight is None else weight._spec)
 
 
 @dataclass(frozen=True)
@@ -664,12 +712,12 @@ class Weight:
     @classmethod
     def above(cls, threshold: float) -> Weight:
         """Outcomes above ``threshold`` count: peaks, high prices."""
-        return cls(float(threshold), "above")
+        return cls(_number(threshold, "threshold"), "above")
 
     @classmethod
     def below(cls, threshold: float) -> Weight:
         """Outcomes below ``threshold`` count: troughs, negative prices."""
-        return cls(float(threshold), "below")
+        return cls(_number(threshold, "threshold"), "below")
 
     @property
     def _spec(self) -> tuple[float, bool]:
@@ -677,9 +725,22 @@ class Weight:
 
 
 def _limit(limit: float | ArrayLike) -> list[float]:
-    if np.ndim(limit) == 0:
-        return [float(limit)]
-    return _array(limit, "limit", 1).tolist()
+    limits = np.atleast_1d(_frames.real(limit, "limit"))
+    if limits.ndim != 1:
+        raise ValueError(f"limit must be a number or have 1 dimension(s), not {limits.ndim}")
+    bad = np.flatnonzero(~np.isfinite(limits))
+    if len(bad):
+        raise ValueError(f"limit {bad[0]} is {limits[bad[0]]}, not a finite number")
+    return limits.tolist()
+
+
+def _events(events: ArrayLike, name: str) -> list[bool | None]:
+    """True, False, 0 or 1; None where missing."""
+    values = _array(events, name, 1)
+    bad = np.flatnonzero((values != 0) & (values != 1) & ~np.isnan(values))
+    if len(bad):
+        raise ValueError(f"{name} {bad[0]} is {values[bad[0]]}: expected True, False, 0 or 1")
+    return [None if np.isnan(v) else bool(v) for v in values]
 
 
 def _tails(tails: str) -> bool:
@@ -727,7 +788,7 @@ def tw_crps(samples: ArrayLike, observed: float, weight: Weight) -> float:
     >>> round(tw_crps([0.0, 2.0, 5.0], 1.0, Weight.above(1.0)), 12)
     0.777777777778
     """
-    return _probcast.tw_crps(_array(samples, "samples", 1), float(observed), weight._spec)
+    return _probcast.tw_crps(_array(samples, "samples", 1), _number(observed, "observed"), weight._spec)
 
 
 def tw_pinball(forecast: ArrayLike, observed: ArrayLike, *, weight: Weight,
@@ -739,7 +800,7 @@ def tw_pinball(forecast: ArrayLike, observed: ArrayLike, *, weight: Weight,
     >>> tw_pinball([[380.0, 420.0]], [450.0], weight=Weight.above(400.0), levels=[0.1, 0.9])
     [5.0, 27.0]
     """
-    return _probcast.tw_pinball(_forecast2d(forecast), _array(observed, "observed", 1), list(levels),
+    return _probcast.tw_pinball(*_pair(forecast, observed), _levels(levels),
                                 weight._spec)
 
 
@@ -752,7 +813,7 @@ def exceedance(forecast: ArrayLike, limit: float | ArrayLike, *, levels: Sequenc
     >>> exceedance([[300.0, 350.0, 410.0]], 410.0, levels=[0.1, 0.5, 0.9]).probabilities.round(12)
     array([0.1])
     """
-    p, extrapolated = _probcast.exceedance(_forecast2d(forecast), _limit(limit), list(levels), _tails(tails))
+    p, extrapolated = _probcast.exceedance(_forecast2d(forecast), _limit(limit), _levels(levels), _tails(tails))
     return Exceedance(np.asarray(p, dtype=np.float64), extrapolated)
 
 
@@ -763,15 +824,16 @@ def brier(probabilities: ArrayLike, observed: ArrayLike, limit: float | ArrayLik
     >>> round(brier([0.1, 0.8], [420.0, 300.0], 410.0), 12)
     0.725
     """
-    p = _array(probabilities, "probabilities", 1)
-    y = _array(observed, "observed", 1)
+    p, y = _pair(probabilities, observed, "probabilities")
+    p = p.ravel()
     if len(p) != len(y):
         raise ValueError(f"observed has {len(y)} values for {len(p)} probabilities")
     if np.isinf(y).any():
         raise ValueError("observed holds an infinite value")
-    limits = np.broadcast_to(np.asarray(_limit(limit)), y.shape) if np.ndim(limit) == 0 else _array(limit, "limit", 1)
-    if limits.shape != y.shape:
+    limits = np.asarray(_limit(limit))
+    if len(limits) not in (1, len(y)):
         raise ValueError(f"limit has {len(limits)} values for {len(y)} outcomes")
+    limits = np.broadcast_to(limits, y.shape)
     seen = ~np.isnan(y)
     return _probcast.brier_reliability(p[seen].tolist(), (y[seen] > limits[seen]).tolist())["score"]
 
@@ -779,9 +841,12 @@ def brier(probabilities: ArrayLike, observed: ArrayLike, limit: float | ArrayLik
 def brier_reliability(probabilities: ArrayLike, events: ArrayLike) -> dict:
     """The Brier score of probabilities of an event and its CORP decomposition (Dimitriadis,
     Gneiting & Jordan 2021): ``score = miscalibration - discrimination + uncertainty``, with the
-    reliability ``diagram`` of (probability, recalibrated probability) pairs."""
-    return _probcast.brier_reliability(_array(probabilities, "probabilities", 1).tolist(),
-                                       [bool(e) for e in np.asarray(events).ravel()])
+    reliability ``diagram`` of (probability, recalibrated probability) pairs. ``events`` holds
+    True, False, 0 or 1; leave out cases without an outcome."""
+    happened = _events(events, "events")
+    if None in happened:
+        raise ValueError(f"events {happened.index(None)} is missing: leave out cases without an outcome")
+    return _probcast.brier_reliability(_array(probabilities, "probabilities", 1).tolist(), happened)
 
 
 def ask_twice(
@@ -801,11 +866,9 @@ def ask_twice(
     """Paths (paths × steps) from any quantile model, asked twice: for the series and for its
     first differences; their spreads give the correlation of neighbouring steps (Poludnyakov &
     Zaytsev 2026, eqs. 2–5). The day's grid is the history's step."""
-    if not 0 <= seed < 2**64:
-        raise ValueError(f"seed is {seed}: it must be in 0 .. 2**64 - 1")
     drawn = _probcast.ask_twice(
         _model(model, cutoff, day, day), _array(history, "history", 1), _seconds(start, "start"),
-        step_minutes, _day(day), tz, list(levels), cutoff, paths, seed,
+        step_minutes, _day(day), tz, _levels(levels), cutoff, paths, _seed(seed),
         None if covariates is None else covariates._inputs,
     )
     return np.frombuffer(drawn, dtype=np.float64).reshape(paths, -1).copy()
@@ -813,7 +876,7 @@ def ask_twice(
 
 def christoffersen(hits: Sequence[bool | None], nominal: float) -> dict:
     """Christoffersen's tests (1998, International Economic Review 39(4), 841–862) of one hit
-    sequence, True when the outcome lay in the interval and None for a day without an
+    sequence, True when the outcome lay in the interval and None (or NaN) for a day without an
     observation: unconditional coverage, independence and conditional coverage with χ² p-values;
     an untestable one is None with a ``reason``.
 
@@ -821,7 +884,7 @@ def christoffersen(hits: Sequence[bool | None], nominal: float) -> dict:
     >>> t["days"], t["transitions"]
     (6, [[0, 2], [1, 1]])
     """
-    return _probcast.christoffersen([None if h is None else bool(h) for h in hits], float(nominal))
+    return _probcast.christoffersen(_events(hits, "hits"), _number(nominal, "nominal"))
 
 
 def chi_square_tail(x: float, degrees: int) -> float:
@@ -831,21 +894,26 @@ def chi_square_tail(x: float, degrees: int) -> float:
     >>> round(chi_square_tail(3.841458820694124, 1), 6)
     0.05
     """
-    return _probcast.chi_square_tail(float(x), int(degrees))
+    return _probcast.chi_square_tail(_number(x, "x"), operator.index(degrees))
 
 
-def energy_score(paths: ArrayLike, observed: ArrayLike) -> float:
+def energy_score(paths: ArrayLike, observed: ArrayLike, *, weight: Weight | None = None) -> float:
     """The energy score (Gneiting & Raftery 2007) of ``paths`` (paths × steps, from ``sample`` or
     any model that emits samples) against one outcome per step; lower is better. Compare models at
-    the same number of paths."""
-    return _probcast.energy_score(_array(paths, "paths", 2), _array(observed, "observed", 1))
+    the same number of paths. ``weight`` gives its threshold-weighted form (Allen, Ginsbourger &
+    Ziegel 2023)."""
+    return _probcast.energy_score(_array(paths, "paths", 2), _array(observed, "observed", 1),
+                                  None if weight is None else weight._spec)
 
 
-def variogram_score(paths: ArrayLike, observed: ArrayLike, p: float = 0.5) -> float:
-    """The variogram score of order ``p`` (Scheuerer & Hamill 2015), all weights one; lower is
+def variogram_score(paths: ArrayLike, observed: ArrayLike, p: float = 0.5, *,
+                    weight: Weight | None = None) -> float:
+    """The variogram score of order ``p`` (Scheuerer & Hamill 2015), all pair weights one; lower is
     better. More sensitive to the dependence between steps than ``energy_score``, blind to a
-    shift of every step: read both."""
-    return _probcast.variogram_score(_array(paths, "paths", 2), _array(observed, "observed", 1), p)
+    shift of every step: read both. ``weight`` gives its threshold-weighted form (Allen,
+    Ginsbourger & Ziegel 2023)."""
+    return _probcast.variogram_score(_array(paths, "paths", 2), _array(observed, "observed", 1), p,
+                                     None if weight is None else weight._spec)
 
 
 def day_slots(day: _dt.date, *, tz: str = "Europe/Berlin", step_minutes: int = 15) -> np.ndarray:
@@ -858,10 +926,14 @@ def day_slots(day: _dt.date, *, tz: str = "Europe/Berlin", step_minutes: int = 1
     return np.asarray(_probcast.day_slots(_day(day), tz, step_minutes), dtype=np.intp)
 
 
-def diebold_mariano(differences: ArrayLike, horizon: int = 1) -> DieboldMariano:
-    """The Diebold–Mariano test with the Harvey–Leybourne–Newbold correction on loss
-    differences (model A − model B); a negative statistic favours A."""
-    return _probcast.diebold_mariano(_array(differences, "differences", 1), horizon)
+def diebold_mariano(differences: ArrayLike) -> DieboldMariano:
+    """The Diebold–Mariano test on loss differences A − B in time order, one per day. The variance
+    allows for dependence between days (Coroneo & Iacone 2020); negative favours A.
+
+    >>> diebold_mariano([-0.8, -1.1, -0.4, -0.9, -1.3, -0.2, -0.7, -1.0]).degrees
+    4
+    """
+    return _probcast.diebold_mariano(_array(differences, "differences", 1))
 
 
 def giacomini_white(differences: ArrayLike) -> GiacominiWhite:
@@ -925,7 +997,7 @@ class Archive:
         step_minutes: int = 15,
         levels: Sequence[float] = DECILES,
     ) -> None:
-        self._archive = _Archive(name, tz, step_minutes, list(levels))
+        self._archive = _Archive(name, tz, step_minutes, _levels(levels))
 
     @property
     def name(self) -> str:
@@ -987,7 +1059,8 @@ def read_archives(
     """
     cells = _frames.forecast_cells(frame, columns)
     levels, groups = _frames.archive_groups(
-        cells, levels, lambda times: _probcast.delivery_slots(times.tolist(), tz, step_minutes))
+        cells, None if levels is None else _probcast.basis_points(_levels(levels)),
+        lambda times: _probcast.delivery_slots(times.tolist(), tz, step_minutes))
     archives: dict[tuple[str, str], Archive] = {}
     days = set()
     for s, m, day, issued, received, forecast in groups:
@@ -1097,16 +1170,17 @@ class PeakClassification:
               levels: Sequence[float] = DECILES) -> dict:
         """Return threshold, windows, skipped_windows and rates and counts for both directions."""
         return self._metric.score(_forecast2d(forecast), _array(observed, "observed", 1),
-                                  step_minutes, list(levels))
+                                  step_minutes, _levels(levels))
 
 
 class Task:
     """What a Python model sees of one forecast: exactly what a built-in model sees at the gate.
 
-    ``history`` holds the series up to the cutoff (NaN where unknown), from ``history_start`` every
-    ``step_minutes``; ``starts`` the delivery day's interval starts (``datetime64[s]``, UTC);
-    ``covariate(name)`` each interval's input as published by ``issued_at`` (NaN when withheld or
-    late). With ``differenced`` the history is the series' first differences and the model is asked
+    ``history`` holds the series from ``history_start`` every ``step_minutes`` (NaN where unknown):
+    behind a ``metered`` gate up to ``issued_at``, behind a ``prices`` gate up to the start of the
+    delivery day, whose prices were published the day before. ``starts`` holds the delivery day's
+    interval starts (``datetime64[s]``, UTC); ``covariate(name)`` each interval's input as published
+    by ``issued_at`` (NaN when late), ``covariate_names`` the inputs there are. With ``differenced`` the history is the series' first differences and the model is asked
     for a forecast of increments (``ask_twice``, path scoring); raise to decline. Arrays are
     read-only copies.
     """
@@ -1129,12 +1203,21 @@ class Task:
         self.differenced = bool(view.differenced)
         self._covariates = dict(view.covariates)
 
+    @property
+    def covariate_names(self) -> tuple[str, ...]:
+        """The inputs of the run; empty when the task withholds them."""
+        return tuple(self._covariates)
+
     def covariate(self, name: str) -> np.ndarray:
         """Each delivery interval's value of input ``name`` as published by the issue time; NaN
-        where withheld, missing or late (all NaN when the task withholds covariates)."""
+        where missing or late, and everywhere when a stress test withholds covariates. A name the
+        run was not given raises ``KeyError``."""
+        if not self.covariates_allowed:
+            return np.full(len(self.starts), np.nan)
         values = self._covariates.get(name)
         if values is None:
-            return np.full(len(self.starts), np.nan)
+            known = ", ".join(map(repr, self._covariates)) or "none"
+            raise KeyError(f"no covariate {name!r}; the run was given {known}")
         return np.frombuffer(values, dtype=np.float64)
 
     def __repr__(self) -> str:
@@ -1153,8 +1236,8 @@ class Model:
 
     Plain functions and objects can be passed directly; ``Model`` names one explicitly. The name is
     ``name=``, else the object's ``name`` attribute, else the function's name. An exception raised
-    by the model is that day's failure ("ValueError: ...") and the run goes on; KeyboardInterrupt
-    stops it after the days already scored.
+    by the model is that day's failure ("ValueError: ...") and the run goes on, unless the run has
+    ``on_error="raise"``. KeyboardInterrupt ends the run and leaves the board as it was.
 
     >>> def persistence(task):  # doctest: +SKIP
     ...     return np.tile(task.history[-96:], (len(task.levels), 1)).T
@@ -1183,7 +1266,7 @@ class Model:
         call = self._call
 
         def adapter(view: _probcast.TaskView) -> np.ndarray:
-            return np.ascontiguousarray(call(Task(view)), dtype=np.float64)
+            return _forecast2d(call(Task(view)), "the model's forecast")
 
         return _probcast.PyModel(self.name, adapter)
 
@@ -1271,7 +1354,7 @@ class Board:
     >>> print(board.rank("wis"))                                                   # doctest: +SKIP
     """
 
-    __slots__ = ("_board",)
+    __slots__ = ("_inner", "_running")
 
     def __init__(
         self,
@@ -1287,18 +1370,25 @@ class Board:
         events: dict[str, EventScoring] | None = None,
         coverage_tolerance: float = 0.02,
     ) -> None:
-        self._board = _Board(
+        self._running = False
+        self._inner = _Board(
             cutoff,
             reference,
             validation_days,
             None if peaks is None else peaks._metric,
             None if tariff is None else (tariff.under, tariff.over),
-            None if bounds is None else (float(bounds[0]), float(bounds[1])),
+            None if bounds is None else (_number(bounds[0], "bounds"), _number(bounds[1], "bounds")),
             coverage_days,
             None if paths is None else (paths.draws, paths.seed, paths.limit),
             [scoring._spec(series) for series, scoring in (events or {}).items()],
-            float(coverage_tolerance),
+            _number(coverage_tolerance, "coverage_tolerance"),
         )
+
+    @property
+    def _board(self) -> _probcast.Board:
+        if self._running:
+            raise RuntimeError("the board is running: read it when run() has returned")
+        return self._inner
 
     @property
     def coverage_tolerance(self) -> float:
@@ -1341,8 +1431,8 @@ class Board:
         """Score a complete delivery grid of a forecast received at ``received_at`` (an aware
         datetime). One received after the gate's issue time for ``day`` raises ValueError. All
         models must share truth, including NaN positions."""
-        self._board.add(series, model, _day(day), _seconds(received_at, "received_at"), _forecast2d(forecast),
-                        _array(observed, "observed", 1), list(levels), tz, step_minutes)
+        self._board.add(series, model, _day(day), _seconds(received_at, "received_at"), *_pair(forecast, observed),
+                        _levels(levels), tz, step_minutes)
 
     def run(
         self,
@@ -1359,6 +1449,7 @@ class Board:
         tz: str = "Europe/Berlin",
         day_step_minutes: int | None = None,
         levels: Sequence[float] = DECILES,
+        on_error: str = "record",
     ) -> None:
         """Forecasts every day from ``first`` to ``last`` with each of ``models`` (names from
         ``BASELINES``, "vanilla", "pooled-vanilla", ``Conformal``, ``CalendarClimatology``
@@ -1367,12 +1458,18 @@ class Board:
 
         Each forecast is issued at the board's cutoff and sees what is known then: for
         ``"prices@11:30"`` the whole day before, for ``"metered@11:30"`` history up to that time.
-        A model that cannot forecast a day is listed in ``failures``. Omit models to use the
-        cutoff's baselines.
+        A model that cannot forecast a day is listed in ``failures``; ``on_error="raise"`` raises the
+        first exception or invalid forecast of a Python model instead, with its traceback. Omit
+        models to use the cutoff's baselines.
+
+        A run is complete or leaves no trace: after any error or Ctrl-C the board is as it was, and
+        the same call can be made again. A day already on the board is refused before the first
+        forecast.
 
         With publications, history supplies only the grid and scoring outcomes. Models see
         the latest release at issue for each eligible interval. Unpublished inputs are NaN."""
-        self._board.run(
+        inner = self._board
+        args = (
             series,
             _array(history, "history", 1),
             _seconds(start, "start"),
@@ -1382,10 +1479,16 @@ class Board:
             _models(models, self.cutoff, first, last),
             tz,
             step_minutes if day_step_minutes is None else day_step_minutes,
-            list(levels),
+            _levels(levels),
             None if publications is None else publications._stream,
             None if covariates is None else covariates._inputs,
+            _raises(on_error),
         )
+        self._running = True
+        try:
+            inner.run(*args)
+        finally:
+            self._running = False
 
     def get(self, series: str, model: str, day: _dt.date) -> Scores | None:
         """Daily scores or None for an unscored key. See failures for model refusals."""
@@ -1397,8 +1500,8 @@ class Board:
         return self._board.failures
 
     def scores(self, *, backend: Any = None) -> dict[str, np.ndarray] | Any:
-        """One row per scored or failed (series, model, day): the daily scores, case counts and
-        the failure or refusal reason, null (NaN) where a score was not computed. NumPy columns by
+        """One row per scored or failed (series, model, day): the daily scores, path and event
+        scores, case counts and the failure or refusal reasons, null (NaN) where a score was not computed. NumPy columns by
         default; ``backend="polars"``, ``"pandas"`` or ``"pyarrow"`` gives that library's frame.
 
         >>> len(Board("metered@11:30", reference="naive-week").scores()["wis"])
@@ -1410,10 +1513,23 @@ class Board:
         """Compare a candidate and the reference ``rank`` uses on identical dates of one series.
 
         Negative difference favours the candidate. A perfect reference still permits
-        a difference. Bounds require two paired days and all resamples to be valid.
+        a difference. Bounds allow for dependence between days and need three paired days.
         Both coverage lists use the paired observations. See audit for exclusions.
         """
         return self._board.paired(series, model, metric)
+
+    def selection(self, start: _dt.date, metric: str = "wis") -> Selection:
+        """Does choosing a model per series pay off? The best model of each series on the days before
+        ``start`` is judged on the days from then on (Tashman 2000), as loss ratios against the
+        reference: ``per_series`` holds the ``expected`` ratio, which is too good (Smith & Winkler
+        2006), and the ``realised`` one with its 95 % interval; ``single`` the same for the
+        ``champion``, one model for all series; ``hindsight`` the best that was possible and ``kept``
+        the share of that gain the choice kept. The reference serves days the chosen model has no
+        forecast for, counted in each row's ``substituted``.
+
+        >>> print(board.selection(_dt.date(2026, 9, 1)))  # doctest: +SKIP
+        """
+        return self._board.selection(_day(start), metric)
 
     def rank(self, metric: str = "wis") -> Ranking:
         """Rank by mae, rmse, wis, pinball, peak-magnitude, peak-at-observed, peak-timing
@@ -1429,15 +1545,16 @@ class Board:
         """
         return self._board.rank(metric)
 
-    def relative_intervals(self, metric: str = "wis", *, block_days: int) -> dict:
-        """Paired circular block bootstrap intervals (Politis & Romano 1992) of ``metric``, in
-        blocks of ``block_days`` on complete consecutive dates: metadata and rows."""
-        return self._board.relative_intervals(metric, block_days)
+
+def _raises(on_error: str) -> bool:
+    if on_error not in ("record", "raise"):
+        raise ValueError(f"on_error is {on_error!r}: choose 'record' or 'raise'")
+    return on_error == "raise"
 
 
 def _board(inner: _Board) -> Board:
     board = Board.__new__(Board)
-    board._board = inner
+    board._inner, board._running = inner, False
     return board
 
 
@@ -1452,11 +1569,18 @@ class Stress:
     >>> print(stress.report("wis"))                                     # doctest: +SKIP
     """
 
-    __slots__ = ("_stress", "_cutoff")
+    __slots__ = ("_inner", "_cutoff", "_running")
 
     def __init__(self, degradation: str, cutoff: str, *, reference: str | None = None) -> None:
-        self._stress = _Stress(degradation, cutoff, reference)
+        self._inner = _Stress(degradation, cutoff, reference)
         self._cutoff = cutoff
+        self._running = False
+
+    @property
+    def _stress(self) -> _probcast.Stress:
+        if self._running:
+            raise RuntimeError("the stress test is running: read it when run() has returned")
+        return self._inner
 
     @property
     def degradation(self) -> str:
@@ -1478,9 +1602,12 @@ class Stress:
         tz: str = "Europe/Berlin",
         day_step_minutes: int | None = None,
         levels: Sequence[float] = DECILES,
+        on_error: str = "record",
     ) -> None:
-        """As ``Board.run``, each day with complete and with degraded inputs."""
-        self._stress.run(
+        """As ``Board.run``, each day with complete and with degraded inputs. An error leaves both
+        boards as they were."""
+        inner = self._stress
+        args = (
             series,
             _array(history, "history", 1),
             _seconds(start, "start"),
@@ -1490,10 +1617,16 @@ class Stress:
             _models(models, self._cutoff, first, last, self.degradation),
             tz,
             step_minutes if day_step_minutes is None else day_step_minutes,
-            list(levels),
+            _levels(levels),
             None if publications is None else publications._stream,
             None if covariates is None else covariates._inputs,
+            _raises(on_error),
         )
+        self._running = True
+        try:
+            inner.run(*args)
+        finally:
+            self._running = False
 
     @property
     def complete(self) -> Board:
@@ -1510,8 +1643,3 @@ class Stress:
         interval, calibration error both ways, the width ratio and the days refused only when
         degraded."""
         return self._stress.report(metric)
-
-    def relative_intervals(self, metric: str = "wis", *, block_days: int) -> dict:
-        """Paired circular block bootstrap intervals (Politis & Romano 1992) of ``metric``, in
-        blocks of ``block_days`` on complete consecutive dates: metadata and rows."""
-        return self._stress.relative_intervals(metric, block_days)

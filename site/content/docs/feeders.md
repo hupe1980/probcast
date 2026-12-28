@@ -4,7 +4,7 @@ description = "Feeder load forecasting with weather: Vanilla regression baseline
 weight = 42
 
 [extra]
-seo_title = "Load forecasting with weather and missing meter data"
+seo_title = "Backtest feeder load forecasts with weather"
 +++
 
 Score a feeder's full forecast by weighted interval score (WIS) and its peak alarms by F1, with

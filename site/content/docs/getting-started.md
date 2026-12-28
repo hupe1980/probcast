@@ -4,7 +4,7 @@ description = "Install probcast, score a probabilistic energy forecast by pinbal
 weight = 10
 
 [extra]
-seo_title = "Evaluate probabilistic energy forecasts in Rust: getting started"
+seo_title = "Score and backtest energy forecasts in Rust"
 +++
 
 ## How do I install probcast?
@@ -110,24 +110,24 @@ On the synthetic prices of
 [`examples/backtest.rs`](https://github.com/hupe1980/probcast/blob/main/examples/backtest.rs):
 
 ```text
-Ranking by WIS · gate prices@11:30 · reference naive-week (best of 4 baselines on 28 validation days 2026-09-01 … 2026-09-28) · 1 series · 32 days · 200 day resamples
+Ranking by WIS · gate prices@11:30 · reference naive-week (best of 4 baselines on 28 validation days 2026-09-01 … 2026-09-28) · 1 series · 32 days
   model        days failed paired slots        mean  relative (95 %)       skill  pairwise  rating (95 %)        calib.       p     MCS   cover   worst
-  naive-week     32      0     32  3076      6.7936  1.000 (1.000–1.000)    0.000     1.000  947 (840–1035)        0.012       —   1.000   0.771   0.741
-  blend          32      0     32  3076      7.0223  1.034 (0.937–1.142)   -0.034     1.034  1261 (1182–1376)      0.011   0.539   0.570   0.781   0.763
-  ensemble       32      0     32  3076      7.3831  1.087 (0.962–1.223)   -0.087     1.087  1117 (1090–1166)      0.017   0.255   0.415   0.842   0.823
-  climatology    32      0     32  3076      8.6505  1.273 (1.077–1.444)   -0.273     1.273  958 (889–1035)        0.016   0.011   0.000   0.760   0.729
-  naive-day      32      0     32  3076     10.3560  1.524 (1.285–1.830)   -0.524     1.524  717 (632–775)         0.012   0.001   0.000   0.792   0.774
+  naive-week     32      0     32  3076      6.7936  1.000 (1.000–1.000)    0.000     1.000  947 (853–1031)        0.012       —   1.000   0.771   0.741
+  blend          32      0     32  3076      7.0223  1.034 (0.969–1.103)   -0.034     1.034  1261 (1196–1348)      0.011   0.260   0.266   0.781   0.763
+  ensemble       32      0     32  3076      7.3831  1.087 (1.006–1.174)   -0.087     1.087  1117 (1088–1161)      0.017   0.034   0.082   0.842   0.823
+  climatology    32      0     32  3076      8.6505  1.273 (1.177–1.378)   -0.273     1.273  958 (908–1011)        0.016   0.000   0.001   0.760   0.729
+  naive-day      32      0     32  3076     10.3560  1.524 (1.363–1.705)   -0.524     1.524  717 (608–788)         0.012   0.000   0.001   0.792   0.774
   naive-week 80 %: hours 0, 15, 16, 17, 20, 21 off nominal (113/128, 93/128, 92/128, 93/128, 93/128, 92/128); months 10 off nominal (2212/2884); windows meeting 0/26, shortfall 0.03; cc rejects 4 of 24 hours at 5 % (1.2 by chance)
   …
   naive-week: worst 80 % interval coverage 501/676 on DE-LU price 2026-10-22 … 2026-10-28
   …
-  90 % model confidence set (MCS p ≥ 0.10): naive-week, blend, ensemble
+  90 % model confidence set (MCS p ≥ 0.10): naive-week, blend
 ```
 
 Naive-week had the lowest WIS of the four baselines on the 28 validation days, so it is the
 reference for the 32 days after them: 3,076 quarter-hours, including the autumn clock change. Blend
 wins more often but loses more on bad days; its interval includes 1, and the 90 % model confidence
-set keeps naive-week, blend and the ensemble. The 80 % intervals cover 76–84 % of the outcomes, but
+set keeps only naive-week and blend. The 80 % intervals cover 76–84 % of the outcomes, but
 only 73–82 % in their worst week. The [comparison guide](@/docs/comparison.md) explains every column
 and the coverage lines.
 

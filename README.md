@@ -12,7 +12,8 @@ Probabilistic energy forecast evaluation in Rust and Python: score, calibrate an
 
 probcast scores quantile and path forecasts by pinball loss, weighted interval score (WIS), CRPS,
 coverage, peak errors and imbalance cost. It ranks models in a backtest behind a gate that refuses
-forecasts received after the issue time, and replays weather and meter readings as they arrived.
+forecasts received after the issue time, replays weather and meter readings as they arrived, and
+gives every ratio an interval that allows for dependence between days.
 
 ```sh
 cargo add probcast
@@ -93,6 +94,7 @@ complete days and peak alarms skip windows with a gap.
 |---|---|
 | Compare against persistence | `Cutoff::Metered(10, 0).baselines()`; [`CalendarClimatology`](https://hupe1980.github.io/probcast/docs/baselines/#calendar-climatology) for weekdays and holidays |
 | Compare weather models and calibration | `Covariates`, `Vanilla`, `PooledVanilla`, `Conformal`: [feeder walkthrough](https://hupe1980.github.io/probcast/docs/feeders/) |
+| Choose a model per series | `Board::selection(metric, from)`: [does it pay off?](https://hupe1980.github.io/probcast/docs/comparison/#selection) |
 | Count overloads | `PeakClassification::new(60, 0.4)?`: [peak alarms](https://hupe1980.github.io/probcast/docs/feeders/#count-overloads) |
 | Compare feeder peaks | `Metric::PeakMagnitude`, `PeakAtObserved`, `PeakTiming`: [daily peaks](https://hupe1980.github.io/probcast/docs/comparison/#daily-peaks-and-coverage) |
 | Find when intervals fail | `row.coverage[i].hours`, `.months`, `.windows`, `.tests`: [coverage by hour, month and week](https://hupe1980.github.io/probcast/docs/comparison/#coverage-by-hour-month-and-week) |
@@ -110,14 +112,14 @@ See also [EnergyBench results](https://hupe1980.github.io/probcast/docs/energybe
 ## Status
 
 Before 1.0 the API can change between minor versions; the
-[changelog](https://github.com/hupe1980/probcast/blob/main/CHANGELOG.md) records each change.
+[changelog](https://github.com/hupe1980/probcast/blob/main/CHANGELOG.md) lists what to migrate.
 
 Checked:
 
 - Every score is tested against hand computations or closed forms. An input a score cannot use is
   refused with a reason, never scored approximately.
-- Rankings refuse late forecasts, choose the reference before the ranked days and give each ratio a
-  paired day-bootstrap interval.
+- Rankings refuse late forecasts, choose the reference before the ranked days and give each ratio an
+  interval that allows for dependence between days.
 - Scores of 17,230 published EnergyBench forecast days agree with EnergyBench's own within 1e-9
   ([details](https://hupe1980.github.io/probcast/docs/energybench/)).
 
